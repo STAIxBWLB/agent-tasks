@@ -1,0 +1,130 @@
+use anyhow::{Context, Result, bail, ensure};
+use std::{
+    fs::{self, File},
+    io::{ErrorKind, Write},
+    path::{Component, Path, PathBuf},
+};
+use tempfile::NamedTempFile;
+
+pub struct Workspace {
+    pub(crate) root: PathBuf,
+}
+
+impl Workspace {
+    pub fn open(root: &Path) -> Result<Self> {
+        let workspace = Self {
+            root: root.canonicalize().with_context(|| {
+                format!("workspace {} not found. Check --workspace", root.display())
+            })?,
+        };
+        for name in ["tasks", ".maru"] {
+            ensure!(
+                workspace.checked(name)?.is_dir(),
+                "missing workspace directory {name}. Select a workspace containing tasks/ and .maru/ with --workspace"
+            );
+        }
+        Ok(workspace)
+    }
+
+    /// All cooperating writers take the same OS lock before reading a revision.
+    pub fn lock(&self) -> Result<File> {
+        let dir = self.checked(".maru")?;
+        ensure!(
+            dir.is_dir(),
+            "missing state directory .maru/. Check --workspace before retrying"
+        );
+        #[cfg(unix)]
+        let file = File::open(dir);
+        #[cfg(not(unix))]
+        let file = {
+            File::options()
+                .create(true)
+                .truncate(false)
+                .read(true)
+                .write(true)
+                .open(self.checked(".maru/atask.lock")?)
+        };
+        let file = file.context(
+            "cannot open workspace lock. Check permissions on .maru/ and verify --workspace",
+        )?;
+        file.lock().context("cannot acquire workspace lock. Check permissions on .maru/ and verify the filesystem supports file locking")?;
+        Ok(file)
+    }
+
+    // Check every existing component, including dangling links and state paths.
+    pub(crate) fn checked(&self, relative: impl AsRef<Path>) -> Result<PathBuf> {
+        let mut path = self.root.clone();
+        for part in relative.as_ref().components() {
+            let Component::Normal(name) = part else {
+                bail!(
+                    "invalid workspace path {:?}. Use a relative path without parent segments",
+                    relative.as_ref()
+                )
+            };
+            path.push(name);
+            match fs::symlink_metadata(&path) {
+                Ok(meta) => ensure!(
+                    meta.is_dir() || meta.is_file(),
+                    "unsafe workspace path {}. Use regular files and directories without symbolic links",
+                    path.display()
+                ),
+                Err(e) if e.kind() == ErrorKind::NotFound => (),
+                Err(e) => {
+                    return Err(e).with_context(|| {
+                        format!(
+                            "cannot inspect {}. Check parent directories and read permissions",
+                            path.display()
+                        )
+                    });
+                }
+            }
+        }
+        Ok(path)
+    }
+
+    pub(crate) fn destination(&self, relative: &str) -> Result<String> {
+        let candidate = self.checked(relative)?;
+        if !candidate.try_exists()? {
+            return Ok(relative.into());
+        }
+        let (stem, ext) = relative
+            .rsplit_once('.')
+            .context("missing task extension. Use a .md file")?;
+        for i in 2..1000 {
+            let name = format!("{stem}-{i}.{ext}");
+            if !self.checked(&name)?.try_exists()? {
+                return Ok(name);
+            }
+        }
+        bail!(
+            "task destination occupied for {relative:?}. Free a name in the destination bucket and retry"
+        )
+    }
+}
+
+pub(crate) fn atomic(path: &Path, bytes: &[u8], new: bool) -> Result<()> {
+    let parent = path
+        .parent()
+        .context("invalid file path. Choose a file inside a workspace directory")?;
+    fs::create_dir_all(parent)?;
+    let mut temp = NamedTempFile::new_in(parent)?;
+    if !new {
+        let meta = fs::symlink_metadata(path)?;
+        ensure!(
+            meta.is_file(),
+            "expected regular file at {}. Choose a regular file inside the workspace without symbolic links",
+            path.display()
+        );
+        temp.as_file().set_permissions(meta.permissions())?;
+    }
+    temp.write_all(bytes)?;
+    temp.as_file().sync_all()?;
+    if new {
+        temp.persist_noclobber(path)?;
+    } else {
+        temp.persist(path)?;
+    }
+    #[cfg(unix)]
+    File::open(parent)?.sync_all()?;
+    Ok(())
+}

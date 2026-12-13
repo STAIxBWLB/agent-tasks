@@ -1,0 +1,2 @@
+{"ts":"2026-07-21T09:00:00+09:00","day":"2026-07-21","kind":"task_completed","taskId":"task-1","payload":{"bucket":"archive","displayTitle":"Ship","taskPath":"tasks/archive/task.md"}}
+{"ts":"2026-07-21T09:01:00+09:00","day":"2026-07-21","kind":"task_reopened","taskId":"task-1","payload":{"bucket":"active","taskPath":"tasks/active/task.md"}}

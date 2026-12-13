@@ -1,0 +1,27 @@
+# Synthetic desktop contracts
+
+All paths below refer to the Maru source tree at commit `6c66d26823f3139b99a7d4be9be34e6aebd096fa`. The fixtures are independently constructed examples of those contracts. They contain no workspace records. The integration suite uses temporary directories and a fixed clock for transition comparisons.
+
+- `fixtures/active.md`, `fixtures/done.md` and inline CRLF, alias and nested-path cases
+  - `src-tauri/src/today_lifecycle.rs` in completed_task_content, run_complete and run_reopen
+  - `src-tauri/src/frontmatter/ops.rs` and `src-tauri/src/frontmatter/yaml.rs` for field placement and timestamp quoting
+  - `src-tauri/src/tasks.rs` in parse_task_status, target_path_for_bucket and conflict_free_path
+  - `src-tauri/src/document.rs` in revision_for for byte hashes
+- `fixtures/today.json`, `fixtures/completed.json` and `fixtures/reopened.json`
+  - `src-tauri/src/today.rs` in TodaySnapshot and YesterdayItem
+  - `src-tauri/src/today_store.rs` in note_task_transition, canonical_json and persist_snapshot. The fixture clock stands in for the wall clock when setting generatedAt. This path updates matching yesterday items and leaves the separate revisions directory alone.
+- `fixtures/events.jsonl`
+  - `src/components/today/TodayExecute.tsx` in runTransition supplies displayTitle, taskId and the logical day
+  - `src-tauri/src/today_lifecycle.rs` in run_complete and run_reopen and `src-tauri/src/today_store.rs` in append_task_event_for. JSON object order is immaterial.
+- `fixtures/outbox.json`
+  - `src-tauri/src/today_outbox.rs` in enqueue_record_in_transaction, set_record_status_in_transaction and has_synced_complete
+  - Each array member represents one file. The test checks the generated id against the filename, then compares all remaining fields. It marks a synthetic completion synced locally to exercise reopening.
+- `fixtures/tasks-log.md`
+  - `src-tauri/src/tasks.rs` in read_tasks_log and parse_tasks_log_line, plus `src/components/tasks/TasksPane.tsx` and `src/components/tasks/TasksRunsPanel.tsx` for the sync and apply lines
+  - All seven commands preserve structured entries, legacy lines with and without a leading dash, and blank lines byte for byte. An absent log stays absent. The desktop lifecycle writes events separately. New task log emission remains open.
+- Inline protected tasks and policy records
+  - `src-tauri/src/task_completion.rs` in policy, policy_path, guard_managed_task_write_with_permit and guard_managed_task_move. No desktop approval is simulated.
+- Inline status, calendar and cancellation cases
+  - `src-tauri/src/tasks.rs` in task_status_from_content, default_status_for_bucket_enum, update_task_details_in_transaction and update_task_details_does_not_move_calendar_when_status_is_unchanged. The CLI follows task details for cancellation. The separate run_cancel action in `src-tauri/src/today_lifecycle.rs` records a Today event.
+- Inline execution claim
+  - `src-tauri/src/task_execution_claims.rs` in valid_task_id, claim_path, guard_task_mutation and TaskMutationGuard::after_mutation. The CLI checks existence only. The synthetic record tests refusal without parsing or changing the claim.

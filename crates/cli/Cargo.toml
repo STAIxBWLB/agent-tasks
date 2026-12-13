@@ -1,0 +1,22 @@
+[package]
+name = "atask"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+serde_json.workspace = true
+atask-core = { path = "../core" }
+chrono.workspace = true
+clap = { version = "4", features = ["derive"] }
+
+[dev-dependencies]
+atask-frontmatter.workspace = true
+tempfile.workspace = true
+sha2.workspace = true
+
+[[test]]
+name = "offline"
+path = "../../tests/offline.rs"
