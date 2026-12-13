@@ -17,7 +17,7 @@ All paths below refer to the Maru source tree at commit `6c66d26823f3139b99a7d4b
   - `src-tauri/src/today_outbox.rs` in enqueue_record_in_transaction, set_record_status_in_transaction and has_synced_complete
   - Each array member represents one file. The test checks the generated id against the filename, then compares all remaining fields. It marks a synthetic completion synced locally to exercise reopening.
 - `fixtures/tasks-log.md`
-  - `src-tauri/src/tasks.rs` in parse_tasks_log_line and task_log_round_trips_structured_lines, plus `src/components/tasks/TasksRunsPanel.tsx` for the apply line
-  - The fixture preserves two existing lines byte for byte. The desktop lifecycle writes events separately. No paired log emission format was confirmed.
+  - `src-tauri/src/tasks.rs` in read_tasks_log and parse_tasks_log_line, plus `src/components/tasks/TasksPane.tsx` and `src/components/tasks/TasksRunsPanel.tsx` for the sync and apply lines
+  - All seven commands preserve structured entries, legacy lines with and without a leading dash, and blank lines byte for byte. An absent log stays absent. The desktop lifecycle writes events separately. New task log emission remains open.
 - Inline protected tasks and policy records
   - `src-tauri/src/task_completion.rs` in policy, policy_path, guard_managed_task_write_with_permit and guard_managed_task_move. No desktop approval is simulated.

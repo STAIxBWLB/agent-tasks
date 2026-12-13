@@ -290,6 +290,49 @@ fn desktop_complete_reopen() {
 }
 
 #[test]
+fn every_command_preserves_existing_or_absent_task_log() {
+    for existing in [true, false] {
+        let tmp = fixture(NOTE);
+        let root = tmp.path();
+        let log = root.join(LOG);
+        if !existing {
+            fs::remove_file(&log).unwrap();
+        }
+        let run = |args: &[&str]| {
+            let output = ok(root, args);
+            if existing {
+                assert_eq!(
+                    fs::read(&log).unwrap(),
+                    include_bytes!("fixtures/tasks-log.md"),
+                    "{args:?}"
+                );
+            } else {
+                assert!(!log.try_exists().unwrap(), "{args:?}");
+            }
+            output
+        };
+        run(&["list"]);
+        run(&["show", ACTIVE]);
+        let mut row = run(&["create", "Check task log"]);
+        for (command, options) in [
+            ("update", &["--title", "Edited"][..]),
+            ("move", &["backlog"][..]),
+            ("complete", &[][..]),
+            ("reopen", &[][..]),
+        ] {
+            let mut args = vec![
+                command,
+                row["path"].as_str().unwrap(),
+                "--expected-revision",
+                row["revision"].as_str().unwrap(),
+            ];
+            args.extend_from_slice(options);
+            row = run(&args);
+        }
+    }
+}
+
+#[test]
 fn pending_completion_is_not_synced() {
     let tmp = fixture(NOTE);
     let root = tmp.path();
