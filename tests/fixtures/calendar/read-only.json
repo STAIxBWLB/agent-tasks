@@ -1,0 +1,19 @@
+{
+  "case": "AC1 read-only and unresolved destinations reject before planning",
+  "config": "workspace.config.yaml",
+  "notes": {
+    "tasks/active/focus.md": "---\ntitle: Focus block\ncalendarStart: \"2026-07-21T10:00:00+09:00\"\n---\n"
+  },
+  "ledger": null,
+  "outbox": [],
+  "runs": [
+    { "destination": "shared", "dryRun": true, "expectedErrorPrefix": "calendar_destination_read_only" },
+    { "destination": "person@example.invalid", "dryRun": true, "expectedErrorPrefix": "calendar_destination_read_only" },
+    { "destination": "shared", "dryRun": false, "expectedErrorPrefix": "calendar_destination_read_only" },
+    { "destination": null, "dryRun": true, "configOverride": "task_management:\n  timezone: Asia/Seoul\n", "expectedErrorPrefix": "calendar_destination_unresolved" }
+  ],
+  "expected": {
+    "actions": [],
+    "postState": { "ledger": null, "outbox": [], "notesUnchanged": true, "providerCalls": 0 }
+  }
+}

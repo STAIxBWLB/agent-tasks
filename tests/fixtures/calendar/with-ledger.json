@@ -1,0 +1,38 @@
+{
+  "case": "AC1 preview with a schema 1 ledger",
+  "config": "workspace.config.yaml",
+  "destination": null,
+  "dryRun": true,
+  "ledger": {
+    "schema": 1,
+    "events": {
+      "evt-a": { "relPath": "tasks/active/a.md", "calendarId": "team@calendar.example.invalid", "payload": { "summary": "Same", "startIso": "2026-07-21T10:00:00+09:00", "endIso": "2026-07-21T11:00:00+09:00", "timeZone": "Asia/Seoul" }, "syncedAt": "2026-07-20T09:00:00+09:00" },
+      "evt-b": { "relPath": "tasks/active/b.md", "calendarId": "team@calendar.example.invalid", "payload": { "summary": "Moved", "startIso": "2026-07-21T12:00:00+09:00", "endIso": "2026-07-21T13:00:00+09:00", "timeZone": "Asia/Seoul" }, "syncedAt": "2026-07-20T09:00:00+09:00" },
+      "evt-c": { "relPath": "tasks/active/c.md", "calendarId": "team@calendar.example.invalid", "payload": { "summary": "Deleted note", "startIso": "2026-07-21T14:00:00+09:00", "endIso": "2026-07-21T15:00:00+09:00", "timeZone": "Asia/Seoul" }, "syncedAt": "2026-07-20T09:00:00+09:00" },
+      "evt-d": { "relPath": "calendar/d.md", "calendarId": "team@calendar.example.invalid", "payload": { "summary": "Times removed", "startIso": "2026-07-21T15:00:00+09:00", "endIso": "2026-07-21T16:00:00+09:00", "timeZone": "Asia/Seoul" }, "syncedAt": "2026-07-20T09:00:00+09:00" },
+      "evt-e": { "relPath": "tasks/active/e.md", "calendarId": "team@calendar.example.invalid", "payload": { "summary": "Cancelled", "startIso": "2026-07-21T16:00:00+09:00", "endIso": "2026-07-21T17:00:00+09:00", "timeZone": "Asia/Seoul" }, "syncedAt": "2026-07-20T09:00:00+09:00" }
+    }
+  },
+  "outbox": [],
+  "notes": {
+    "tasks/active/a.md": "---\ntitle: Same\ncalendarId: team@calendar.example.invalid\ncalendarEventId: evt-a\ncalendarStart: \"2026-07-21T10:00:00+09:00\"\ncalendarEnd: \"2026-07-21T11:00:00+09:00\"\n---\n",
+    "tasks/active/b.md": "---\ntitle: Moved\ncalendarId: team@calendar.example.invalid\ncalendarEventId: evt-b\ncalendarStart: \"2026-07-21T12:30:00+09:00\"\ncalendarEnd: \"2026-07-21T13:30:00+09:00\"\n---\n",
+    "tasks/active/e.md": "---\ntitle: Cancelled\nstatus: cancelled\ncalendarId: team@calendar.example.invalid\ncalendarEventId: evt-e\ncalendarStart: \"2026-07-21T16:00:00+09:00\"\ncalendarEnd: \"2026-07-21T17:00:00+09:00\"\n---\n",
+    "tasks/active/new.md": "---\ntitle: New block\ncalendarStart: \"2026-07-21T18:00:00+09:00\"\n---\n",
+    "calendar/d.md": "---\ntitle: Times removed\ncalendarId: team@calendar.example.invalid\ncalendarEventId: evt-d\n---\n",
+    "calendar/shared.md": "---\ntitle: Shared meeting\ncalendarId: shared\ncalendarEventId: evt-shared\ncalendarStart: \"2026-07-21T16:00:00+09:00\"\n---\n"
+  },
+  "expected": {
+    "destination": "team@calendar.example.invalid",
+    "actions": [
+      { "relPath": "tasks/active/b.md", "action": "patch", "eventId": "evt-b" },
+      { "relPath": "tasks/active/new.md", "action": "insert" },
+      { "relPath": "calendar/shared.md", "action": "skipForeign", "eventId": "evt-shared" },
+      { "relPath": "tasks/active/c.md", "action": "delete", "eventId": "evt-c" },
+      { "relPath": "calendar/d.md", "action": "delete", "eventId": "evt-d" },
+      { "relPath": "tasks/active/e.md", "action": "delete", "eventId": "evt-e" }
+    ],
+    "counts": { "scanned": 5, "inserts": 1, "patches": 1, "deletes": 3, "adopted": 0, "unchanged": 1, "skippedForeign": 1, "pending": 0 },
+    "postState": { "ledger": "unchanged", "outbox": [], "notesUnchanged": true, "providerCalls": 0 }
+  }
+}
