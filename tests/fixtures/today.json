@@ -1,0 +1,28 @@
+{
+  "logicalDay": "2026-07-21",
+  "generatedAt": "2026-07-21T08:00:00+09:00",
+  "revision": "f4203c83a4f4d262be81d239e576c49ea130b4a758456bbf3f3f9f1b726135aa",
+  "dayState": "unstarted",
+  "route": "prepare",
+  "stage": "prepare",
+  "timezone": "Asia/Seoul",
+  "dayStart": "04:00",
+  "sleepStart": "23:00",
+  "brainDump": "",
+  "yesterday": [
+    {
+      "taskId": "task-1",
+      "title": "Ship",
+      "status": "active"
+    },
+    {
+      "taskId": "task-2",
+      "title": "Stay",
+      "status": "active"
+    }
+  ],
+  "carryovers": [],
+  "captureDecisions": {},
+  "sources": [],
+  "unconfirmedContent": false
+}

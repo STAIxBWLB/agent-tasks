@@ -1,0 +1,485 @@
+use atask_core::{Change, Clock, Workspace};
+use atask_frontmatter::Document;
+use serde_json::Value;
+use sha2::{Digest, Sha256};
+use std::{
+    fs,
+    path::Path,
+    process::{Command, Stdio},
+    time::Duration,
+};
+use tempfile::TempDir;
+
+const ACTIVE: &str = "tasks/active/task.md";
+const ARCHIVE: &str = "tasks/archive/task.md";
+const NOTE: &str = include_str!("fixtures/active.md");
+const DONE: &str = include_str!("fixtures/done.md");
+const TODAY: &str = ".maru/today/2026-07-21.json";
+const LOG: &str = ".maru/tasks-log.md";
+const OUTBOX: &str = ".maru/today/outbox";
+const EVENTS: &str = ".maru/today/events/2026-07.jsonl";
+
+fn hash(input: &str) -> String {
+    format!("{:x}", Sha256::digest(input))
+}
+fn put(root: &Path, path: &str, raw: &str) {
+    let file = root.join(path);
+    fs::create_dir_all(file.parent().unwrap()).unwrap();
+    fs::write(file, raw).unwrap();
+}
+fn get(root: &Path, path: &str) -> String {
+    fs::read_to_string(root.join(path)).unwrap()
+}
+fn fixture(note: &str) -> TempDir {
+    let tmp = tempfile::tempdir().unwrap();
+    put(tmp.path(), ACTIVE, note);
+    put(
+        tmp.path(),
+        TODAY,
+        include_str!("fixtures/today.json").trim_end(),
+    );
+    put(tmp.path(), LOG, include_str!("fixtures/tasks-log.md"));
+    put(
+        tmp.path(),
+        ".maru/today/revisions/2026-07-21/previous.json",
+        include_str!("fixtures/today.json"),
+    );
+    tmp
+}
+fn cli(root: &Path, args: &[&str]) -> Command {
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_atask"));
+    cmd.arg("--workspace")
+        .arg(root)
+        .args(args)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    cmd
+}
+fn ok(root: &Path, args: &[&str]) -> Value {
+    let result = cli(root, args).output().unwrap();
+    assert!(
+        result.status.success(),
+        "{:?}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+    serde_json::from_slice(&result.stdout).unwrap()
+}
+fn refused(root: &Path, args: &[&str], why: &str) {
+    let result = cli(root, args).output().unwrap();
+    assert!(!result.status.success());
+    let msg = String::from_utf8_lossy(&result.stderr);
+    assert!(msg.contains(why), "{msg}");
+}
+fn clock(minute: u8) -> Clock {
+    Clock {
+        now: format!("2026-07-21T09:{minute:02}:00+09:00")
+            .parse()
+            .unwrap(),
+        day: "2026-07-21".parse().unwrap(),
+    }
+}
+
+#[test]
+fn round_trips_and_minimal_patches() {
+    let mixed = "---\r\n# header\r\nnested:\r\n  status: keep\r\n'uk': |\r\n  status: keep\r\n\"status\":  'open'   # keep\r\ntitle: \"A # B\" # title\r\n---\r\nBody\n---\r\n끝";
+    for raw in [
+        NOTE,
+        DONE,
+        mixed,
+        "# Bare\n",
+        "---\n---",
+        "",
+        "---\n# keep\n---\nbody",
+    ] {
+        let mut doc = Document::parse(raw).unwrap();
+        doc.patch("missing", None).unwrap();
+        assert_eq!(doc.raw().as_bytes(), raw.as_bytes());
+    }
+    let mut doc = Document::parse(mixed).unwrap();
+    doc.patch("status", Some("open")).unwrap();
+    assert_eq!(doc.raw(), mixed);
+    doc.patch("status", Some("in-progress")).unwrap();
+    doc.patch("title", Some("새 제목")).unwrap();
+    doc.patch("done", Some("2026-07-21")).unwrap();
+    assert_eq!(
+        doc.raw(),
+        mixed
+            .replace("'open'", "in-progress")
+            .replace("\"A # B\"", "\"새 제목\"")
+            .replace("\r\n---\r\nBody", "\r\ndone: 2026-07-21\r\n---\r\nBody")
+    );
+    doc.patch("title", None).unwrap();
+    assert!(doc.raw().contains("\r\n# title\r\n"));
+    assert!(Document::parse("---\nstatus: x\n").is_err());
+    let mut multiline = Document::parse("---\ntitle: |\n  long\n---\n").unwrap();
+    assert!(multiline.patch("title", Some("short")).is_err());
+}
+
+#[test]
+fn two_processes_block_then_one_conflicts() {
+    let tmp = fixture(NOTE);
+    let root = tmp.path();
+    let lock = Workspace::open(root).unwrap().lock().unwrap();
+    let mut children = ["first", "second"].map(|title| {
+        cli(
+            root,
+            &[
+                "update",
+                ACTIVE,
+                "--title",
+                title,
+                "--expected-revision",
+                &hash(NOTE),
+            ],
+        )
+        .spawn()
+        .unwrap()
+    });
+    std::thread::sleep(Duration::from_millis(150));
+    for child in &mut children {
+        assert!(child.try_wait().unwrap().is_none());
+    }
+    assert_eq!(get(root, ACTIVE), NOTE);
+    drop(lock);
+    let results = children.map(|c| c.wait_with_output().unwrap());
+    assert_eq!(results.iter().filter(|o| o.status.success()).count(), 1);
+    let loser = results.iter().find(|o| !o.status.success()).unwrap();
+    assert!(String::from_utf8_lossy(&loser.stderr).contains("task conflict"));
+    assert!(
+        ["first", "second"]
+            .iter()
+            .any(|s| get(root, ACTIVE) == NOTE.replace("Ship", s))
+    );
+}
+
+fn records(root: &Path) -> Vec<(String, Vec<u8>)> {
+    fn visit(root: &Path, here: &Path, files: &mut Vec<(String, Vec<u8>)>) {
+        for entry in fs::read_dir(here).unwrap() {
+            let path = entry.unwrap().path();
+            if path.is_dir() {
+                visit(root, &path, files)
+            } else if path.file_name().unwrap() != "atask.lock" {
+                files.push((
+                    path.strip_prefix(root).unwrap().display().to_string(),
+                    fs::read(path).unwrap(),
+                ));
+            }
+        }
+    }
+    let mut result = Vec::new();
+    visit(root, root, &mut result);
+    result.sort();
+    result
+}
+
+#[test]
+fn protected_and_stale_writes_change_no_records() {
+    for policy in ["true", "'true'", "false"] {
+        let note = NOTE.replace(
+            "title:",
+            &format!("maruCompletionRequired: {policy}\ntitle:"),
+        );
+        let tmp = fixture(&note);
+        let root = tmp.path();
+        if policy == "false" {
+            put(
+                root,
+                &format!(".maru/task-completion/policies/{}.json", hash("task-1")),
+                r#"{"taskId":"task-1","required":true,"revision":"r1"}"#,
+            );
+        }
+        let before = records(root);
+        let rev = hash(&note);
+        refused(
+            root,
+            &["complete", ACTIVE, "--expected-revision", &rev],
+            "Maru desktop",
+        );
+        refused(
+            root,
+            &["move", ACTIVE, "archive", "--expected-revision", &rev],
+            "Maru desktop",
+        );
+        refused(
+            root,
+            &[
+                "update",
+                ACTIVE,
+                "--status",
+                "done",
+                "--expected-revision",
+                &rev,
+            ],
+            "use complete",
+        );
+        refused(
+            root,
+            &["complete", ACTIVE, "--expected-revision", "stale"],
+            "task conflict",
+        );
+        assert_eq!(records(root), before);
+    }
+}
+
+fn outbox(root: &Path) -> Vec<Value> {
+    let mut rows = vec![];
+    for entry in fs::read_dir(root.join(OUTBOX)).unwrap() {
+        let path = entry.unwrap().path();
+        let mut v: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        let id = v.as_object_mut().unwrap().remove("id").unwrap();
+        assert_eq!(path.file_stem().unwrap().to_str(), id.as_str());
+        rows.push(v);
+    }
+    rows.sort_by_key(|r| r["op"].to_string());
+    rows
+}
+
+#[test]
+fn desktop_complete_reopen() {
+    let tmp = fixture(NOTE);
+    let root = tmp.path();
+    let ws = Workspace::open(root).unwrap();
+    let done = ws
+        .change(ACTIVE, &hash(NOTE), Change::Complete, &clock(0))
+        .unwrap();
+    assert_eq!(done.path, ARCHIVE);
+    assert_eq!(get(root, ARCHIVE), DONE);
+    assert_eq!(done.revision, hash(DONE));
+    assert_eq!(
+        get(root, TODAY),
+        include_str!("fixtures/completed.json").trim_end()
+    );
+    let mut expected: Vec<Value> =
+        serde_json::from_str(include_str!("fixtures/outbox.json")).unwrap();
+    assert_eq!(outbox(root), expected[..1]);
+    let file = fs::read_dir(root.join(OUTBOX))
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap()
+        .path();
+    let mut record: Value = serde_json::from_slice(&fs::read(&file).unwrap()).unwrap();
+    record["status"] = "synced".into();
+    fs::write(file, serde_json::to_vec(&record).unwrap()).unwrap();
+    expected[0]["status"] = "synced".into();
+    let active = ws
+        .change(ARCHIVE, &done.revision, Change::Reopen, &clock(1))
+        .unwrap();
+    assert_eq!(active.path, ACTIVE);
+    assert_eq!(get(root, ACTIVE), NOTE);
+    assert_eq!(active.revision, hash(NOTE));
+    assert_eq!(outbox(root), expected);
+    assert_eq!(
+        get(root, TODAY),
+        include_str!("fixtures/reopened.json").trim_end()
+    );
+    let lines = |s: &str| {
+        s.lines()
+            .map(|l| serde_json::from_str::<Value>(l).unwrap())
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(
+        lines(&get(root, EVENTS)),
+        lines(include_str!("fixtures/events.jsonl"))
+    );
+    assert_eq!(get(root, LOG), include_str!("fixtures/tasks-log.md"));
+    assert_eq!(
+        get(root, ".maru/today/revisions/2026-07-21/previous.json"),
+        include_str!("fixtures/today.json")
+    );
+}
+
+#[test]
+fn pending_completion_is_not_synced() {
+    let tmp = fixture(NOTE);
+    let root = tmp.path();
+    let done = ok(
+        root,
+        &[
+            "complete",
+            ACTIVE,
+            "--expected-revision",
+            &hash(NOTE),
+            "--day",
+            "2026-07-21",
+        ],
+    );
+    refused(
+        root,
+        &["complete", ACTIVE, "--expected-revision", &hash(NOTE)],
+        "task conflict",
+    );
+    ok(
+        root,
+        &[
+            "reopen",
+            ARCHIVE,
+            "--expected-revision",
+            done["revision"].as_str().unwrap(),
+            "--day",
+            "2026-07-21",
+        ],
+    );
+    assert_eq!(outbox(root).len(), 1);
+    assert_eq!(outbox(root)[0]["status"], "ready");
+    assert_eq!(get(root, ACTIVE), NOTE);
+}
+
+#[test]
+fn canonical_status_and_collision_safe_moves() {
+    let legacy = NOTE.replace("status: active", "status: open");
+    let tmp = fixture(&legacy);
+    let root = tmp.path();
+    assert_eq!(ok(root, &["list"])[0]["status"], "active");
+    assert_eq!(ok(root, &["show", ACTIVE])["revision"], hash(&legacy));
+    refused(
+        root,
+        &[
+            "update",
+            ACTIVE,
+            "--status",
+            "open",
+            "--expected-revision",
+            &hash(&legacy),
+        ],
+        "invalid value",
+    );
+    let edited = ok(
+        root,
+        &[
+            "update",
+            ACTIVE,
+            "--status",
+            "active",
+            "--expected-revision",
+            &hash(&legacy),
+        ],
+    );
+    assert_eq!(get(root, ACTIVE), NOTE);
+    put(root, "tasks/backlog/task.md", "occupied");
+    let moved = ok(
+        root,
+        &[
+            "move",
+            ACTIVE,
+            "backlog",
+            "--expected-revision",
+            edited["revision"].as_str().unwrap(),
+        ],
+    );
+    assert_eq!(moved["path"], "tasks/backlog/task-2.md");
+    assert_eq!(get(root, "tasks/backlog/task.md"), "occupied");
+    assert_eq!(get(root, "tasks/backlog/task-2.md"), NOTE);
+    let created = ok(
+        root,
+        &[
+            "create",
+            "Quote: #1\nmaruCompletionRequired: true",
+            "--status",
+            "in-progress",
+        ],
+    );
+    let raw = get(root, created["path"].as_str().unwrap());
+    let doc = Document::parse(&raw).unwrap();
+    assert!(doc.field("maruCompletionRequired").is_none());
+    assert_eq!(doc.field("status").unwrap(), "in-progress");
+}
+
+#[test]
+fn workspace_and_path_checks() {
+    let invalid = tempfile::tempdir().unwrap();
+    assert!(Workspace::open(invalid.path()).is_err());
+    assert!(records(invalid.path()).is_empty());
+    let tmp = fixture(NOTE);
+    let ws = Workspace::open(tmp.path()).unwrap();
+    assert!(ws.show("tasks/active/../active/task.md").is_err());
+    assert!(ws.show("tasks/active/../../elsewhere.md").is_err());
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink(invalid.path(), tmp.path().join("tasks/archive")).unwrap();
+        assert!(
+            ws.change(ACTIVE, &hash(NOTE), Change::Complete, &clock(0))
+                .is_err()
+        );
+        assert!(records(invalid.path()).is_empty());
+        assert!(!tmp.path().join(OUTBOX).exists());
+        assert_eq!(get(tmp.path(), ACTIVE), NOTE);
+    }
+}
+
+#[test]
+fn prepare_failure_precedes_note_and_event_failure_follows_ready() {
+    let tmp = fixture(NOTE);
+    let root = tmp.path();
+    let ws = Workspace::open(root).unwrap();
+    put(root, OUTBOX, "blocked");
+    assert!(
+        ws.change(ACTIVE, &hash(NOTE), Change::Complete, &clock(0))
+            .is_err()
+    );
+    assert_eq!(get(root, ACTIVE), NOTE);
+    assert!(!root.join(ARCHIVE).exists());
+    assert!(!root.join(EVENTS).exists());
+    fs::remove_file(root.join(OUTBOX)).unwrap();
+    put(root, ".maru/today/events", "blocked");
+    let task = ws
+        .change(ACTIVE, &hash(NOTE), Change::Complete, &clock(0))
+        .unwrap();
+    assert_eq!(task.path, ARCHIVE);
+    assert_eq!(get(root, ARCHIVE), DONE);
+    assert_eq!(outbox(root)[0]["status"], "ready");
+    assert_eq!(
+        get(root, TODAY),
+        include_str!("fixtures/completed.json").trim_end()
+    );
+}
+
+#[test]
+fn ambiguous_policy_cannot_be_interpreted_as_absent() {
+    for header in [
+        "﻿---\nmaruCompletionRequired: true",
+        "---\nmaruCompletionRequired: true\nmaruCompletionRequired: false",
+        "---\n<<: {maruCompletionRequired: true}",
+        "---\nmaruCompletionRequired: [",
+    ] {
+        let raw = format!("{header}\nstatus: active\ngoogleTaskId: g-1\n---\nBody");
+        let tmp = fixture(&raw);
+        let root = tmp.path();
+        let before = records(root);
+        assert!(
+            Workspace::open(root)
+                .unwrap()
+                .change(ACTIVE, &hash(&raw), Change::Complete, &clock(0))
+                .is_err()
+        );
+        assert_eq!(records(root), before);
+    }
+}
+
+#[test]
+fn local_transition_preserves_nested_paths_and_leaves_unrelated_day_alone() {
+    let raw = "---\r\ntaskId: local\r\nstatus: open # retain\r\n---\r\n# Local\r\nbody";
+    let tmp = fixture(NOTE);
+    let root = tmp.path();
+    let nested = "tasks/active/sub/local.md";
+    put(root, nested, raw);
+    let ws = Workspace::open(root).unwrap();
+    let done = ws
+        .change(nested, &hash(raw), Change::Complete, &clock(0))
+        .unwrap();
+    assert_eq!(done.path, "tasks/archive/sub/local.md");
+    assert!(!root.join(OUTBOX).exists());
+    assert_eq!(
+        get(root, TODAY),
+        include_str!("fixtures/today.json").trim_end()
+    );
+    let reopened = ws
+        .change(&done.path, &done.revision, Change::Reopen, &clock(1))
+        .unwrap();
+    assert_eq!(reopened.path, nested);
+    assert_eq!(
+        get(root, nested),
+        raw.replace("status: open", "status: active")
+    );
+    assert!(!root.join(OUTBOX).exists());
+}
