@@ -1,5 +1,11 @@
 //! Plan from a complete synthetic note scan. Only simulation enqueues work.
-use crate::{Workspace, outbox::Record, simulation::Simulation, storage::atomic, text};
+use crate::{
+    Workspace,
+    outbox::{MissingUpserts, Record},
+    simulation::Simulation,
+    storage::atomic,
+    text,
+};
 use anyhow::{Context, Result, ensure};
 use atask_frontmatter::Document;
 use chrono::{DateTime, Duration, NaiveDateTime, TimeZone, Utc};
@@ -128,9 +134,9 @@ impl Ledger {
             })?)?;
         ws.ensure_unclaimed(&doc)?;
         validate_links(&doc)?;
-        let (key, dest) = sim.destination(None)?;
+        let (_, dest) = sim.destination(None)?;
         ensure!(
-            calendar(&doc).is_none_or(|v| v == key || v == dest),
+            calendar(&doc).is_none_or(|v| sim.matches_calendar(&v, dest)),
             "note now targets a foreign calendar. Reconcile before replay"
         );
         let linked = backref(&doc);
@@ -147,12 +153,9 @@ impl Ledger {
                 cancelled(&doc) || payload(&doc, path, sim)?.is_none(),
                 "event has a live note. Preview sync before deleting"
             );
-        } else {
-            ensure!(
-                !cancelled(&doc) && payload(&doc, path, sim)?.as_ref() == Some(&r["calendar"]),
-                "calendar note changed. Preview sync before replay"
-            );
         }
+        // An upsert sends the queued snapshot. The next sync reconciles
+        // subsequent note edits against that exact payload in the ledger.
         Ok(())
     }
 
@@ -242,7 +245,6 @@ fn instant(s: &str, tz: Tz) -> Result<DateTime<Tz>> {
 
 fn payload(doc: &Document, path: &str, sim: &Simulation) -> Result<Option<Value>> {
     validate_field(doc, "calendarStart", "calendar_start")?;
-    validate_field(doc, "calendarEnd", "calendar_end")?;
     let Some(start) = text(doc, "calendarStart").or_else(|| text(doc, "calendar_start")) else {
         return Ok(None);
     };
@@ -253,19 +255,18 @@ fn payload(doc: &Document, path: &str, sim: &Simulation) -> Result<Option<Value>
         .parse()
         .context("invalid timezone. Use an IANA time zone")?;
     let start = instant(&start, tz)?;
-    let end = text(doc, "calendarEnd")
-        .or_else(|| text(doc, "calendar_end"))
-        .map(|s| instant(&s, tz))
-        .transpose()?
-        .unwrap_or(
-            start
-                .checked_add_signed(Duration::hours(1))
-                .context("time overflow. Check calendarStart")?,
-        );
-    ensure!(
-        end > start,
-        "invalid interval. Set calendarEnd after calendarStart"
-    );
+    let end = ["calendarEnd", "calendar_end"]
+        .iter()
+        .find_map(|key| {
+            doc.field(key)?
+                .as_str()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+        })
+        .and_then(|s| instant(s, tz).ok())
+        .filter(|end| *end > start)
+        .or_else(|| start.checked_add_signed(Duration::hours(1)))
+        .context("time overflow. Check calendarStart")?;
     let summary = text(doc, "title").unwrap_or_else(|| {
         path.rsplit('/')
             .next()
@@ -296,8 +297,79 @@ pub struct CalendarPlan {
     pub dry_run: bool,
     pub actions: Vec<CalendarAction>,
     pub counts: Value,
+    pub superseded: BTreeSet<String>,
+    pub held: BTreeMap<String, String>,
     #[serde(skip)]
     moved: Vec<(String, String)>,
+}
+
+// Maru patterns use full relative paths when a slash is present, otherwise
+// each path segment is matched independently. No negation or character classes.
+struct Ignore(Vec<String>);
+impl Ignore {
+    fn load(ws: &Workspace) -> Result<Self> {
+        let mut patterns = [".DS_Store", ".gitkeep", ".keep", "Thumbs.db", "Icon\r"]
+            .map(String::from)
+            .to_vec();
+        for name in [".maruignore", ".anchorignore"] {
+            let file = ws.checked(name)?;
+            if !file.try_exists()? {
+                continue;
+            }
+            let raw = fs::read_to_string(file).with_context(|| {
+                format!("incomplete calendar scan. Check permissions and encoding of {name}")
+            })?;
+            for line in raw.lines().map(str::trim).filter(|s| !s.starts_with('#')) {
+                let normalized = line.replace('\\', "/");
+                let pattern = normalized.trim_matches('/');
+                if !pattern.is_empty() {
+                    patterns.push(pattern.into());
+                }
+            }
+            break;
+        }
+        Ok(Self(patterns))
+    }
+    fn matches(&self, path: &str) -> bool {
+        self.0.iter().any(|pattern| {
+            if pattern.contains(['*', '?']) {
+                if pattern.contains('/') {
+                    wildcard(pattern, path)
+                } else {
+                    path.split('/').any(|part| wildcard(pattern, part))
+                }
+            } else {
+                path.strip_prefix(pattern)
+                    .is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
+                    || path.split('/').any(|part| part == pattern)
+            }
+        })
+    }
+}
+
+fn wildcard(pattern: &str, text: &str) -> bool {
+    let mut pattern = pattern.chars();
+    let mut text = text.chars();
+    let mut retry = None;
+    while let Some(c) = text.clone().next() {
+        match pattern.next() {
+            Some('*') => retry = Some((pattern.clone(), text.clone())),
+            Some(p) if p == '?' || p == c => {
+                text.next();
+            }
+            _ => {
+                let Some((p, t)) = &mut retry else {
+                    return false;
+                };
+                if t.next().is_none() {
+                    return false;
+                }
+                pattern = p.clone();
+                text = t.clone();
+            }
+        }
+    }
+    pattern.all(|p| p == '*')
 }
 
 fn plan_sync(
@@ -307,6 +379,7 @@ fn plan_sync(
     records: &[Record],
     destination: &str,
 ) -> Result<CalendarPlan> {
+    let ignore = Ignore::load(ws)?;
     let mut paths = Vec::new();
     for name in ["tasks", "calendar"] {
         let dir = ws.checked(name)?;
@@ -340,16 +413,20 @@ fn plan_sync(
                     !p.contains(['\\', ':']),
                     "invalid note path. Use relative workspace paths"
                 );
-                bucket.push(p);
+                if !ignore.matches(&p) {
+                    bucket.push(p);
+                }
             }
         }
         bucket.sort();
         paths.extend(bucket);
     }
-    let (key, _) = sim.destination(None)?;
+    let missing = MissingUpserts::inspect(ws, sim, records);
     let pending: Vec<_> = records
         .iter()
-        .filter(|r| r.calendar() && r.data["status"] != "synced")
+        .filter(|r| {
+            r.calendar() && r.data["status"] != "synced" && !missing.superseded.contains(r.id())
+        })
         .collect();
     let busy = |path: &str, id: Option<&str>| {
         pending.iter().any(|r| {
@@ -374,7 +451,7 @@ fn plan_sync(
         let calendar = calendar(&doc);
         let other = calendar
             .as_ref()
-            .is_some_and(|s| s != destination && s != key);
+            .is_some_and(|s| !sim.matches_calendar(s, destination));
         if let Some(id) = &id {
             if other {
                 foreign.insert(id.clone());
@@ -414,7 +491,7 @@ fn plan_sync(
             continue;
         };
         scanned += 1;
-        let action = if busy(&path, id.as_deref()) {
+        let action = if busy(&path, id.as_deref()) || (id.is_none() && !missing.held.is_empty()) {
             "pending"
         } else if let Some(id) = &id {
             if !live.insert(id.clone()) {
@@ -484,6 +561,8 @@ fn plan_sync(
         dry_run: true,
         actions,
         counts,
+        superseded: missing.superseded,
+        held: missing.held,
         moved,
     })
 }
@@ -493,7 +572,9 @@ impl Workspace {
         let sim = Simulation::open(self, simulate)?;
         let (_, dest) = sim.destination(requested)?;
         let mut ledger = Ledger::load(self)?;
-        let mut plan = plan_sync(self, &sim, &ledger, &self.records()?, dest)?;
+        let records = self.records()?;
+        self.check_inserts(&records)?;
+        let mut plan = plan_sync(self, &sim, &ledger, &records, dest)?;
         if !simulate {
             return Ok(plan);
         }
@@ -540,6 +621,12 @@ impl Workspace {
             ledger.authorize(&sim, &record)?;
             ledger.validate_note(self, &sim, &record, None)?;
             queue.push(record);
+        }
+        // The scan and every draft were validated under the same workspace lock.
+        for record in &records {
+            if plan.superseded.contains(record.id()) {
+                record.discard_unsent()?;
+            }
         }
         if ledger_changed {
             ledger.save(self)?;

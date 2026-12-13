@@ -5,7 +5,11 @@ use atask_frontmatter::Document;
 use chrono::Utc;
 use serde::Serialize;
 use serde_json::{Value, json};
-use std::{collections::BTreeMap, fs, path::PathBuf};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    fs,
+    path::PathBuf,
+};
 
 const OUTBOX: &str = ".maru/today/outbox";
 
@@ -14,6 +18,16 @@ pub(crate) struct Record {
     pub data: Value,
 }
 impl Record {
+    pub fn id(&self) -> &str {
+        self.data["id"].as_str().unwrap()
+    }
+
+    pub fn discard_unsent(&self) -> Result<()> {
+        fs::remove_file(&self.path).with_context(|| format!(
+            "cannot remove superseded record {}. Check outbox permissions and run calendar sync --dry-run", self.id()
+        ))
+    }
+
     fn save(&self) -> Result<()> {
         atomic(&self.path, &serde_json::to_vec_pretty(&self.data)?, false)
             .context("cannot save outbox status. Check permissions and inspect google status before retrying")
@@ -74,6 +88,52 @@ fn uncertain(r: &Value) -> bool {
 pub struct DrainReport {
     synced: Vec<String>,
     failed: Vec<String>,
+    held: BTreeMap<String, String>,
+}
+
+// A receipt, attempted call or uncertain outcome can belong to a moved note.
+// Until the original path is restored, a new insert could duplicate that event.
+#[derive(Default)]
+pub(crate) struct MissingUpserts {
+    pub superseded: BTreeSet<String>,
+    pub held: BTreeMap<String, String>,
+}
+
+impl MissingUpserts {
+    pub fn inspect(ws: &Workspace, sim: &Simulation, records: &[Record]) -> Self {
+        let mut missing = Self::default();
+        for record in records {
+            let r = &record.data;
+            if r["op"] != "calendarUpsert" || r["status"] == "synced" {
+                continue;
+            }
+            let path = r["taskPath"].as_str().unwrap();
+            let file = ws.fixture_note(path);
+            if file.as_ref().is_ok_and(|p| p.is_file()) {
+                continue;
+            }
+            let id = record.id();
+            let never_sent = r["status"] == "ready"
+                && r["attempts"] == 0
+                && !uncertain(r)
+                && !sim.has_receipt(id);
+            if never_sent {
+                if file.is_ok_and(|p| {
+                    matches!(p.try_exists(), Ok(false)) && p.parent().is_some_and(|d| d.is_dir())
+                }) && r["calendarId"]
+                    .as_str()
+                    .is_some_and(|v| sim.destination(Some(v)).is_ok())
+                {
+                    missing.superseded.insert(id.into());
+                }
+            } else if record.insert() {
+                missing.held.insert(id.into(), format!(
+                    "calendar insert {id} has no accessible note at {path:?}. Put the note back at that path, reconcile any uncertain outcome, run google drain, then move it"
+                ));
+            }
+        }
+        missing
+    }
 }
 
 impl Workspace {
@@ -169,17 +229,19 @@ impl Workspace {
     // Reserve each note once per provider object kind, including failed or
     // interrupted inserts which can still be retried. A receipt does not
     // release the reservation until the note and record have been settled.
-    fn check_inserts(&self, records: &[Record]) -> Result<()> {
+    pub(crate) fn check_inserts(&self, records: &[Record]) -> Result<()> {
         let mut inserts = BTreeMap::new();
         for r in records
             .iter()
             .filter(|r| r.insert() && r.data["status"] != "synced")
         {
             let path = r.data["taskPath"].as_str().unwrap();
-            let file = self.fixture_note(path)?;
-            let identity = file.canonicalize().with_context(|| {
-                format!("missing insert note {path:?}. Restore it before replay")
-            })?;
+            // Missing notes remain reserved by path. Their recovery is per record.
+            let identity = self
+                .fixture_note(path)
+                .ok()
+                .and_then(|p| p.canonicalize().ok())
+                .unwrap_or_else(|| self.root.join(path));
             let id = r.data["id"].as_str().unwrap();
             if let Some(first) = inserts.insert((r.calendar(), identity), id) {
                 anyhow::bail!(
@@ -254,51 +316,77 @@ impl Workspace {
         record.save()
     }
 
+    fn preflight(
+        &self,
+        sim: &Simulation,
+        ledger: &Ledger,
+        record: &Record,
+        missing: &MissingUpserts,
+    ) -> Result<Option<String>> {
+        let data = &record.data;
+        let note = data["taskPath"].as_str().unwrap();
+        self.fixture_note(note)?;
+        let receipt = sim.receipt(data)?;
+        if record.calendar() {
+            ledger.authorize(sim, data)?;
+            ensure!(
+                !missing.superseded.contains(record.id()),
+                "note missing at {note:?}. Run calendar sync --dry-run, then calendar sync --simulate to replace the unsent snapshot"
+            );
+            if record.insert()
+                && receipt.is_none()
+                && let Some(reason) = missing.held.values().next()
+            {
+                anyhow::bail!("new calendar insert held. {reason}");
+            }
+            ledger.validate_note(self, sim, data, receipt.as_deref())?;
+        } else if data["op"] == "upsert" {
+            self.task_upsert(data, receipt.as_deref(), false)?;
+            ensure!(
+                data["payload"]["title"].is_string(),
+                "missing task upsert payload. Repair the outbox before replay"
+            );
+        } else {
+            ensure!(
+                data["googleTaskId"] != "",
+                "missing task id. Repair the outbox before replay"
+            );
+        }
+        Ok(receipt)
+    }
+
     pub fn drain(&self) -> Result<DrainReport> {
         let mut sim = Simulation::open(self, true)?;
         let mut ledger = Ledger::load(self)?;
-        let mut due = Vec::new();
-        // Preflight the whole batch before the first effect. Reject foreign
-        // destinations even when a valid operation sorts ahead of them.
         let records = self.records()?;
         self.check_inserts(&records)?;
-        for r in records {
-            if !r.ready(self)? {
+        let missing = MissingUpserts::inspect(self, &sim, &records);
+        let mut report = DrainReport {
+            held: missing.held.clone(),
+            ..Default::default()
+        };
+        for mut record in records {
+            let id = record.id().to_owned();
+            if report.held.contains_key(&id) {
                 continue;
             }
-            let data = &r.data;
-            let note = data["taskPath"].as_str().unwrap();
-            self.fixture_note(note)?;
-            let receipt = sim.receipt(data)?;
-            if r.calendar() {
-                ledger.authorize(&sim, data)?;
-                ledger.validate_note(self, &sim, data, receipt.as_deref())?;
-            } else if data["op"] == "upsert" {
-                self.task_upsert(data, receipt.as_deref(), false)?;
-                ensure!(
-                    data["payload"]["title"].is_string(),
-                    "missing task upsert payload. Repair the outbox before replay"
-                );
-            } else {
-                ensure!(
-                    data["googleTaskId"] != "",
-                    "missing task id. Repair the outbox before replay"
-                );
-            }
-            due.push((r, receipt));
-        }
-        let mut report = DrainReport::default();
-        for (mut record, receipt) in due {
-            let id = record.data["id"].as_str().unwrap().to_string();
+            // Check just before each effect. Earlier records can change the
+            // ledger or the note, and a local conflict must leave this ID intact.
+            let receipt = match record.ready(self).and_then(|ready| {
+                ready
+                    .then(|| self.preflight(&sim, &ledger, &record, &missing))
+                    .transpose()
+            }) {
+                Ok(None) => continue,
+                Ok(Some(receipt)) => receipt,
+                Err(error) => {
+                    report.held.insert(id, format!("{error:#}. Inspect google status and repair this fixture record before running google drain"));
+                    continue;
+                }
+            };
             let result = if receipt.is_some() {
                 receipt
             } else {
-                if record.calendar() {
-                    ledger.authorize(&sim, &record.data)?;
-                } else if record.data["op"] == "upsert" {
-                    // A preceding record in this batch can have linked the note.
-                    self.task_upsert(&record.data, None, false)?;
-                }
                 record.data["status"] = json!("syncing");
                 record.data["attempts"] = json!(
                     record.data["attempts"]

@@ -154,9 +154,35 @@ impl Simulation {
             .context(MISSING)?;
         ensure!(
             requested.is_none_or(|v| v == id || v == key),
-            "calendar_destination_not_default: omit --destination or select the configured default"
+            "calendar_destination_not_default: check the fixture destination and reconcile the outbox with the configured default"
         );
         Ok((key, id))
+    }
+
+    // Notes may use another writable key for the same calendar. Explicit
+    // destination overrides still have to name the configured default.
+    pub fn matches_calendar(&self, note: &str, dest: &str) -> bool {
+        let Some(config) = self
+            .settings
+            .google
+            .as_ref()
+            .and_then(|g| g.calendar.as_ref())
+        else {
+            return false;
+        };
+        note == dest
+            || (!config
+                .read_only
+                .iter()
+                .any(|(key, c)| key == note || c.id.trim() == note)
+                && config
+                    .calendars
+                    .get(note)
+                    .is_some_and(|c| c.id.trim() == dest))
+    }
+
+    pub fn has_receipt(&self, id: &str) -> bool {
+        self.fixture.receipts.contains_key(id)
     }
 
     fn save(&self) -> Result<()> {
