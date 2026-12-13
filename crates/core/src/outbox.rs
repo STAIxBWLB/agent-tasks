@@ -190,26 +190,32 @@ impl Workspace {
         Ok(())
     }
 
-    fn task_insert(&self, data: &Value, receipt: Option<&str>, bind: bool) -> Result<()> {
+    fn task_upsert(&self, data: &Value, result: Option<&str>, bind: bool) -> Result<()> {
         let file = self.checked(data["taskPath"].as_str().unwrap())?;
         let raw = fs::read_to_string(&file)
-            .context("cannot read task insert note. Restore the fixture note before replay")?;
+            .context("cannot read task upsert note. Restore the fixture note before replay")?;
         let mut doc = Document::parse(&raw)?;
         self.ensure_unclaimed(&doc)?;
-        ensure!(
-            doc.field("googleTaskId")
-                .is_none_or(|v| v.is_string() || v.is_null()),
-            "invalid googleTaskId. Restore a single task ID before replay"
-        );
-        if let Some(id) = text(&doc, "googleTaskId") {
+        for key in ["googleTaskId", "googleTaskListId"] {
             ensure!(
-                Some(id.as_str()) == receipt,
-                "task already linked. Reconcile the existing googleTaskId before retrying"
+                doc.field(key).is_none_or(|v| v.is_string() || v.is_null()),
+                "invalid {key}. Restore a single ID before replay"
             );
         }
+        let expected = result.unwrap_or_else(|| data["googleTaskId"].as_str().unwrap());
+        let current = text(&doc, "googleTaskId");
+        ensure!(
+            current.as_deref().is_none_or(|id| id == expected),
+            "task relinked. Reconcile the existing googleTaskId with the outbox before retrying"
+        );
         if bind {
-            doc.patch("googleTaskId", receipt)?;
-            if let Some(list) = data["googleTaskListId"].as_str() {
+            // The note may have acquired a newer list since the record was queued.
+            if current.is_none() {
+                doc.patch("googleTaskId", Some(expected))?;
+            }
+            if text(&doc, "googleTaskListId").is_none()
+                && let Some(list) = data["googleTaskListId"].as_str()
+            {
                 doc.patch("googleTaskListId", Some(list))?;
             }
             if raw != doc.raw() {
@@ -268,9 +274,7 @@ impl Workspace {
                 ledger.authorize(&sim, data)?;
                 ledger.validate_note(self, &sim, data, receipt.as_deref())?;
             } else if data["op"] == "upsert" {
-                if r.insert() {
-                    self.task_insert(data, receipt.as_deref(), false)?;
-                }
+                self.task_upsert(data, receipt.as_deref(), false)?;
                 ensure!(
                     data["payload"]["title"].is_string(),
                     "missing task upsert payload. Repair the outbox before replay"
@@ -291,6 +295,9 @@ impl Workspace {
             } else {
                 if record.calendar() {
                     ledger.authorize(&sim, &record.data)?;
+                } else if record.data["op"] == "upsert" {
+                    // A preceding record in this batch can have linked the note.
+                    self.task_upsert(&record.data, None, false)?;
                 }
                 record.data["status"] = json!("syncing");
                 record.data["attempts"] = json!(
@@ -308,8 +315,8 @@ impl Workspace {
                     ledger.settle(self, &record.data, &remote_id, sim.destination(None)?.1)
                         .context("fake calendar call committed. Inspect the note and ledger, then resume google drain")?;
                 }
-                if !record.calendar() && record.insert() {
-                    self.task_insert(&record.data, Some(&remote_id), true)
+                if record.data["op"] == "upsert" {
+                    self.task_upsert(&record.data, Some(&remote_id), true)
                         .context(
                             "fake task call committed. Inspect the note and resume google drain",
                         )?;

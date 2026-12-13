@@ -127,7 +127,7 @@ impl Ledger {
                 format!("inspect missing calendar note {path:?} before replay")
             })?)?;
         ws.ensure_unclaimed(&doc)?;
-        validate_fields(&doc)?;
+        validate_links(&doc)?;
         let (key, dest) = sim.destination(None)?;
         ensure!(
             calendar(&doc).is_none_or(|v| v == key || v == dest),
@@ -142,15 +142,14 @@ impl Ledger {
                 || (linked.is_none() && (original.is_empty() || deleting)),
             "note now points at another event. Reconcile before replay"
         );
-        let desired = payload(&doc, path, sim)?;
         if deleting {
             ensure!(
-                desired.is_none() || cancelled(&doc),
+                cancelled(&doc) || payload(&doc, path, sim)?.is_none(),
                 "event has a live note. Preview sync before deleting"
             );
         } else {
             ensure!(
-                !cancelled(&doc) && desired.as_ref() == Some(&r["calendar"]),
+                !cancelled(&doc) && payload(&doc, path, sim)?.as_ref() == Some(&r["calendar"]),
                 "calendar note changed. Preview sync before replay"
             );
         }
@@ -199,25 +198,23 @@ impl Ledger {
 }
 
 // A malformed or ambiguous value must never look like a missing link or time.
-fn validate_fields(doc: &Document) -> Result<()> {
-    for (key, alias) in [
-        ("calendarId", "calendar_id"),
-        ("calendarEventId", "calendar_event_id"),
-        ("calendarStart", "calendar_start"),
-        ("calendarEnd", "calendar_end"),
-    ] {
-        for k in [key, alias] {
-            ensure!(
-                doc.field(k).is_none_or(|v| v.is_null() || v.is_string()),
-                "invalid {k}. Use a single string or remove the field"
-            );
-        }
-        if let (Some(a), Some(b)) = (text(doc, key), text(doc, alias)) {
-            ensure!(
-                a == b,
-                "conflicting {key} and {alias}. Keep one value before syncing"
-            );
-        }
+fn validate_links(doc: &Document) -> Result<()> {
+    validate_field(doc, "calendarId", "calendar_id")?;
+    validate_field(doc, "calendarEventId", "calendar_event_id")
+}
+
+fn validate_field(doc: &Document, key: &str, alias: &str) -> Result<()> {
+    for k in [key, alias] {
+        ensure!(
+            doc.field(k).is_none_or(|v| v.is_null() || v.is_string()),
+            "invalid {k}. Use a single string or remove the field"
+        );
+    }
+    if let (Some(a), Some(b)) = (text(doc, key), text(doc, alias)) {
+        ensure!(
+            a == b,
+            "conflicting {key} and {alias}. Keep one value before syncing"
+        );
     }
     Ok(())
 }
@@ -244,6 +241,8 @@ fn instant(s: &str, tz: Tz) -> Result<DateTime<Tz>> {
 }
 
 fn payload(doc: &Document, path: &str, sim: &Simulation) -> Result<Option<Value>> {
+    validate_field(doc, "calendarStart", "calendar_start")?;
+    validate_field(doc, "calendarEnd", "calendar_end")?;
     let Some(start) = text(doc, "calendarStart").or_else(|| text(doc, "calendar_start")) else {
         return Ok(None);
     };
@@ -297,6 +296,8 @@ pub struct CalendarPlan {
     pub dry_run: bool,
     pub actions: Vec<CalendarAction>,
     pub counts: Value,
+    #[serde(skip)]
+    moved: Vec<(String, String)>,
 }
 
 fn plan_sync(
@@ -356,6 +357,7 @@ fn plan_sync(
         })
     };
     let mut actions = vec![];
+    let mut moved = Vec::new();
     let mut scanned = 0;
     let mut unchanged = 0;
     let mut live = BTreeSet::new();
@@ -367,7 +369,7 @@ fn plan_sync(
         })?;
         let doc = Document::parse(&raw)
             .with_context(|| format!("incomplete calendar scan. Repair frontmatter in {path:?}"))?;
-        validate_fields(&doc).with_context(|| format!("check calendar fields in {path:?}"))?;
+        validate_links(&doc).with_context(|| format!("check calendar fields in {path:?}"))?;
         let id = backref(&doc);
         let calendar = calendar(&doc);
         let other = calendar
@@ -380,19 +382,39 @@ fn plan_sync(
                 refs.entry(id.clone()).or_insert_with(|| path.clone());
             }
         }
-        let Some(data) = payload(&doc, &path, sim)? else {
-            continue;
-        };
-        scanned += 1;
         let entry = id
             .as_ref()
             .map(|id| &ledger.0["events"][id])
             .filter(|v| !v.is_null());
-        let action = if other || entry.is_some_and(|e| e["calendarId"] != destination) {
-            "skipForeign"
-        } else if cancelled(&doc) {
+        let skip = other || entry.is_some_and(|e| e["calendarId"] != destination);
+        if skip || cancelled(&doc) {
+            // Count timed notes without interpreting irrelevant times. Cancelled
+            // events remain eligible for the ledger sweep below.
+            let timed = ["calendarStart", "calendar_start"].iter().any(|key| {
+                doc.field(key).is_some_and(|v| {
+                    !v.is_null() && v.as_str().is_none_or(|s| !s.trim().is_empty())
+                })
+            });
+            if timed {
+                scanned += 1;
+                if skip {
+                    actions.push(CalendarAction {
+                        rel_path: path,
+                        action: "skipForeign",
+                        event_id: id,
+                        payload: None,
+                    });
+                }
+            }
             continue;
-        } else if busy(&path, id.as_deref()) {
+        }
+        let Some(data) = payload(&doc, &path, sim)
+            .with_context(|| format!("check calendar fields in {path:?}"))?
+        else {
+            continue;
+        };
+        scanned += 1;
+        let action = if busy(&path, id.as_deref()) {
             "pending"
         } else if let Some(id) = &id {
             if !live.insert(id.clone()) {
@@ -402,6 +424,9 @@ fn plan_sync(
             match entry {
                 None => "adopt",
                 Some(e) if e["payload"] == data => {
+                    if e["relPath"] != path {
+                        moved.push((id.clone(), path));
+                    }
                     unchanged += 1;
                     continue;
                 }
@@ -459,6 +484,7 @@ fn plan_sync(
         dry_run: true,
         actions,
         counts,
+        moved,
     })
 }
 
@@ -474,7 +500,10 @@ impl Workspace {
         plan.dry_run = false;
         let now = Utc::now().to_rfc3339();
         let mut queue = Vec::new();
-        let mut ledger_changed = false;
+        let mut ledger_changed = !plan.moved.is_empty();
+        for (id, path) in &plan.moved {
+            ledger.0["events"][id]["relPath"] = json!(path);
+        }
         for a in &plan.actions {
             if matches!(a.action, "skipForeign" | "pending") {
                 continue;

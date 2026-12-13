@@ -512,3 +512,132 @@ fn uncertain_outcomes_and_mismatched_receipts_cannot_be_replayed() {
     save(root, &path, &record);
     refused(root, DRAIN, "invalid receipt ID");
 }
+
+fn task_upsert(id: &str) -> Value {
+    json!({
+        "id":"patch", "op":"upsert", "status":"ready", "taskPath":"tasks/active/focus.md",
+        "googleTaskId":id, "googleTaskListId":"resolved", "payload":{"title":"Updated"}
+    })
+}
+
+#[test]
+fn existing_task_upsert_validates_and_settles_before_and_after_restart() {
+    let tmp = fixture(&parse(INITIAL));
+    let root = tmp.path();
+    let note = "tasks/active/focus.md";
+    let file = record_path("patch");
+    let mut record = task_upsert("old");
+    save(root, &file, &record);
+    let relinked = "---\ngoogleTaskId: newer\n---\n";
+    put(root, note, relinked);
+    refused(root, DRAIN, "googleTaskId");
+    assert_eq!(get(root, STATE)["calls"], json!([]));
+
+    let linked = "---\ngoogleTaskId: old # keep\n---\nBody\n";
+    put(root, note, linked);
+    ok(root, DRAIN);
+    let bound = fs::read_to_string(root.join(note)).unwrap();
+    assert!(bound.contains("googleTaskId: old # keep"));
+    assert!(bound.contains("googleTaskListId: resolved"));
+    assert!(bound.ends_with("Body\n"));
+    assert_eq!(get(root, &file)["status"], "synced");
+
+    record["status"] = json!("syncing");
+    save(root, &file, &record);
+    put(root, note, relinked);
+    refused(root, DRAIN, "googleTaskId");
+    put(root, note, "---\ntitle: Focus\n---\n");
+    ok(root, DRAIN);
+    let restored = fs::read_to_string(root.join(note)).unwrap();
+    assert!(restored.contains("googleTaskId: old"));
+    assert!(restored.contains("googleTaskListId: resolved"));
+    assert_eq!(get(root, STATE)["calls"].as_array().unwrap().len(), 1);
+}
+
+#[test]
+fn task_upserts_fill_only_missing_links_even_on_receipt_replay() {
+    for id in ["", "old"] {
+        let tmp = fixture(&parse(INITIAL));
+        let root = tmp.path();
+        let note = "tasks/active/focus.md";
+        let file = record_path("patch");
+        let mut record = task_upsert(id);
+        save(root, &file, &record);
+        put(root, note, "---\ngoogleTaskListId: current # keep\n---\n");
+        ok(root, DRAIN);
+        let result = get(root, &file);
+        let remote = result["googleTaskId"].as_str().unwrap();
+        assert!(!remote.is_empty());
+        let raw = fs::read_to_string(root.join(note)).unwrap();
+        assert!(raw.contains("googleTaskListId: current # keep"));
+        assert!(raw.contains(remote));
+        record["status"] = json!("syncing");
+        save(root, &file, &record);
+        let newer = format!("---\ngoogleTaskId: {remote} # keep\ngoogleTaskListId: newer\n---\n");
+        put(root, note, &newer);
+        ok(root, DRAIN);
+        assert_eq!(fs::read_to_string(root.join(note)).unwrap(), newer);
+        assert_eq!(get(root, STATE)["calls"].as_array().unwrap().len(), 1);
+    }
+}
+
+#[test]
+fn foreign_and_cancelled_notes_do_not_require_usable_times() {
+    let case = parse(TRACKED);
+    for time in [
+        "calendarStart: broken",
+        "calendarStart: '2026-07-21T12:00:00Z'\ntimezone: Bad/Zone",
+        "calendarStart: '2026-07-21T12:00:00Z'\ncalendarEnd: '2026-07-21T10:00:00Z'",
+        "calendarStart: [invalid]",
+    ] {
+        let tmp = fixture(&case);
+        let root = tmp.path();
+        let foreign =
+            format!("---\ncalendarId: shared\ncalendarEventId: evt-shared\n{time}\n---\n");
+        put(root, "calendar/shared.md", &foreign);
+        put(
+            root,
+            "tasks/active/e.md",
+            &format!("---\nstatus: cancelled\ncalendarEventId: evt-e\n{time}\n---\n"),
+        );
+        let before = snapshot(root);
+        let plan = ok(root, PREVIEW);
+        assert_eq!(plan["actions"], case["expected"]["actions"]);
+        assert_eq!(plan["counts"], case["expected"]["counts"]);
+        assert_eq!(snapshot(root), before);
+        ok(root, PUBLISH);
+        ok(root, DRAIN);
+        assert!(get(root, LEDGER)["events"].get("evt-e").is_none());
+        assert_eq!(
+            fs::read_to_string(root.join("calendar/shared.md")).unwrap(),
+            foreign
+        );
+    }
+}
+
+#[test]
+fn unchanged_move_rebinds_only_the_ledger_path_during_publication() {
+    let case = parse(TRACKED);
+    let old = "tasks/active/a.md";
+    let new = "calendar/moved.md";
+    let entry = &case["ledger"]["events"]["evt-a"];
+    let tmp = fixture(&json!({
+        "notes":{(new):case["notes"][old]},
+        "ledger":{"schema":1,"events":{"evt-a":entry}}
+    }));
+    let root = tmp.path();
+    let before = snapshot(root);
+    assert_eq!(ok(root, PREVIEW)["actions"], json!([]));
+    assert_eq!(snapshot(root), before);
+    assert_eq!(ok(root, PUBLISH)["actions"], json!([]));
+    let mut expected = entry.clone();
+    expected["relPath"] = json!(new);
+    assert_eq!(get(root, LEDGER)["events"]["evt-a"], expected);
+    assert_eq!(ok(root, STATUS), json!([]));
+    assert_eq!(get(root, STATE)["calls"], json!([]));
+    fs::remove_file(root.join(new)).unwrap();
+    assert_eq!(
+        ok(root, PREVIEW)["actions"],
+        json!([{"relPath":new,"eventId":"evt-a","action":"delete"}])
+    );
+}
