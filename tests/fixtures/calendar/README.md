@@ -21,5 +21,5 @@ Synthetic inputs and frozen expected action lists for `calendar sync --dry-run`.
 
 ## Unresolved, deliberately not encoded
 
-- Bridge ownership marker: issue #4 says the bridge must honor its own marker, but the pinned contract defines no bridge or marker. No bridge case is frozen until the marker is specified.
+- Bridge ownership: defined outside this contract in `work/_meta/scripts/calendar_bridge.py` at `3d1d507a85891bd032c3cc2c2a2857319ce54c2b` (`owned`, `event_id`, `plan_changes`). The rules are private `bridgeOwner=calendar-bridge-v1`, an allowed `bridgeSource`, a 64-hex lowercase `bridgeOccurrence`, a recomputed id and a complete horizon. The test is inline in `tests/reconciliation.rs` (task #3), not frozen here.
 - Literal destination override: `resolve` accepts an unconfigured literal calendar id, while issue #4 says to write only to the configured default calendar. No case freezes either behavior.
