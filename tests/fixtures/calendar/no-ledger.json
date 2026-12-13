@@ -1,0 +1,26 @@
+{
+  "case": "AC1 preview without a ledger",
+  "config": "workspace.config.yaml",
+  "destination": null,
+  "dryRun": true,
+  "ledger": null,
+  "outbox": [],
+  "notes": {
+    "tasks/active/focus.md": "---\ntitle: Focus block\ncalendarStart: \"2026-07-21T10:00:00+09:00\"\ncalendarEnd: \"2026-07-21T11:00:00+09:00\"\n---\n# Body\n",
+    "tasks/backlog/untimed.md": "---\ntitle: No time yet\n---\n",
+    "calendar/imported.md": "---\ntitle: Imported class\ncalendarId: team\ncalendarEventId: evt-imp\ncalendarStart: \"2026-07-21T13:00:00+09:00\"\ncalendarEnd: \"2026-07-21T14:00:00+09:00\"\n---\n",
+    "calendar/personal.md": "---\ntitle: Personal\ncalendarId: primary\ncalendarStart: \"2026-07-21T17:00:00+09:00\"\n---\n",
+    "calendar/shared.md": "---\ntitle: Shared meeting\ncalendarId: shared@calendar.example.invalid\ncalendarEventId: evt-shared\ncalendarStart: \"2026-07-21T16:00:00+09:00\"\n---\n"
+  },
+  "expected": {
+    "destination": "team@calendar.example.invalid",
+    "actions": [
+      { "relPath": "tasks/active/focus.md", "action": "insert" },
+      { "relPath": "calendar/imported.md", "action": "adopt", "eventId": "evt-imp" },
+      { "relPath": "calendar/personal.md", "action": "skipForeign" },
+      { "relPath": "calendar/shared.md", "action": "skipForeign", "eventId": "evt-shared" }
+    ],
+    "counts": { "scanned": 4, "inserts": 1, "patches": 0, "deletes": 0, "adopted": 1, "unchanged": 0, "skippedForeign": 2, "pending": 0 },
+    "postState": { "ledger": null, "outbox": [], "notesUnchanged": true, "providerCalls": 0 }
+  }
+}

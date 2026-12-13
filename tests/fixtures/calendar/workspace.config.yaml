@@ -1,0 +1,10 @@
+task_management:
+  timezone: Asia/Seoul
+  google:
+    calendar:
+      default_calendar: team
+      calendars:
+        team: { id: team@calendar.example.invalid, label: Team }
+      read_only:
+        shared: { id: shared@calendar.example.invalid, label: Shared }
+        primary: { id: person@example.invalid, label: Primary }
