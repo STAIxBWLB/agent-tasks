@@ -1,0 +1,68 @@
+{
+  "case": "AC1 ledger entries on a non-default calendar are never patched or deleted",
+  "config": "workspace.config.yaml",
+  "destination": null,
+  "dryRun": true,
+  "ledger": {
+    "schema": 1,
+    "events": {
+      "evt-other-gone": {
+        "relPath": "tasks/active/gone.md",
+        "calendarId": "other@calendar.example.invalid",
+        "payload": {
+          "summary": "Gone",
+          "startIso": "2026-07-21T09:00:00+09:00",
+          "endIso": "2026-07-21T10:00:00+09:00",
+          "timeZone": "Asia/Seoul"
+        },
+        "syncedAt": "2026-07-20T09:00:00+09:00"
+      },
+      "evt-other-moved": {
+        "relPath": "tasks/active/moved.md",
+        "calendarId": "other@calendar.example.invalid",
+        "payload": {
+          "summary": "Moved",
+          "startIso": "2026-07-21T11:00:00+09:00",
+          "endIso": "2026-07-21T12:00:00+09:00",
+          "timeZone": "Asia/Seoul"
+        },
+        "syncedAt": "2026-07-20T09:00:00+09:00"
+      }
+    }
+  },
+  "outbox": [],
+  "notes": {
+    "tasks/active/moved.md": "---\ntitle: Moved\ncalendarEventId: evt-other-moved\ncalendarStart: \"2026-07-21T11:30:00+09:00\"\ncalendarEnd: \"2026-07-21T12:30:00+09:00\"\n---\n"
+  },
+  "expected": {
+    "destination": "team@calendar.example.invalid",
+    "actions": [
+      {
+        "relPath": "tasks/active/moved.md",
+        "action": "skipForeign",
+        "eventId": "evt-other-moved"
+      },
+      {
+        "relPath": "tasks/active/gone.md",
+        "action": "skipForeign",
+        "eventId": "evt-other-gone"
+      }
+    ],
+    "counts": {
+      "scanned": 1,
+      "inserts": 0,
+      "patches": 0,
+      "deletes": 0,
+      "adopted": 0,
+      "unchanged": 0,
+      "skippedForeign": 2,
+      "pending": 0
+    },
+    "postState": {
+      "ledger": "unchanged",
+      "outbox": [],
+      "notesUnchanged": true,
+      "providerCalls": 0
+    }
+  }
+}
