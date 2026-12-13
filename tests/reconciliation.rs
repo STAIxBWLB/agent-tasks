@@ -1,0 +1,514 @@
+//! All commands run against isolated, synthetic workspaces.
+use atask_core::Workspace;
+use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
+use std::{
+    collections::BTreeMap,
+    fs,
+    path::{Path, PathBuf},
+    process::{Command, Stdio},
+    time::Duration,
+};
+use tempfile::TempDir;
+const CONFIG: &str = include_str!("fixtures/calendar/workspace.config.yaml");
+const INITIAL: &str = include_str!("fixtures/calendar/no-ledger.json");
+const TRACKED: &str = include_str!("fixtures/calendar/with-ledger.json");
+const FOREIGN: &str = include_str!("fixtures/calendar/foreign-ledger.json");
+const DENIED: &str = include_str!("fixtures/calendar/read-only.json");
+const STATE: &str = "atask-fixture.json";
+const LEDGER: &str = ".maru/today/calendar-sync.json";
+const OUTBOX: &str = ".maru/today/outbox";
+const PREVIEW: &[&str] = &["calendar", "sync", "--dry-run"];
+const PUBLISH: &[&str] = &["calendar", "sync", "--simulate"];
+const DRAIN: &[&str] = &["google", "drain"];
+const STATUS: &[&str] = &["google", "status"];
+const BRIDGE: &[&str] = &["calendar", "bridge", "--dry-run"];
+const DEFAULT: &str = "team@calendar.example.invalid";
+fn parse(s: &str) -> Value {
+    serde_json::from_str(s).unwrap()
+}
+fn put(root: &Path, path: &str, raw: &str) {
+    let p = root.join(path);
+    fs::create_dir_all(p.parent().unwrap()).unwrap();
+    fs::write(p, raw).unwrap();
+}
+fn save(root: &Path, path: &str, value: &Value) {
+    put(root, path, &value.to_string())
+}
+fn get(root: &Path, path: &str) -> Value {
+    parse(&fs::read_to_string(root.join(path)).unwrap())
+}
+fn config(root: &Path, raw: &str) {
+    put(
+        root,
+        "workspace.config.yaml",
+        &raw.replacen(
+            "task_management:",
+            "task_management:\n  gws_binary: fake-gws",
+            1,
+        ),
+    );
+}
+fn fixture(case: &Value) -> TempDir {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    config(root, CONFIG);
+    put(root, ".maru/atask.lock", "");
+    save(root, STATE, &json!({"schema":"atask.fake.v1","calls":[]}));
+    for (p, note) in case["notes"].as_object().unwrap() {
+        put(root, p, note.as_str().unwrap())
+    }
+    if !case["ledger"].is_null() {
+        save(root, LEDGER, &case["ledger"])
+    }
+    tmp
+}
+fn snapshot(root: &Path) -> BTreeMap<PathBuf, Vec<u8>> {
+    let mut files = BTreeMap::new();
+    for e in fs::read_dir(root).unwrap() {
+        let p = e.unwrap().path();
+        if p.is_dir() {
+            files.extend(snapshot(&p));
+            files.insert(p, vec![]);
+        } else {
+            files.insert(p.clone(), fs::read(p).unwrap());
+        }
+    }
+    files
+}
+fn cli(root: &Path, args: &[&str]) -> Command {
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_atask"));
+    cmd.arg("--workspace")
+        .arg(root)
+        .args(args)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    cmd
+}
+fn ok(root: &Path, args: &[&str]) -> Value {
+    let out = cli(root, args).output().unwrap();
+    assert!(
+        out.status.success(),
+        "{args:?}: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    serde_json::from_slice(&out.stdout).unwrap()
+}
+fn refused(root: &Path, args: &[&str], why: &str) {
+    let before = snapshot(root);
+    let out = cli(root, args).output().unwrap();
+    let error = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        !out.status.success() && error.contains(why),
+        "{args:?}: {error}"
+    );
+    assert_eq!(before, snapshot(root));
+}
+#[test]
+fn frozen_sync_previews_are_read_only() {
+    for case in [INITIAL, TRACKED, FOREIGN].map(parse) {
+        let tmp = fixture(&case);
+        let root = tmp.path();
+        let before = snapshot(root);
+        let plan = ok(root, PREVIEW);
+        assert_eq!(plan["dryRun"], true);
+        for k in ["destination", "actions", "counts"] {
+            assert_eq!(plan[k], case["expected"][k], "{k}");
+        }
+        assert_eq!(snapshot(root), before);
+        assert_eq!(ok(root, STATUS), json!([]));
+        assert_eq!(snapshot(root), before);
+    }
+}
+#[test]
+fn destination_and_adapter_refusals_do_not_write() {
+    let case = parse(DENIED);
+    let tmp = fixture(&case);
+    let root = tmp.path();
+    refused(root, &["calendar", "sync"], "--dry-run");
+    refused(root, &["calendar", "bridge"], "--dry-run");
+    for run in case["runs"].as_array().unwrap() {
+        config(root, run["configOverride"].as_str().unwrap_or(CONFIG));
+        let mut args = if run["dryRun"] == true {
+            PREVIEW
+        } else {
+            PUBLISH
+        }
+        .to_vec();
+        if let Some(dest) = run["destination"].as_str() {
+            args.extend(["--destination", dest]);
+        }
+        refused(root, &args, run["expectedErrorPrefix"].as_str().unwrap());
+    }
+    config(
+        root,
+        &CONFIG.replace("shared@calendar.example.invalid", DEFAULT),
+    );
+    refused(root, PUBLISH, "calendar_destination_read_only");
+    put(root, "workspace.config.yaml", CONFIG);
+    refused(root, DRAIN, "fake-gws");
+    fs::remove_file(root.join(STATE)).unwrap();
+    refused(root, PREVIEW, "fixture");
+}
+
+fn hash(s: &str) -> String {
+    format!("{:x}", Sha256::digest(s))
+}
+fn mirror(source: &str, identity: &str, start: &str) -> Value {
+    let occurrence = hash(identity);
+    let owner = "calendar-bridge-v1";
+    let id = format!("cb{}", hash(&format!("{owner}:{source}:{occurrence}")));
+    json!({"id":id,"start":start,"end":"2026-07-22T15:00:00Z","extendedProperties":{"private":{
+        "bridgeSource":source,"bridgeOwner":owner,"bridgeOccurrence":occurrence}}})
+}
+#[test]
+fn bridge_checks_every_page_marker_id_and_horizon() {
+    let tmp = fixture(&parse(INITIAL));
+    let root = tmp.path();
+    let start = "2026-07-22T12:00:00Z";
+    let stale = mirror("src", "stale", start);
+    let changed = mirror("src", "change", start);
+    let mut foreign = mirror("src", "foreign", start);
+    foreign["extendedProperties"]["private"]["bridgeOwner"] = json!("another");
+    let mut forged = mirror("src", "forged", start);
+    forged["id"] = json!("unrelated");
+    let mut state = get(root, STATE);
+    state["bridge"] = json!({
+        "complete":true, "start":"2026-07-22T00:00:00Z","end":"2026-07-23T00:00:00Z",
+        "sources":{"src":[{"items":[{"id":"new","start":start,"end":"2026-07-22T14:00:00Z"}],"nextPageToken":"more"},
+            {"pageToken":"more","items":[{"id":"change","start":start,"end":"2026-07-22T16:00:00Z"}]}]},
+        "destination":[{"items":[stale,foreign,forged,mirror("src","edge","2026-07-21T23:00:00Z"),mirror("unknown","old",start)],"nextPageToken":"two"},
+            {"pageToken":"two","items":[changed]}]
+    });
+    save(root, STATE, &state);
+    let before = snapshot(root);
+    let plan = ok(root, BRIDGE);
+    let actions = plan["actions"].as_array().unwrap();
+    assert_eq!(actions.len(), 3);
+    for (op, event) in [
+        ("patch", changed),
+        ("insert", mirror("src", "new", start)),
+        ("delete", stale),
+    ] {
+        assert!(actions.contains(&json!({"action":op,"eventId":event["id"]})));
+    }
+    assert_eq!(before, snapshot(root));
+    let mut partial = state.clone();
+    partial["bridge"]["complete"] = json!(false);
+    save(root, STATE, &partial);
+    refused(root, BRIDGE, "incomplete");
+    for section in ["/bridge/sources/src", "/bridge/destination"] {
+        let mut partial = state.clone();
+        partial
+            .pointer_mut(section)
+            .unwrap()
+            .as_array_mut()
+            .unwrap()
+            .pop();
+        save(root, STATE, &partial);
+        refused(root, BRIDGE, "incomplete");
+    }
+    state["bridge"]["destination"][1]["items"][0]["extendedProperties"]["private"]["bridgeOwner"] =
+        json!("foreign");
+    save(root, STATE, &state);
+    refused(root, BRIDGE, "collision");
+}
+
+fn race(root: &Path, args: &[&str]) {
+    let lock = Workspace::open(root).unwrap().lock().unwrap();
+    let mut children = [
+        cli(root, args).spawn().unwrap(),
+        cli(root, args).spawn().unwrap(),
+    ];
+    std::thread::sleep(Duration::from_millis(150));
+    for c in &mut children {
+        assert!(c.try_wait().unwrap().is_none())
+    }
+    drop(lock);
+    for c in children {
+        let out = c.wait_with_output().unwrap();
+        assert!(
+            out.status.success(),
+            "{:?}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+}
+fn record_path(id: &str) -> String {
+    format!("{OUTBOX}/{id}.json")
+}
+
+#[test]
+fn concurrent_publish_and_drain_restart_retry_and_replay() {
+    let tmp = fixture(&parse(TRACKED));
+    let root = tmp.path();
+    let mut state = get(root, STATE);
+    state["events"] =
+        json!({"evt-a":{},"evt-b":{},"evt-c":{},"evt-d":{},"evt-e":{},"unowned":{"keep":true}});
+    save(root, STATE, &state);
+    race(root, PUBLISH);
+    let pending = ok(root, STATUS);
+    assert_eq!(pending.as_array().unwrap().len(), 5);
+    let insert = pending
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|v| v["googleTaskId"] == "")
+        .unwrap();
+    let key = insert["id"].as_str().unwrap();
+    let path = record_path(key);
+    let original = get(root, &path);
+    state["failOnce"] = json!([key]);
+    save(root, STATE, &state);
+    race(root, DRAIN);
+    let partial = get(root, STATE);
+    assert_eq!(partial["calls"].as_array().unwrap().len(), 5);
+    assert_eq!(partial["receipts"].as_object().unwrap().len(), 4);
+    assert_eq!(get(root, &path)["status"], "retryNeeded");
+    assert_eq!(ok(root, PUBLISH)["counts"]["pending"], 1);
+    assert_eq!(ok(root, STATUS).as_array().unwrap().len(), 5);
+    ok(root, &["google", "retry", key]);
+    assert_eq!(ok(root, DRAIN)["synced"], json!([key]));
+    let saved = get(root, STATE);
+    let synced = get(root, &path);
+    let id = synced["googleTaskId"].as_str().unwrap();
+    assert_ne!(id, "");
+    assert_eq!(synced["attempts"], 2);
+    assert_eq!(saved["calls"].as_array().unwrap().len(), 6);
+    assert!(
+        saved["calls"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|c| c["shim"] == "fake-gws")
+    );
+    assert_eq!(saved["events"].as_object().unwrap().len(), 4);
+    assert_eq!(saved["events"]["unowned"], json!({"keep":true}));
+    assert_eq!(saved["events"][id]["summary"], "New block");
+    assert_eq!(
+        saved["events"]["evt-b"]["startIso"],
+        "2026-07-21T12:30:00+09:00"
+    );
+    let ledger = get(root, LEDGER);
+    assert_eq!(ledger["schema"], 1);
+    assert_eq!(ledger["events"].as_object().unwrap().len(), 3);
+    assert_eq!(ledger["events"][id]["relPath"], "tasks/active/new.md");
+    // Reconstruct the crash window after provider commit and before local settlement.
+    let mut interrupted = original;
+    interrupted["status"] = json!("syncing");
+    save(root, &path, &interrupted);
+    fs::remove_file(root.join(LEDGER)).unwrap();
+    let mut lost = ledger.clone();
+    lost["events"].as_object_mut().unwrap().remove(id);
+    save(root, LEDGER, &lost);
+    put(
+        root,
+        "tasks/active/new.md",
+        parse(TRACKED)["notes"]["tasks/active/new.md"]
+            .as_str()
+            .unwrap(),
+    );
+    ok(root, DRAIN);
+    assert_eq!(get(root, &path)["googleTaskId"], id);
+    assert_eq!(
+        get(root, LEDGER)["events"][id]["relPath"],
+        "tasks/active/new.md"
+    );
+    let before = snapshot(root);
+    let replay = ok(root, PUBLISH);
+    assert_eq!(replay["counts"]["inserts"], 0);
+    assert_eq!(replay["counts"]["patches"], 0);
+    assert_eq!(replay["counts"]["deletes"], 0);
+    assert_eq!(ok(root, DRAIN)["synced"], json!([]));
+    assert_eq!(snapshot(root), before);
+    assert_eq!(get(root, STATE), saved);
+}
+
+#[test]
+fn adopt_without_call_and_never_drain_foreign_or_unowned() {
+    let tmp = fixture(&parse(INITIAL));
+    let root = tmp.path();
+    ok(root, PUBLISH);
+    assert_eq!(
+        get(root, LEDGER)["events"]["evt-imp"]["calendarId"],
+        DEFAULT
+    );
+    assert_eq!(get(root, STATE)["calls"], json!([]));
+    let mut queued = json!({"id":"queued","op":"calendarDelete","status":"ready","taskPath":"tasks/active/deleted.md",
+        "googleTaskId":"evt-x","calendarId":"other@calendar.example.invalid"});
+    save(root, &record_path("queued"), &queued);
+    refused(root, DRAIN, "calendar_destination_not_default");
+    queued["calendarId"] = json!("shared");
+    save(root, &record_path("queued"), &queued);
+    refused(root, DRAIN, "calendar_destination_read_only");
+    queued["calendarId"] = json!(DEFAULT);
+    save(root, &record_path("queued"), &queued);
+    refused(root, DRAIN, "not ledger-owned");
+    let tmp = fixture(&parse(FOREIGN));
+    let before = snapshot(tmp.path());
+    ok(tmp.path(), PUBLISH);
+    assert_eq!(snapshot(tmp.path()), before);
+}
+
+#[test]
+fn t1_records_round_trip_through_the_fake_shim() {
+    let tmp = fixture(&parse(INITIAL));
+    let root = tmp.path();
+    let note = include_str!("fixtures/active.md");
+    let path = "tasks/active/task.md";
+    put(root, path, note);
+    let done = ok(
+        root,
+        &["complete", path, "--expected-revision", &hash(note)],
+    );
+    let status = ok(root, STATUS);
+    let file = record_path(status[0]["id"].as_str().unwrap());
+    let mut record = get(root, &file);
+    record["extension"] = json!({"preserve":true});
+    save(root, &file, &record);
+    ok(root, DRAIN);
+    assert_eq!(get(root, &file)["extension"], record["extension"]);
+    assert_eq!(get(root, STATE)["tasks"]["g-1"]["status"], "completed");
+    ok(
+        root,
+        &[
+            "reopen",
+            done["path"].as_str().unwrap(),
+            "--expected-revision",
+            done["revision"].as_str().unwrap(),
+        ],
+    );
+    ok(root, DRAIN);
+    ok(root, DRAIN);
+    let state = get(root, STATE);
+    assert_eq!(state["tasks"]["g-1"]["status"], "needsAction");
+    assert_eq!(state["calls"].as_array().unwrap().len(), 2);
+}
+
+#[test]
+fn missing_folder_blocks_sweep_but_empty_folder_allows_it() {
+    let tmp = fixture(&parse(TRACKED));
+    let root = tmp.path();
+    let dir = root.join("calendar");
+    fs::rename(&dir, root.join("not-checked-out")).unwrap();
+    refused(root, PREVIEW, "incomplete calendar scan");
+    refused(root, PUBLISH, "create it empty");
+    fs::create_dir(&dir).unwrap();
+    let before = snapshot(root);
+    let actions = ok(root, PREVIEW);
+    assert!(
+        actions["actions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|a| a["action"] == "delete" && a["eventId"] == "evt-d")
+    );
+    assert_eq!(snapshot(root), before);
+
+    fs::rename(root.join("tasks"), root.join("absent-tasks")).unwrap();
+    refused(root, PREVIEW, "incomplete calendar scan");
+}
+
+#[test]
+fn duplicate_inserts_never_reach_provider_even_after_commit_before_binding() {
+    for (op, collection) in [("calendarUpsert", "events"), ("upsert", "tasks")] {
+        for interrupted in [false, true] {
+            let tmp = fixture(&parse(INITIAL));
+            let root = tmp.path();
+            let path = "tasks/active/focus.md";
+            let note = fs::read_to_string(root.join(path)).unwrap();
+            let first = record_path("first");
+            let second = record_path("second");
+            let mut record =
+                json!({"id":"first","op":op,"taskPath":path,"status":"ready","googleTaskId":""});
+            if op == "calendarUpsert" {
+                record["calendarId"] = json!("team");
+                record["calendar"] = json!({"summary":"Focus block","startIso":"2026-07-21T10:00:00+09:00","endIso":"2026-07-21T11:00:00+09:00","timeZone":"Asia/Seoul"});
+            } else {
+                record["payload"] = json!({"title":"Focus block","notes":""});
+            }
+            save(root, &first, &record);
+            if interrupted {
+                ok(root, DRAIN);
+                record["status"] = json!("syncing");
+                save(root, &first, &record);
+                put(root, path, &note);
+                if root.join(LEDGER).exists() {
+                    fs::remove_file(root.join(LEDGER)).unwrap();
+                }
+            }
+            record["status"] = json!("ready");
+            record["id"] = json!("second");
+            save(root, &second, &record);
+            let before = snapshot(root);
+            for _ in 0..2 {
+                refused(root, DRAIN, "first and second");
+                assert_eq!(
+                    get(root, STATE)["calls"].as_array().unwrap().len(),
+                    usize::from(interrupted)
+                );
+                assert_eq!(snapshot(root), before);
+            }
+            fs::remove_file(root.join(second)).unwrap();
+            ok(root, DRAIN);
+            ok(root, DRAIN);
+            let state = get(root, STATE);
+            let result = get(root, &first);
+            let id = result["googleTaskId"].as_str().unwrap();
+            assert_eq!(state["calls"].as_array().unwrap().len(), 1);
+            assert_eq!(state[collection].as_object().unwrap().len(), 1);
+            assert!(state[collection].get(id).is_some());
+            assert!(fs::read_to_string(root.join(path)).unwrap().contains(id));
+            if op == "calendarUpsert" {
+                let ledger = get(root, LEDGER);
+                assert_eq!(ledger["events"].as_object().unwrap().len(), 1);
+                assert_eq!(ledger["events"][id]["relPath"], path);
+                assert_eq!(ledger["events"][id]["calendarId"], DEFAULT);
+            } else {
+                assert!(!root.join(LEDGER).exists())
+            }
+        }
+    }
+}
+
+#[test]
+fn invalid_links_and_times_cannot_be_mistaken_for_missing_fields() {
+    let tmp = fixture(&parse(TRACKED));
+    let root = tmp.path();
+    for field in [
+        "calendarEventId: [evt-a]",
+        "calendarStart: {}",
+        "calendarId: [shared]",
+        "calendarId: team\ncalendar_id: shared",
+    ] {
+        put(root, "tasks/active/a.md", &format!("---\n{field}\n---\n"));
+        refused(root, PREVIEW, "calendar fields");
+        refused(root, PUBLISH, "calendar fields");
+    }
+}
+
+#[test]
+fn uncertain_outcomes_and_mismatched_receipts_cannot_be_replayed() {
+    let tmp = fixture(&parse(INITIAL));
+    let root = tmp.path();
+    let path = record_path("first");
+    let mut record = json!({
+        "id":"first", "op":"complete", "status":"authBlocked", "googleTaskId":"existing",
+        "taskPath":"tasks/active/focus.md", "lastError":"provider_outcome_unknown: interruption"
+    });
+    save(root, &path, &record);
+    refused(root, &["google", "retry", "first"], "uncertain");
+    assert_eq!(ok(root, DRAIN)["synced"], json!([]));
+    assert_eq!(get(root, STATE)["calls"], json!([]));
+    record["lastError"] = json!("simulated auth failure");
+    save(root, &path, &record);
+    ok(root, &["google", "retry", "first"]);
+    ok(root, DRAIN);
+    let mut state = get(root, STATE);
+    assert_eq!(state["calls"].as_array().unwrap().len(), 1);
+    state["receipts"]["first"]["result"] = json!("different");
+    save(root, STATE, &state);
+    record["status"] = json!("syncing");
+    save(root, &path, &record);
+    refused(root, DRAIN, "invalid receipt ID");
+}

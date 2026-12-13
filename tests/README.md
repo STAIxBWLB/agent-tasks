@@ -25,3 +25,9 @@ All paths below refer to the Maru source tree at commit `6c66d26823f3139b99a7d4b
   - `src-tauri/src/tasks.rs` in task_status_from_content, default_status_for_bucket_enum, update_task_details_in_transaction and update_task_details_does_not_move_calendar_when_status_is_unchanged. The CLI follows task details for cancellation. The separate run_cancel action in `src-tauri/src/today_lifecycle.rs` records a Today event.
 - Inline execution claim
   - `src-tauri/src/task_execution_claims.rs` in valid_task_id, claim_path, guard_task_mutation and TaskMutationGuard::after_mutation. The CLI checks existence only. The synthetic record tests refusal without parsing or changing the claim.
+
+## Offline reconciliation
+
+- [Frozen sync previews](fixtures/calendar/README.md) cover the schema 1 ledger and destination selection in `src-tauri/src/calendar_sync.rs`. Time conversion and the one-hour default follow `src-tauri/src/today_calendar.rs`. The CLI suite materializes each case in a temporary directory and compares the entire file tree before and after each preview.
+- `reconciliation.rs` exercises the operations and states in `src-tauri/src/today_outbox.rs`. It races separate CLI processes behind the task writer lock, injects a partial failure and reconstructs the interval between provider commit and note publication. Assertions cover calls, IDs, ledger bindings, retained extensions and retry. Duplicate task and calendar inserts include a case with an existing receipt.
+- The bridge contract is separate from Maru. The inline examples use the calendar-bridge-v1 ownership rules documented in the [fixture notes](fixtures/calendar/README.md). They cover normalized synthetic intervals, page continuity, a foreign collision and the deletion horizon. They exercise no account access or event extraction.

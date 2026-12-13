@@ -12,12 +12,27 @@ pub struct Workspace {
 
 impl Workspace {
     pub fn open(root: &Path) -> Result<Self> {
+        Self::open_dirs(root, &["tasks", ".maru"])
+    }
+
+    /// A calendar fixture can omit a note root. The ledger determines
+    /// whether that omission would invalidate a deletion.
+    pub fn open_fixture(root: &Path) -> Result<Self> {
+        let ws = Self::open_dirs(root, &[".maru"])?;
+        ensure!(
+            ws.checked("atask-fixture.json")?.is_file(),
+            "offline simulation only. Select an isolated workspace with atask-fixture.json"
+        );
+        Ok(ws)
+    }
+
+    fn open_dirs(root: &Path, dirs: &[&str]) -> Result<Self> {
         let workspace = Self {
             root: root.canonicalize().with_context(|| {
                 format!("workspace {} not found. Check --workspace", root.display())
             })?,
         };
-        for name in ["tasks", ".maru"] {
+        for name in dirs {
             ensure!(
                 workspace.checked(name)?.is_dir(),
                 "missing workspace directory {name}. Select a workspace containing tasks/ and .maru/ with --workspace"

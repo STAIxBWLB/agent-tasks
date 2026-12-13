@@ -32,6 +32,41 @@ target/debug/atask --workspace "$demo" create "Check the draft" --status backlog
 - For linked tasks, completion prepares a record, writes the note, marks the record ready and then moves the note. Reopening queues an operation only after a matching synced completion. No provider is contacted. If publication fails, inspect the current path, note and outbox before retrying.
 - Monthly JSONL events and matching yesterday entries in existing desktop snapshots are best effort. The revision hash uses desktop field order and pretty JSON with a blank revision. Existing revision history and task logs are left intact.
 
+## Preview and replay offline
+
+Use only a disposable workspace with synthetic data. The following example starts with an empty ledger. It reads the sample configuration, selects the fake adapter and previews one timed note.
+
+```sh
+fixture=$(mktemp -d)
+mkdir -p "$fixture/.maru" "$fixture/tasks/active"
+touch "$fixture/.maru/atask.lock"
+echo '{"schema":"atask.fake.v1"}' > "$fixture/atask-fixture.json"
+awk '{print} /^task_management:/ {print "  gws_binary: fake-gws"}' tests/fixtures/calendar/workspace.config.yaml > "$fixture/workspace.config.yaml"
+cat > "$fixture/tasks/active/example.md" <<'NOTE'
+---
+title: Focus block
+calendarStart: "2026-07-21T10:00:00+09:00"
+---
+NOTE
+target/debug/atask --workspace "$fixture" calendar sync --dry-run
+```
+
+After reviewing the plan, publish to the fixture outbox, replay locally and inspect the next preview.
+
+```sh
+target/debug/atask --workspace "$fixture" calendar sync --simulate
+target/debug/atask --workspace "$fixture" google status
+target/debug/atask --workspace "$fixture" google drain
+target/debug/atask --workspace "$fixture" calendar sync --dry-run
+```
+
+- All calendar and Google commands require the fixture JSON and use the task writer lock. Windows fixtures need the empty lock file in advance so a preview never creates it. Writes require the literal adapter name `fake-gws`. The adapter stores calls, receipts, tasks and events in the JSON file. It never runs an executable or contacts a provider.
+- `calendar sync` scans Markdown under `tasks/` and `calendar/`. Only the configured writable default is accepted by key or ID with `--destination`. Simulation adopts existing backrefs without a call. It queues inserts for new timed notes and patches or deletes only for owned events in `.maru/today/calendar-sync.json`. Foreign events are skipped. Outstanding operations appear as pending.
+- As an intentional difference from Maru, a missing parent folder for a deletion candidate stops the scan before publication. Restore the folder after an incomplete checkout. If the notes really were removed, create the folder empty to preview the deletions. Missing folders without deletion candidates are harmless.
+- `calendar bridge --dry-run` previews normalized busy intervals from the fixture's `bridge` object. Supply `complete: true`, RFC3339 `start` and `end`, a `sources` map from allowed keys to pages, and `destination` pages. Each page has `items` and optional `pageToken` and `nextPageToken`. Only [verified mirrors](tests/fixtures/calendar/README.md) entirely inside the horizon qualify for deletion. See [the inline example](tests/reconciliation.rs).
+- `google drain` reports synced and failed outbox IDs. To simulate a failure, put a ready ID in the fixture's `failOnce` array. Inspect `google status`, use `google retry ID` to requeue a known failure, then drain again. A committed receipt lets replay finish the local binding without repeating a call. Reconcile uncertain outcomes or duplicate inserts for the same note before retrying.
+- The [schedule example](examples/calendar-preview.disabled.yaml) is disabled and has no installer. Any future live run needs separate authorization and human review of the initial plan. Scheduling must wait for verification of the first run and its replay.
+
 ## Checks
 
 ```sh
