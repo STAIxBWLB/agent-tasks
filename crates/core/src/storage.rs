@@ -34,7 +34,7 @@ impl Workspace {
             "missing state directory .maru/. Check --workspace before retrying"
         );
         #[cfg(unix)]
-        let file = File::open(dir)?;
+        let file = File::open(dir);
         #[cfg(not(unix))]
         let file = {
             File::options()
@@ -42,9 +42,12 @@ impl Workspace {
                 .truncate(false)
                 .read(true)
                 .write(true)
-                .open(self.checked(".maru/atask.lock")?)?
+                .open(self.checked(".maru/atask.lock")?)
         };
-        file.lock().context("cannot lock workspace")?;
+        let file = file.context(
+            "cannot open workspace lock. Check permissions on .maru/ and verify --workspace",
+        )?;
+        file.lock().context("cannot acquire workspace lock. Check permissions on .maru/ and verify the filesystem supports file locking")?;
         Ok(file)
     }
 
@@ -66,7 +69,14 @@ impl Workspace {
                     path.display()
                 ),
                 Err(e) if e.kind() == ErrorKind::NotFound => (),
-                Err(e) => return Err(e.into()),
+                Err(e) => {
+                    return Err(e).with_context(|| {
+                        format!(
+                            "cannot inspect {}. Check parent directories and read permissions",
+                            path.display()
+                        )
+                    });
+                }
             }
         }
         Ok(path)

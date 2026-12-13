@@ -291,7 +291,9 @@ impl Workspace {
         doc.patch("title", Some(title.trim()))?;
         doc.patch("status", Some(status.name()))?;
         let row = Task::read(&path, &doc)?;
-        atomic(&self.checked(&path)?, doc.raw().as_bytes(), true)?;
+        atomic(&self.checked(&path)?, doc.raw().as_bytes(), true).with_context(|| {
+            format!("cannot create task note {path:?}. Check directory permissions and run atask list before retrying")
+        })?;
         Ok(row)
     }
 
@@ -450,24 +452,41 @@ impl Workspace {
             ) == expected,
             "task conflict: revision changed for {path:?}. Run atask show again and use the new revision"
         );
+        // A failed sync can follow a successful replacement. Describe the
+        // attempted step without promising rollback or a particular location.
+        let failure = |step: &str| {
+            format!(
+                "cannot {step} for {path:?} (target {dest:?}). Changes may be partial. \
+                 Run atask list to locate the note, check its status and revision with atask show, \
+                 and inspect .maru/today/outbox before retrying"
+            )
+        };
         let pending = if let Some(status) = transition {
-            self.prepare(&before, &doc, status, clock)?
+            self.prepare(&before, &doc, status, clock)
+                .with_context(|| failure("prepare outbox record"))?
         } else {
             None
         };
         if row.revision != before.revision {
-            atomic(&source, doc.raw().as_bytes(), false)?;
+            atomic(&source, doc.raw().as_bytes(), false)
+                .with_context(|| failure("write task note"))?;
         }
         if let Some(record) = pending {
-            record.ready()?;
+            record
+                .ready()
+                .with_context(|| failure("mark outbox record ready"))?;
         }
         if dest != path {
-            fs::create_dir_all(final_path.parent().unwrap())?;
+            fs::create_dir_all(final_path.parent().unwrap())
+                .with_context(|| failure("create destination directory"))?;
             ensure!(
-                !final_path.try_exists()?,
-                "task conflict: destination {dest:?} is occupied. Run atask list and retry with a free destination"
+                !final_path
+                    .try_exists()
+                    .with_context(|| failure("check destination"))?,
+                "task conflict: destination is occupied. {}",
+                failure("move task note")
             );
-            fs::rename(source, final_path)?;
+            fs::rename(source, final_path).with_context(|| failure("move task note"))?;
         }
         if let Some(status) = transition {
             self.reflect(&before, &row, status, clock);

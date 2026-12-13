@@ -450,16 +450,93 @@ fn workspace_and_path_checks() {
     }
 }
 
+fn assert_publication_failure(output: std::process::Output, stage: &str) {
+    assert!(!output.status.success());
+    let error = String::from_utf8(output.stderr).unwrap();
+    for expected in [
+        stage,
+        ACTIVE,
+        ARCHIVE,
+        "atask show",
+        OUTBOX,
+        "before retrying",
+        "Caused by:",
+    ] {
+        assert!(error.contains(expected), "missing {expected:?} in {error}");
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn publication_errors_explain_partial_writes_and_lock_failures() {
+    use std::os::unix::fs::PermissionsExt;
+
+    for (dir, stage, status) in [
+        (".maru", "workspace lock", None),
+        ("tasks/active", "write task note", Some("prepared")),
+        ("tasks", "create destination directory", Some("ready")),
+        ("tasks/archive", "move task note", Some("ready")),
+    ] {
+        let tmp = fixture(NOTE);
+        let root = tmp.path();
+        let blocked = root.join(dir);
+        fs::create_dir_all(&blocked).unwrap();
+        let original = fs::metadata(&blocked).unwrap().permissions();
+        let mode = if status.is_none() { 0o000 } else { 0o555 };
+        fs::set_permissions(&blocked, fs::Permissions::from_mode(mode)).unwrap();
+        // Privileged runners can bypass the permission bits.
+        let denied = if status.is_none() {
+            fs::File::open(&blocked).is_err()
+        } else {
+            tempfile::tempfile_in(&blocked).is_err()
+        };
+        let output = cli(
+            root,
+            &["complete", ACTIVE, "--expected-revision", &hash(NOTE)],
+        )
+        .output();
+        fs::set_permissions(&blocked, original).unwrap();
+        if !denied {
+            continue;
+        }
+        let output = output.unwrap();
+        if let Some(status) = status {
+            assert_publication_failure(output, stage);
+            let entries = outbox(root);
+            assert_eq!(entries.len(), 1);
+            assert_eq!(entries[0]["status"], status);
+        } else {
+            assert!(!output.status.success());
+            let error = String::from_utf8(output.stderr).unwrap();
+            assert!(
+                error.contains(stage) && error.contains("permissions"),
+                "{error}"
+            );
+            assert!(!root.join(OUTBOX).exists());
+        }
+        if status == Some("ready") {
+            assert!(get(root, ACTIVE).contains("status: done"));
+        } else {
+            assert_eq!(get(root, ACTIVE), NOTE);
+        }
+        assert!(!root.join(ARCHIVE).exists());
+        assert!(!root.join(EVENTS).exists());
+    }
+}
+
 #[test]
 fn prepare_failure_precedes_note_and_event_failure_follows_ready() {
     let tmp = fixture(NOTE);
     let root = tmp.path();
     let ws = Workspace::open(root).unwrap();
     put(root, OUTBOX, "blocked");
-    assert!(
-        ws.change(ACTIVE, &hash(NOTE), Change::Complete, &clock(0))
-            .is_err()
-    );
+    let output = cli(
+        root,
+        &["complete", ACTIVE, "--expected-revision", &hash(NOTE)],
+    )
+    .output()
+    .unwrap();
+    assert_publication_failure(output, "prepare outbox");
     assert_eq!(get(root, ACTIVE), NOTE);
     assert!(!root.join(ARCHIVE).exists());
     assert!(!root.join(EVENTS).exists());
