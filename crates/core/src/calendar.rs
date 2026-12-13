@@ -133,7 +133,7 @@ impl Ledger {
                 format!("inspect missing calendar note {path:?} before replay")
             })?)?;
         ws.ensure_unclaimed(&doc)?;
-        validate_links(&doc)?;
+        validate_links(&doc).with_context(|| format!("check calendar fields in {path:?}"))?;
         let (_, dest) = sim.destination(None)?;
         ensure!(
             calendar(&doc).is_none_or(|v| sim.matches_calendar(&v, dest)),
@@ -202,6 +202,12 @@ impl Ledger {
 
 // A malformed or ambiguous value must never look like a missing link or time.
 fn validate_links(doc: &Document) -> Result<()> {
+    // Document preserves merge keys without expanding inherited fields. A
+    // hidden destination, backref or start must never look absent to the sweep.
+    ensure!(
+        doc.field("<<").is_none(),
+        "unsupported YAML merge key. Expand inherited fields into explicit top-level fields before calendar sync or replay"
+    );
     validate_field(doc, "calendarId", "calendar_id")?;
     validate_field(doc, "calendarEventId", "calendar_event_id")
 }

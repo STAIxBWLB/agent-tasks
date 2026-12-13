@@ -517,6 +517,11 @@ fn uncertain_outcomes_and_mismatched_receipts_cannot_be_replayed() {
     let tmp = fixture(&parse(INITIAL));
     let root = tmp.path();
     let path = record_path("first");
+    put(
+        root,
+        "tasks/active/focus.md",
+        "---\nstatus: done\ngoogleTaskId: existing\n---\n",
+    );
     let mut record = json!({
         "id":"first", "op":"complete", "status":"authBlocked", "googleTaskId":"existing",
         "taskPath":"tasks/active/focus.md", "lastError":"provider_outcome_unknown: interruption"
@@ -993,4 +998,160 @@ fn broken_batch_files_stop_before_the_first_effect() {
     fs::remove_file(root.join(LEDGER)).unwrap();
     ok(root, DRAIN);
     converged(root, 2, 2);
+}
+
+#[test]
+fn merged_ownership_and_times_never_become_insert_or_delete_candidates() {
+    let tmp = fixture(&parse(TRACKED));
+    let root = tmp.path();
+    let path = "tasks/active/a.md";
+    let merge = "---\nbase: &base\n  calendarEventId: evt-a\n  calendarStart: '2026-07-21T10:00:00Z'\n<<: *base\n---\n";
+    for note in [
+        merge,
+        "---\n<<: {calendarId: other}\ncalendarStart: '2026-07-21T10:00:00Z'\n---\n",
+    ] {
+        put(root, path, note);
+        refused(root, PREVIEW, "YAML merge");
+        refused(root, PUBLISH, "YAML merge");
+    }
+    let deletion = json!({
+        "id":"obsolete","status":"ready","op":"calendarDelete",
+        "calendarId":DEFAULT,"googleTaskId":"evt-a","taskPath":path
+    });
+    save(root, &record_path("obsolete"), &deletion);
+    put(root, path, merge);
+    let before = snapshot(root);
+    held(root, "obsolete", "YAML merge");
+    assert_eq!(before, snapshot(root));
+}
+
+#[test]
+fn prepared_deletes_only_replay_landed_and_authorized_effects_once() {
+    let tmp = fixture(&parse(TRACKED));
+    let root = tmp.path();
+    let mut state = get(root, STATE);
+    state["tasks"] = json!({"gone":{},"present":{}});
+    state["events"] = json!({"evt-c":{},"evt-d":{},"evt-a":{},"foreign":{}});
+    save(root, STATE, &state);
+    for (id, path) in [
+        ("gone", "tasks/active/gone.md"),
+        ("present", "tasks/active/a.md"),
+    ] {
+        save(
+            root,
+            &record_path(id),
+            &json!({
+                "id":id,"op":"delete","taskPath":path,"googleTaskId":id,"status":"prepared","attempts":0
+            }),
+        );
+    }
+    for (id, path) in [
+        ("evt-c", "tasks/active/c.md"),
+        ("evt-d", "calendar/d.md"),
+        ("evt-a", "tasks/active/a.md"),
+        ("foreign", "calendar/foreign.md"),
+    ] {
+        save(
+            root,
+            &record_path(id),
+            &json!({
+                "id":id,"op":"calendarDelete","taskPath":path,"googleTaskId":id,
+                "calendarId":DEFAULT,"status":"prepared","attempts":0
+            }),
+        );
+    }
+    let report = ok(root, DRAIN);
+    assert_eq!(report["synced"], json!(["evt-c", "evt-d", "gone"]));
+    assert!(
+        report["held"]["present"]
+            .as_str()
+            .unwrap()
+            .contains("did not land")
+    );
+    assert_eq!(get(root, &record_path("present"))["status"], "prepared");
+    assert!(
+        report["held"]["foreign"]
+            .as_str()
+            .unwrap()
+            .contains("ledger-owned")
+    );
+    assert!(
+        report["held"]["evt-a"]
+            .as_str()
+            .unwrap()
+            .contains("live note")
+    );
+    let saved = get(root, STATE);
+    assert_eq!(saved["calls"].as_array().unwrap().len(), 3);
+    assert_eq!(saved["tasks"], json!({"present":{}}));
+    assert_eq!(saved["events"], json!({"evt-a":{},"foreign":{}}));
+    let ledger = get(root, LEDGER);
+    for id in ["evt-c", "evt-d"] {
+        assert!(ledger["events"].get(id).is_none());
+    }
+    assert!(ledger["events"].get("evt-a").is_some());
+    assert!(
+        !fs::read_to_string(root.join("calendar/d.md"))
+            .unwrap()
+            .contains("calendarEventId")
+    );
+    for id in ["evt-c", "evt-d", "gone"] {
+        let file = record_path(id);
+        let mut record = get(root, &file);
+        assert_eq!(record["status"], "synced");
+        record["status"] = json!("prepared");
+        save(root, &file, &record);
+    }
+    assert_eq!(ok(root, DRAIN)["synced"], report["synced"]);
+    let before = snapshot(root);
+    assert_eq!(ok(root, DRAIN)["synced"], json!([]));
+    assert_eq!(get(root, STATE), saved);
+    assert_eq!(snapshot(root), before);
+}
+
+#[test]
+fn reopening_before_drain_holds_stale_completions_without_a_call() {
+    let tmp = fixture(&parse(INITIAL));
+    let root = tmp.path();
+    let note = include_str!("fixtures/active.md");
+    put(root, ONE, note);
+    let done = ok(root, &["complete", ONE, "--expected-revision", &hash(note)]);
+    let mut record = pending_for(root, ONE);
+    let id = record["id"].as_str().unwrap().to_owned();
+    ok(
+        root,
+        &[
+            "reopen",
+            done["path"].as_str().unwrap(),
+            "--expected-revision",
+            done["revision"].as_str().unwrap(),
+        ],
+    );
+    held(root, &id, "stale task transition");
+    record["status"] = json!("syncing");
+    save(root, &record_path(&id), &record);
+    move_one(root);
+    held(root, &id, "stale task transition");
+    assert_eq!(get(root, STATE)["calls"], json!([]));
+}
+
+#[test]
+fn malformed_prepared_and_upsert_notes_name_the_repair_target() {
+    let tmp = fixture(&parse(INITIAL));
+    let root = tmp.path();
+    put(root, "tasks/active/focus.md", "---\nstatus: [\n---\n");
+    for (op, status) in [("complete", "prepared"), ("upsert", "ready")] {
+        let mut record = task_upsert("old");
+        record["op"] = json!(op);
+        record["status"] = json!(status);
+        save(root, &record_path("patch"), &record);
+        let report = held(root, "patch", "repair YAML frontmatter");
+        assert!(
+            report["held"]["patch"]
+                .as_str()
+                .unwrap()
+                .contains("tasks/active/focus.md")
+        );
+    }
+    assert_eq!(get(root, STATE)["calls"], json!([]));
 }

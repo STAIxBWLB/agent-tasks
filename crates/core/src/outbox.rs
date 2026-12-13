@@ -1,5 +1,5 @@
 //! Offline replay of desktop outbox records. Keep unknown fields on disk.
-use crate::{Workspace, calendar::Ledger, simulation::Simulation, storage::atomic, text};
+use crate::{Status, Workspace, calendar::Ledger, simulation::Simulation, storage::atomic, text};
 use anyhow::{Context, Result, ensure};
 use atask_frontmatter::Document;
 use chrono::Utc;
@@ -57,14 +57,33 @@ impl Record {
                 .and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok())
                 .is_some_and(|t| t <= Utc::now()),
             Some("prepared") => {
-                let path = ws.checked(r["taskPath"].as_str().unwrap())?;
+                let note_path = r["taskPath"].as_str().unwrap();
+                let path = ws.fixture_note(note_path)?;
+                // Calendar deletion is owed independently of note existence.
+                // Preflight still enforces the destination, ledger and live-note checks.
+                if r["op"] == "calendarDelete" {
+                    return Ok(true);
+                }
+                if r["op"] == "delete" {
+                    let present = path.try_exists().with_context(|| {
+                        format!("cannot verify task deletion. Check access to {note_path:?} before replay")
+                    })?;
+                    ensure!(
+                        !present,
+                        "prepared task deletion did not land. Reconcile the existing note at {note_path:?} before replay"
+                    );
+                    return Ok(true);
+                }
                 if !path.is_file() {
                     return Ok(false);
                 }
                 let note = Document::parse(
                     &fs::read_to_string(path)
                         .context("cannot read prepared task. Check the note before replay")?,
-                )?;
+                )
+                .with_context(|| {
+                    format!("repair YAML frontmatter in {note_path:?} before replay")
+                })?;
                 let status = text(&note, "status");
                 text(&note, "googleTaskId").as_deref() == r["googleTaskId"].as_str()
                     && match r["op"].as_str() {
@@ -256,7 +275,12 @@ impl Workspace {
         let file = self.checked(data["taskPath"].as_str().unwrap())?;
         let raw = fs::read_to_string(&file)
             .context("cannot read task upsert note. Restore the fixture note before replay")?;
-        let mut doc = Document::parse(&raw)?;
+        let mut doc = Document::parse(&raw).with_context(|| {
+            format!(
+                "repair YAML frontmatter in {} before replay",
+                data["taskPath"]
+            )
+        })?;
         self.ensure_unclaimed(&doc)?;
         for key in ["googleTaskId", "googleTaskListId"] {
             ensure!(
@@ -316,6 +340,44 @@ impl Workspace {
         record.save()
     }
 
+    // A ready transition names the pre-move path. Completion and reopening
+    // can move the note before drain, including to a conflict-free filename.
+    fn validate_transition(&self, data: &Value) -> Result<()> {
+        let path = data["taskPath"].as_str().unwrap();
+        let linked = |doc: &Document| {
+            text(doc, "googleTaskId").as_deref() == data["googleTaskId"].as_str()
+                && text(doc, "googleTaskListId").as_deref() == data["googleTaskListId"].as_str()
+        };
+        let doc = if self.fixture_note(path)?.try_exists()? {
+            self.load(path)?
+        } else {
+            let mut found = None;
+            for task in self.list()? {
+                let candidate = self.load(&task.path)?;
+                if linked(&candidate) {
+                    ensure!(
+                        found.is_none(),
+                        "ambiguous moved task. Reconcile duplicate Google task links before replay"
+                    );
+                    found = Some(candidate);
+                }
+            }
+            found.context("moved task not found. Restore its task and list links before replay")?
+        };
+        ensure!(
+            doc.field("<<").is_none() && linked(&doc),
+            "task linkage changed. Check the current task and list IDs before replay"
+        );
+        let status = Status::explicit(&doc).context(
+            "missing or invalid transition status. Check the current task before replay",
+        )?;
+        ensure!(
+            (status == Status::Done) == (data["op"] == "complete"),
+            "stale task transition. Reconcile the outbox with the current note status before replay"
+        );
+        Ok(())
+    }
+
     fn preflight(
         &self,
         sim: &Simulation,
@@ -351,6 +413,9 @@ impl Workspace {
                 data["googleTaskId"] != "",
                 "missing task id. Repair the outbox before replay"
             );
+            if receipt.is_none() && matches!(data["op"].as_str(), Some("complete" | "reopen")) {
+                self.validate_transition(data)?;
+            }
         }
         Ok(receipt)
     }
