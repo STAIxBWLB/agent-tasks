@@ -13,12 +13,14 @@ pub struct Workspace {
 impl Workspace {
     pub fn open(root: &Path) -> Result<Self> {
         let workspace = Self {
-            root: root.canonicalize().context("workspace not found")?,
+            root: root.canonicalize().with_context(|| {
+                format!("workspace {} not found. Check --workspace", root.display())
+            })?,
         };
         for name in ["tasks", ".maru"] {
             ensure!(
                 workspace.checked(name)?.is_dir(),
-                "expected workspace directory {name}"
+                "missing workspace directory {name}. Select a workspace containing tasks/ and .maru/ with --workspace"
             );
         }
         Ok(workspace)
@@ -27,11 +29,14 @@ impl Workspace {
     /// All cooperating writers take the same OS lock before reading a revision.
     pub fn lock(&self) -> Result<File> {
         let dir = self.checked(".maru")?;
+        ensure!(
+            dir.is_dir(),
+            "missing state directory .maru/. Check --workspace before retrying"
+        );
         #[cfg(unix)]
         let file = File::open(dir)?;
         #[cfg(not(unix))]
         let file = {
-            ensure!(dir.is_dir(), "missing state directory");
             File::options()
                 .create(true)
                 .truncate(false)
@@ -48,11 +53,18 @@ impl Workspace {
         let mut path = self.root.clone();
         for part in relative.as_ref().components() {
             let Component::Normal(name) = part else {
-                bail!("invalid workspace path")
+                bail!(
+                    "invalid workspace path {:?}. Use a relative path without parent segments",
+                    relative.as_ref()
+                )
             };
             path.push(name);
             match fs::symlink_metadata(&path) {
-                Ok(meta) => ensure!(meta.is_dir() || meta.is_file(), "unsafe workspace path"),
+                Ok(meta) => ensure!(
+                    meta.is_dir() || meta.is_file(),
+                    "unsafe workspace path {}. Use regular files and directories without symbolic links",
+                    path.display()
+                ),
                 Err(e) if e.kind() == ErrorKind::NotFound => (),
                 Err(e) => return Err(e.into()),
             }
@@ -65,24 +77,34 @@ impl Workspace {
         if !candidate.try_exists()? {
             return Ok(relative.into());
         }
-        let (stem, ext) = relative.rsplit_once('.').context("missing extension")?;
+        let (stem, ext) = relative
+            .rsplit_once('.')
+            .context("missing task extension. Use a .md file")?;
         for i in 2..1000 {
             let name = format!("{stem}-{i}.{ext}");
             if !self.checked(&name)?.try_exists()? {
                 return Ok(name);
             }
         }
-        bail!("task destination occupied")
+        bail!(
+            "task destination occupied for {relative:?}. Free a name in the destination bucket and retry"
+        )
     }
 }
 
 pub(crate) fn atomic(path: &Path, bytes: &[u8], new: bool) -> Result<()> {
-    let parent = path.parent().context("invalid file path")?;
+    let parent = path
+        .parent()
+        .context("invalid file path. Choose a file inside a workspace directory")?;
     fs::create_dir_all(parent)?;
     let mut temp = NamedTempFile::new_in(parent)?;
     if !new {
         let meta = fs::symlink_metadata(path)?;
-        ensure!(meta.is_file(), "expected regular file");
+        ensure!(
+            meta.is_file(),
+            "expected regular file at {}. Choose a regular file inside the workspace without symbolic links",
+            path.display()
+        );
         temp.as_file().set_permissions(meta.permissions())?;
     }
     temp.write_all(bytes)?;

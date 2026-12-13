@@ -68,7 +68,7 @@ impl Document {
                 && key
                     .bytes()
                     .all(|b| b.is_ascii_alphanumeric() || b"_-".contains(&b)),
-            "invalid key"
+            "invalid key {key:?}. Use ASCII letters, digits, underscores or hyphens"
         );
         let old = self.field(key);
         if old.and_then(Value::as_str) == value && (value.is_some() || old.is_none()) {
@@ -109,7 +109,10 @@ impl Document {
                 {
                     continue;
                 }
-                ensure!(target.is_none(), "ambiguous field {key}");
+                ensure!(
+                    target.is_none(),
+                    "ambiguous field {key}. Keep one top-level definition"
+                );
                 let rest = rest.trim_end_matches(['\r', '\n']);
                 let scalar = rest.trim_start();
                 // Only a '#' outside the complete scalar begins a comment.
@@ -123,7 +126,7 @@ impl Document {
                 ensure!(
                     !token.starts_with(['>', '|', '*', '&', '!', '[', '{'])
                         && matches_value(token, old),
-                    "unsupported field {key}"
+                    "unsupported field {key}. Use a single-line scalar without tags, aliases or anchors"
                 );
                 let pos = start + name.len() + 1 + rest.len() - scalar.len();
                 let change = if value.is_none() {
@@ -139,7 +142,9 @@ impl Document {
                 };
                 target = Some(change);
             }
-            let (range, text) = target.context("unsupported frontmatter layout")?;
+            let (range, text) = target.with_context(|| {
+                format!("unsupported frontmatter layout for {key}. Put the key on its own unindented line")
+            })?;
             next.replace_range(range, &text);
         } else {
             let line = format!("{key}: {encoded}{newline}");
@@ -152,7 +157,7 @@ impl Document {
         let edited = Self::parse(&next)?;
         ensure!(
             edited.fields == expected && edited.body() == self.body(),
-            "unsafe patch to {key}"
+            "unsafe patch to {key} would alter other fields or the body. Edit the note manually"
         );
         *self = edited;
         Ok(())
@@ -160,6 +165,9 @@ impl Document {
 }
 
 fn matches_value(token: &str, old: &Value) -> bool {
+    if token.trim().is_empty() {
+        return old.is_null();
+    }
     serde_yaml::from_str::<Value>(token).is_ok_and(|v| v == *old)
 }
 

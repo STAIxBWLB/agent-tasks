@@ -44,25 +44,26 @@ impl Status {
             _ => "active",
         }
     }
-    fn read(doc: &Document, bucket: &str) -> Result<Self> {
-        let Some(value) = doc.field("status") else {
-            return Ok(match bucket {
-                "archive" => Self::Done,
-                "backlog" => Self::Backlog,
-                _ => Self::Active,
-            });
-        };
-        let text = value
-            .as_str()
-            .context("invalid status")?
+    fn explicit(doc: &Document) -> Option<Self> {
+        let text = doc
+            .field("status")?
+            .as_str()?
             .trim()
             .to_lowercase()
             .replace('_', "-");
         if text == "open" {
-            Ok(Self::Active)
+            Some(Self::Active)
         } else {
-            text.parse()
+            text.parse().ok()
         }
+    }
+
+    fn read(doc: &Document, bucket: &str) -> Self {
+        Self::explicit(doc).unwrap_or(match bucket {
+            "archive" => Self::Done,
+            "backlog" => Self::Backlog,
+            _ => Self::Active,
+        })
     }
 }
 
@@ -78,7 +79,11 @@ impl std::str::FromStr for Status {
         ]
         .into_iter()
         .find(|s| s.name() == text)
-        .context("expected active, in-progress, done, cancelled or backlog")
+        .with_context(|| {
+            format!(
+                "invalid status {text:?}. Choose active, in-progress, done, cancelled or backlog"
+            )
+        })
     }
 }
 
@@ -103,19 +108,30 @@ fn text(doc: &Document, key: &str) -> Option<String> {
 }
 
 const BUCKETS: [&str; 4] = ["active", "backlog", "archive", "calendar"];
+fn check_bucket(bucket: &str) -> Result<()> {
+    ensure!(
+        BUCKETS.contains(&bucket),
+        "invalid bucket {bucket:?}. Choose {}",
+        BUCKETS.join(", ")
+    );
+    Ok(())
+}
+
 fn split(path: &str) -> Result<(&str, &str)> {
     let (bucket, file) = path
         .strip_prefix("tasks/")
         .and_then(|p| p.split_once('/'))
-        .context("expected tasks/<bucket>/<file>.md")?;
+        .with_context(|| {
+            format!("invalid task path {path:?}. Use tasks/<bucket>/<file>.md from atask list")
+        })?;
+    check_bucket(bucket)?;
     ensure!(
-        BUCKETS.contains(&bucket)
-            && !file.contains(['\\', ':', '\n', '\r'])
+        !file.contains(['\\', ':', '\n', '\r'])
             && file
                 .split('/')
                 .all(|s| !s.is_empty() && !s.starts_with(['.', '_']))
             && file.to_ascii_lowercase().ends_with(".md"),
-        "invalid task path"
+        "invalid task path {path:?}. Use a visible Markdown file from atask list without parent segments or backslashes"
     );
     Ok((bucket, file))
 }
@@ -143,7 +159,7 @@ impl Task {
             path: path.into(),
             task_id: text(doc, "taskId").unwrap_or_else(|| path.into()),
             title,
-            status: Status::read(doc, bucket)?,
+            status: Status::read(doc, bucket),
             revision: revision(doc.raw().as_bytes()),
         })
     }
@@ -188,7 +204,12 @@ struct Policy {
 impl Workspace {
     fn load(&self, path: &str) -> Result<Document> {
         split(path)?;
-        Document::parse(&fs::read_to_string(self.checked(path)?)?)
+        let raw = fs::read_to_string(self.checked(path)?).with_context(|| {
+            format!("cannot read {path:?}. Check its path with atask list and verify read access")
+        })?;
+        Document::parse(&raw).with_context(|| {
+            format!("cannot parse {path:?}. Repair the YAML frontmatter before editing")
+        })
     }
     pub fn show(&self, path: &str) -> Result<Task> {
         Task::read(path, &self.load(path)?)
@@ -216,7 +237,10 @@ impl Workspace {
                         .to_str()
                         .context("invalid task name")?
                         .replace(std::path::MAIN_SEPARATOR, "/");
-                    rows.push(self.show(&p).with_context(|| format!("cannot read {p}"))?);
+                    match self.show(&p) {
+                        Ok(row) => rows.push(row),
+                        Err(error) => eprintln!("skipping {p:?}: {error:#}"),
+                    }
                 }
             }
         }
@@ -225,10 +249,14 @@ impl Workspace {
     }
 
     pub fn create(&self, title: &str, status: Status) -> Result<Task> {
-        ensure!(!title.trim().is_empty(), "empty title");
+        ensure!(
+            !title.trim().is_empty(),
+            "empty title. Supply a non-empty title containing visible text"
+        );
         ensure!(
             !matches!(status, Status::Done | Status::Cancelled),
-            "create an unfinished task first"
+            "cannot create a {} task. Choose active, in-progress or backlog first",
+            status.name()
         );
         let _lock = self.lock()?;
         let id = Uuid::new_v4().to_string();
@@ -257,6 +285,26 @@ impl Workspace {
         Ok(row)
     }
 
+    // The desktop rebinds the path even for inactive claims. Only it can
+    // safely update the claim and its lifecycle under the identity lock.
+    fn ensure_unclaimed(&self, doc: &Document) -> Result<()> {
+        let Some(id) = text(doc, "taskId") else {
+            return Ok(());
+        };
+        if id.len() <= 128
+            && id
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+        {
+            let claim = self.checked(format!(".maru/task-execution/{id}.json"))?;
+            ensure!(
+                !claim.try_exists()?,
+                "task {id} has a desktop execution claim. Make this change in the Maru desktop app"
+            );
+        }
+        Ok(())
+    }
+
     fn allow_completion(&self, doc: &Document) -> Result<()> {
         const REFUSAL: &str =
             "maruCompletionRequired: review and accept completion in the Maru desktop app";
@@ -272,8 +320,11 @@ impl Workspace {
             );
         }
         if let Some(v) = doc.field("taskId") {
-            let id = v.as_str().context(REFUSAL)?;
-            ensure!(!id.is_empty() && id.trim() == id, REFUSAL);
+            let id = v.as_str().context("invalid taskId type. Check the original identity and quote it as a YAML string in Maru")?;
+            ensure!(
+                !id.is_empty() && id.trim() == id,
+                "invalid taskId. Verify the identity in Maru and use a non-empty string without surrounding whitespace"
+            );
             let file = self.checked(format!(
                 ".maru/task-completion/policies/{}.json",
                 revision(id.as_bytes())
@@ -296,43 +347,58 @@ impl Workspace {
         let _lock = self.lock()?;
         let (bucket, file) = split(path)?;
         let source = self.checked(path)?;
-        ensure!(source.try_exists()?, "task conflict: note moved or removed");
+        ensure!(
+            source.try_exists()?,
+            "task conflict: note {path:?} moved or removed. Run atask list to locate it"
+        );
         let mut doc = self.load(path)?;
         let before = Task::read(path, &doc)?;
         ensure!(
             before.revision == expected,
-            "task conflict: revision changed"
+            "task conflict: revision changed for {path:?}. Run atask show again and use the new revision"
         );
+        self.ensure_unclaimed(&doc)?;
         let mut target = bucket;
         let mut transition = None;
         match change {
             Change::Move(to) => {
-                ensure!(BUCKETS.contains(&to), "invalid bucket");
+                check_bucket(to)?;
                 if to == "archive" && bucket != to && before.status != Status::Cancelled {
                     self.allow_completion(&doc)?;
                 }
                 ensure!(
                     to == bucket
-                        || doc.field("status").is_some()
+                        || Status::explicit(&doc).is_some()
                         || (to != "archive" && bucket != "archive"),
-                    "use complete or reopen for implicit status"
+                    "moving this note would change its implicit completion status. Use complete or reopen instead"
                 );
                 target = to;
             }
             Change::Update { title, status } => {
                 ensure!(
                     title.is_some() || status.is_some(),
-                    "provide a title or status"
+                    "no edit requested. Provide --title or --status"
                 );
                 if let Some(title) = title {
-                    ensure!(!title.trim().is_empty(), "empty title");
+                    ensure!(
+                        !title.trim().is_empty(),
+                        "empty title. Supply a non-empty title containing visible text"
+                    );
                     doc.patch("title", Some(title.trim()))?;
                 }
                 if let Some(s) = status {
-                    ensure!(s != Status::Done, "use complete");
-                    ensure!(before.status != Status::Done, "use reopen");
+                    ensure!(
+                        s != Status::Done,
+                        "done requires a completion transition. Please use complete to set the completion dates"
+                    );
+                    ensure!(
+                        before.status != Status::Done,
+                        "this task is done. Please use reopen to clear completion dates before changing its status"
+                    );
                     doc.patch("status", Some(s.name()))?;
-                    target = s.bucket();
+                    if s != before.status {
+                        target = s.bucket();
+                    }
                 }
             }
             Change::Complete | Change::Reopen => {
@@ -342,7 +408,8 @@ impl Workspace {
                 }
                 ensure!(
                     completing != (before.status == Status::Done),
-                    "task conflict: already in requested state"
+                    "task conflict: current status is {}. Run atask show again. Complete requires an unfinished task and reopen requires done",
+                    before.status.name()
                 );
                 let status = if completing {
                     Status::Done
@@ -367,8 +434,11 @@ impl Workspace {
         let final_path = self.checked(&dest)?;
         let row = Task::read(&dest, &doc)?;
         ensure!(
-            revision(&fs::read(&source)?) == expected,
-            "task conflict: revision changed"
+            revision(
+                &fs::read(&source)
+                    .with_context(|| format!("cannot recheck {path:?}. Run atask show again"))?
+            ) == expected,
+            "task conflict: revision changed for {path:?}. Run atask show again and use the new revision"
         );
         let pending = if let Some(status) = transition {
             self.prepare(&before, &doc, status, clock)?
@@ -385,7 +455,7 @@ impl Workspace {
             fs::create_dir_all(final_path.parent().unwrap())?;
             ensure!(
                 !final_path.try_exists()?,
-                "task conflict: destination occupied"
+                "task conflict: destination {dest:?} is occupied. Run atask list and retry with a free destination"
             );
             fs::rename(source, final_path)?;
         }

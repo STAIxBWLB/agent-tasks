@@ -526,3 +526,257 @@ fn local_transition_preserves_nested_paths_and_leaves_unrelated_day_alone() {
     );
     assert!(!root.join(OUTBOX).exists());
 }
+
+#[test]
+fn unknown_status_uses_bucket_defaults_and_can_be_repaired() {
+    let tmp = fixture(NOTE);
+    let root = tmp.path();
+    for (bucket, expected) in [
+        ("active", "active"),
+        ("calendar", "active"),
+        ("backlog", "backlog"),
+        ("archive", "done"),
+    ] {
+        for (i, value) in ["waiting", "null", "3", "", "false"].iter().enumerate() {
+            let path = format!("tasks/{bucket}/legacy-{i}.md");
+            let raw = format!("---\nstatus: {value} # preserve\n---\n# Body");
+            put(root, &path, &raw);
+            let row = ok(root, &["show", &path]);
+            assert_eq!(row["status"], expected);
+            assert_eq!(get(root, &path), raw);
+            if bucket == "active" {
+                ok(
+                    root,
+                    &[
+                        "update",
+                        &path,
+                        "--status",
+                        "active",
+                        "--expected-revision",
+                        &hash(&raw),
+                    ],
+                );
+                let patched = get(root, &path);
+                let doc = Document::parse(&patched).unwrap();
+                assert_eq!(doc.field("status").unwrap().as_str(), Some("active"));
+                if value.is_empty() {
+                    assert_eq!(patched, raw.replace("  # preserve", "  active # preserve"));
+                }
+                assert!(patched.ends_with("# preserve\n---\n# Body"));
+            }
+        }
+    }
+    assert_eq!(ok(root, &["list"]).as_array().unwrap().len(), 21);
+    let raw = "---\nstatus:\n---\n";
+    put(root, ACTIVE, raw);
+    ok(
+        root,
+        &[
+            "update",
+            ACTIVE,
+            "--status",
+            "active",
+            "--expected-revision",
+            &hash(raw),
+        ],
+    );
+    assert_eq!(get(root, ACTIVE), "---\nstatus: active\n---\n");
+}
+
+#[test]
+fn malformed_yaml_is_reported_without_losing_valid_rows() {
+    let tmp = fixture(NOTE);
+    let root = tmp.path();
+    let path = "tasks/active/broken.md";
+    let raw = "---\nstatus: [\n---\n# Body\n";
+    put(root, path, raw);
+    let before = records(root);
+    let out = cli(root, &["list"]).output().unwrap();
+    assert!(out.status.success());
+    let rows: Vec<Value> = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0]["path"], ACTIVE);
+    let warning = String::from_utf8(out.stderr).unwrap();
+    assert!(
+        warning.contains(path) && warning.contains("frontmatter"),
+        "{warning}"
+    );
+    refused(
+        root,
+        &[
+            "update",
+            path,
+            "--status",
+            "active",
+            "--expected-revision",
+            &hash(raw),
+        ],
+        path,
+    );
+    assert_eq!(records(root), before);
+}
+
+#[test]
+fn unchanged_calendar_status_keeps_the_path() {
+    let tmp = fixture(NOTE);
+    let root = tmp.path();
+    let path = "tasks/calendar/cal.md";
+    put(root, path, NOTE);
+    let updated = ok(
+        root,
+        &[
+            "update",
+            path,
+            "--title",
+            "Edited",
+            "--status",
+            "active",
+            "--expected-revision",
+            &hash(NOTE),
+        ],
+    );
+    assert_eq!(updated["path"], path);
+    assert_eq!(get(root, path), NOTE.replace("Ship", "Edited"));
+    assert!(!root.join("tasks/active/cal.md").exists());
+    let moved = ok(
+        root,
+        &[
+            "update",
+            path,
+            "--status",
+            "backlog",
+            "--expected-revision",
+            updated["revision"].as_str().unwrap(),
+        ],
+    );
+    assert_eq!(moved["path"], "tasks/backlog/cal.md");
+}
+
+#[test]
+fn existing_execution_claim_blocks_all_edits_without_writes() {
+    let protected = NOTE.replace("title:", "maruCompletionRequired: true\ntitle:");
+    for raw in [protected.as_str(), NOTE] {
+        let tmp = fixture(raw);
+        let root = tmp.path();
+        put(root, ARCHIVE, DONE);
+        put(
+            root,
+            ".maru/task-execution/task-1.json",
+            r#"{"taskId":"task-1","taskPath":"tasks/active/task.md","lifecycle":"released"}"#,
+        );
+        let before = records(root);
+        let rev = hash(raw);
+        for args in [
+            vec![
+                "update",
+                ACTIVE,
+                "--status",
+                "backlog",
+                "--expected-revision",
+                &rev,
+            ],
+            vec![
+                "update",
+                ACTIVE,
+                "--title",
+                "New",
+                "--expected-revision",
+                &rev,
+            ],
+            vec!["move", ACTIVE, "backlog", "--expected-revision", &rev],
+            vec!["complete", ACTIVE, "--expected-revision", &rev],
+        ] {
+            refused(root, &args, "execution claim");
+        }
+        refused(
+            root,
+            &["reopen", ARCHIVE, "--expected-revision", &hash(DONE)],
+            "execution claim",
+        );
+        assert_eq!(records(root), before);
+    }
+}
+
+#[test]
+fn cancellation_via_details_preserves_today() {
+    let tmp = fixture(NOTE);
+    let root = tmp.path();
+    let ws = Workspace::open(root).unwrap();
+    let before = get(root, TODAY);
+    let update = |path, rev: &str, status| {
+        ws.change(
+            path,
+            rev,
+            Change::Update {
+                title: None,
+                status: Some(status),
+            },
+            &clock(0),
+        )
+        .unwrap()
+    };
+    let cancelled = update(ACTIVE, &hash(NOTE), atask_core::Status::Cancelled);
+    assert_eq!(cancelled.path, ARCHIVE);
+    assert_eq!(
+        get(root, ARCHIVE),
+        NOTE.replace("status: active", "status: cancelled")
+    );
+    assert_eq!(get(root, TODAY), before);
+    let active = update(ARCHIVE, &cancelled.revision, atask_core::Status::Active);
+    assert_eq!(active.path, ACTIVE);
+    assert_eq!(get(root, TODAY), before);
+    assert!(!root.join(EVENTS).exists());
+    assert!(!root.join(OUTBOX).exists());
+}
+
+#[test]
+fn failures_identify_bad_values_and_recovery_steps() {
+    let tmp = fixture(NOTE);
+    let root = tmp.path();
+    let rev = hash(NOTE);
+    refused(
+        root,
+        &["show", "tasks/active/missing.md"],
+        "tasks/active/missing.md",
+    );
+    refused(
+        root,
+        &["move", ACTIVE, "wrong", "--expected-revision", &rev],
+        "active, backlog, archive, calendar",
+    );
+    refused(
+        root,
+        &["complete", ACTIVE, "--expected-revision", "stale"],
+        "show",
+    );
+    refused(root, &["create", "  "], "non-empty");
+    refused(
+        root,
+        &[
+            "update",
+            ACTIVE,
+            "--status",
+            "waiting",
+            "--expected-revision",
+            &rev,
+        ],
+        "active, in-progress, done, cancelled",
+    );
+    for id in ["42", "' task-1 '"] {
+        let raw = NOTE.replace("task-1", id);
+        put(root, ACTIVE, &raw);
+        let output = cli(
+            root,
+            &["complete", ACTIVE, "--expected-revision", &hash(&raw)],
+        )
+        .output()
+        .unwrap();
+        let error = String::from_utf8(output.stderr).unwrap();
+        assert!(!output.status.success());
+        assert!(
+            error.contains("taskId") && !error.contains("maruCompletionRequired"),
+            "{error}"
+        );
+        assert_eq!(get(root, ACTIVE), raw);
+    }
+}

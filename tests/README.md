@@ -21,3 +21,7 @@ All paths below refer to the Maru source tree at commit `6c66d26823f3139b99a7d4b
   - All seven commands preserve structured entries, legacy lines with and without a leading dash, and blank lines byte for byte. An absent log stays absent. The desktop lifecycle writes events separately. New task log emission remains open.
 - Inline protected tasks and policy records
   - `src-tauri/src/task_completion.rs` in policy, policy_path, guard_managed_task_write_with_permit and guard_managed_task_move. No desktop approval is simulated.
+- Inline status, calendar and cancellation cases
+  - `src-tauri/src/tasks.rs` in task_status_from_content, default_status_for_bucket_enum, update_task_details_in_transaction and update_task_details_does_not_move_calendar_when_status_is_unchanged. The CLI follows task details for cancellation. The separate run_cancel action in `src-tauri/src/today_lifecycle.rs` records a Today event.
+- Inline execution claim
+  - `src-tauri/src/task_execution_claims.rs` in valid_task_id, claim_path, guard_task_mutation and TaskMutationGuard::after_mutation. The CLI checks existence only. The synthetic record tests refusal without parsing or changing the claim.
