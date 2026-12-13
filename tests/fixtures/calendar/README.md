@@ -4,8 +4,8 @@ Synthetic inputs and frozen expected action lists for `calendar sync --dry-run`.
 
 ## Layout
 
-- `workspace.config.yaml` has one write calendar (`team`) and two read-only calendars (`shared` and `primary`) in Asia/Seoul.
-- `no-ledger.json` and `with-ledger.json` each contain `notes` (relative path to exact file bytes), an optional `ledger`, an empty `outbox`, and `expected`.
+- `workspace.config.yaml` has the default write calendar (`team`), a second writable calendar (`other`) and two read-only calendars (`shared` and `primary`) in Asia/Seoul.
+- `no-ledger.json`, `with-ledger.json` and `foreign-ledger.json` each contain `notes` (relative path to exact file bytes), an optional `ledger`, an empty `outbox`, and `expected`.
 - `read-only.json` lists destination runs that must fail before planning.
 
 `expected.actions` is ordered. Scan order is `tasks/` then `calendar/`, with sorted paths in each root. Ledger sweep deletes follow in event-id order. An absent `eventId` means none. Unchanged notes produce no action. `postState` requires zero writes: the ledger is absent or byte-identical, the outbox stays empty, notes stay byte-identical, and there are zero provider calls.
@@ -19,7 +19,20 @@ Synthetic inputs and frozen expected action lists for `calendar sync --dry-run`.
 - A note whose `calendarId` is not the destination, given by key or id, is a `skipForeign` and is never touched. Remote events absent from both the notes and the ledger never appear.
 - A read-only destination, given by key or id, and a missing `default_calendar` are rejected with zero writes.
 
-## Unresolved, deliberately not encoded
+## Bridge ownership
 
-- Bridge ownership marker: issue #4 says the bridge must honor its own marker, but the pinned contract defines no bridge or marker. No bridge case is frozen until the marker is specified.
-- Literal destination override: `resolve` accepts an unconfigured literal calendar id, while issue #4 says to write only to the configured default calendar. No case freezes either behavior.
+Bridge cases are not frozen here. They are tested inline in `tests/reconciliation.rs` (task #3). An event is bridge-owned only if all of the following hold:
+
+- Its private `bridgeOwner` is `calendar-bridge-v1`.
+- `bridgeSource` is an allowed source key.
+- `bridgeOccurrence` is 64 lowercase hex characters.
+- Its id equals `cb` + sha256(`<owner>:<source>:<occurrence>`).
+
+An incomplete fetch plans no writes or deletes. A foreign event on a computed id is an error. Only owned events fully inside the horizon may be deleted.
+
+## Intended differences from Maru 6c66d26
+
+Issue #4 is stricter than Maru and takes precedence.
+
+- Only the configured default calendar may be written, named by its key or its id. Maru's `resolve` also accepts an unconfigured literal id and other keys under `calendars`. Here both are rejected before planning with `calendar_destination_not_default` and zero writes (`read-only.json`).
+- Maru's sweep deletes on the ledger entry's own `calendarId`, and patches go to the current destination without comparing the two. Here a ledger entry whose `calendarId` is not the default is never patched or deleted. It is reported as `skipForeign` with its event id, and the entry stays unchanged (`foreign-ledger.json`). The drain must not send a queued record whose `calendarId` is not the default. It keeps the record and reports it (tested in task #3).
