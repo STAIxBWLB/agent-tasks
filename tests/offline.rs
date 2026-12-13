@@ -617,6 +617,59 @@ fn malformed_yaml_is_reported_without_losing_valid_rows() {
 }
 
 #[test]
+#[cfg(unix)]
+fn list_keeps_rows_when_a_subdirectory_is_unreadable() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let tmp = fixture(NOTE);
+    let root = tmp.path();
+    let blocked = root.join("tasks/active/blocked");
+    fs::create_dir(&blocked).unwrap();
+    let original = fs::metadata(&blocked).unwrap().permissions();
+    fs::set_permissions(&blocked, fs::Permissions::from_mode(0o000)).unwrap();
+    // Privileged runners can still read mode-000 directories.
+    let denied = fs::read_dir(&blocked).is_err();
+    let result = cli(root, &["list"]).output();
+    fs::set_permissions(&blocked, original).unwrap();
+    let out = result.unwrap();
+    assert!(out.status.success(), "{out:?}");
+    let rows: Vec<Value> = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0]["path"], ACTIVE);
+    if denied {
+        let warning = String::from_utf8(out.stderr).unwrap();
+        assert!(
+            warning.contains("blocked") && warning.contains("permissions"),
+            "{warning}"
+        );
+    }
+}
+
+#[test]
+#[cfg(target_os = "linux")]
+fn list_skips_non_utf8_task_names_without_lossy_lookup() {
+    use std::os::unix::ffi::OsStringExt;
+
+    let tmp = fixture(NOTE);
+    let root = tmp.path();
+    let mut name = b"invalid-".to_vec();
+    name.push(u8::MAX);
+    name.extend_from_slice(b".md");
+    let bad = std::ffi::OsString::from_vec(name);
+    fs::write(root.join("tasks/active").join(bad), NOTE).unwrap();
+    let out = cli(root, &["list"]).output().unwrap();
+    assert!(out.status.success(), "{out:?}");
+    let rows: Vec<Value> = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0]["path"], ACTIVE);
+    let warning = String::from_utf8(out.stderr).unwrap();
+    assert!(
+        warning.contains("invalid-") && warning.contains("UTF-8"),
+        "{warning}"
+    );
+}
+
+#[test]
 fn unchanged_calendar_status_keeps_the_path() {
     let tmp = fixture(NOTE);
     let root = tmp.path();

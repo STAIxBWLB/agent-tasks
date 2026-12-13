@@ -225,18 +225,28 @@ impl Workspace {
                 .into_iter()
                 .filter_entry(|e| !e.file_name().to_string_lossy().starts_with(['.', '_']))
             {
-                let e = e?;
+                let e = match e {
+                    Ok(entry) => entry,
+                    Err(error) => {
+                        eprintln!(
+                            "skipping unreadable entry: {error}. Check the path and read permissions"
+                        );
+                        continue;
+                    }
+                };
                 if e.file_type().is_file()
                     && e.path()
                         .extension()
                         .is_some_and(|s| s.eq_ignore_ascii_case("md"))
                 {
-                    let p = e
-                        .path()
-                        .strip_prefix(&self.root)?
-                        .to_str()
-                        .context("invalid task name")?
-                        .replace(std::path::MAIN_SEPARATOR, "/");
+                    let relative = e.path().strip_prefix(&self.root)?;
+                    let Some(name) = relative.to_str() else {
+                        eprintln!(
+                            "skipping {relative:?}: invalid UTF-8 path. Rename it using UTF-8"
+                        );
+                        continue;
+                    };
+                    let p = name.replace(std::path::MAIN_SEPARATOR, "/");
                     match self.show(&p) {
                         Ok(row) => rows.push(row),
                         Err(error) => eprintln!("skipping {p:?}: {error:#}"),
