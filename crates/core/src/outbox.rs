@@ -52,6 +52,15 @@ impl Record {
                 && self.data["googleTaskId"] == "")
     }
 
+    pub fn never_sent(&self, sim: &Simulation, ledger: &Ledger) -> bool {
+        let r = &self.data;
+        !ledger.unbound(r)
+            && r["status"] == "ready"
+            && r["attempts"] == 0
+            && r["lastError"].is_null()
+            && !sim.has_receipt(self.id())
+    }
+
     fn ready(&self, ws: &Workspace) -> Result<bool> {
         let r = &self.data;
         if uncertain(r) {
@@ -143,12 +152,7 @@ impl MissingUpserts {
                 continue;
             }
             let id = record.id();
-            let never_sent = !ledger.unbound(r)
-                && r["status"] == "ready"
-                && r["attempts"] == 0
-                && !uncertain(r)
-                && !sim.has_receipt(id);
-            if never_sent {
+            if record.never_sent(sim, ledger) {
                 if file.is_ok_and(|p| {
                     matches!(p.try_exists(), Ok(false)) && p.parent().is_some_and(|d| d.is_dir())
                 }) && r["calendarId"]
@@ -336,7 +340,7 @@ impl Workspace {
             .into_iter()
             .find(|r| r.data["id"] == id)
             .context("unknown outbox id. Run google status")?;
-        let local_only = record.calendar() && ledger.authorize(self, &sim, &record.data)?.is_some();
+        let local_only = record.calendar() && ledger.authorize(&sim, &record.data)?.is_some();
         ensure!(
             matches!(
                 record.data["status"].as_str(),
@@ -347,6 +351,12 @@ impl Workspace {
                     && record.data["googleTaskId"] != "")),
             "item is not safely retryable. Check google status and reconcile uncertain outcomes first"
         );
+        // Preserve evidence of a prior attempt even for imported zero-count
+        // failures. A retry must not become eligible for automatic removal.
+        if record.calendar() && record.data["attempts"] == 0 && record.data["lastError"].is_null() {
+            record.data["lastError"] =
+                json!("previous outcome not recorded. Verify the fixture before replay");
+        }
         let r = &mut record.data;
         r["status"] = json!("ready");
         r["updatedAt"] = json!(Utc::now().to_rfc3339());
@@ -398,12 +408,12 @@ impl Workspace {
         ledger: &Ledger,
         record: &Record,
         missing: &MissingUpserts,
-    ) -> Result<Option<String>> {
+    ) -> Result<(Option<String>, Vec<String>)> {
         let data = &record.data;
         let note = data["taskPath"].as_str().unwrap();
         self.fixture_note(note)?;
         if record.calendar() {
-            let receipt = ledger.authorize(self, sim, data)?;
+            let receipt = ledger.authorize(sim, data)?;
             ensure!(
                 !uncertain(data) || receipt.is_some(),
                 "uncertain calendar outcome. Verify the original event before replay"
@@ -418,11 +428,11 @@ impl Workspace {
             {
                 anyhow::bail!("new calendar insert held. {reason}");
             }
-            ledger.validate_note(self, sim, data, receipt.as_deref())?;
-            if data["op"] == "calendarDelete" || ledger.unbound(data) {
+            let targets = ledger.validate_note(self, sim, data, receipt.as_deref())?;
+            if ledger.unbound(data) {
                 check_other_backrefs(self, note, data["googleTaskId"].as_str().unwrap())?;
             }
-            return Ok(receipt);
+            return Ok((receipt, targets));
         }
         let receipt = sim.receipt(data)?;
         if data["op"] == "upsert" {
@@ -440,7 +450,7 @@ impl Workspace {
                 self.validate_transition(data)?;
             }
         }
-        Ok(receipt)
+        Ok((receipt, Vec::new()))
     }
 
     pub fn drain(&self) -> Result<DrainReport> {
@@ -460,13 +470,13 @@ impl Workspace {
             }
             // Check just before each effect. Earlier records can change the
             // ledger or the note, and a local conflict must leave this ID intact.
-            let receipt = match record.ready(self).and_then(|ready| {
+            let (receipt, targets) = match record.ready(self).and_then(|ready| {
                 ready
                     .then(|| self.preflight(&sim, &ledger, &record, &missing))
                     .transpose()
             }) {
                 Ok(None) => continue,
-                Ok(Some(receipt)) => receipt,
+                Ok(Some(preflight)) => preflight,
                 Err(error) => {
                     report.held.insert(id, format!("{error:#}. Inspect google status and repair this fixture record before running google drain"));
                     continue;
@@ -488,7 +498,7 @@ impl Workspace {
             };
             if let Some(remote_id) = result {
                 if record.calendar() {
-                    ledger.settle(self, &record.data, &remote_id, sim.destination(None)?.1)
+                    ledger.settle(self, &record.data, &remote_id, sim.destination(None)?.1, &targets)
                         .context("fake calendar call committed. Inspect the note and ledger, then resume google drain")?;
                 }
                 if record.data["op"] == "upsert" {

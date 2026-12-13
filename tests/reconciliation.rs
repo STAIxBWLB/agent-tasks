@@ -1230,6 +1230,18 @@ fn persisted_id_with_a_verified_empty_id_receipt_settles_once() {
     record["lastError"] =
         json!("provider_outcome_unknown: verify the external result before retry");
     save(root, &record_path(&id), &record);
+    let mut changed = state.clone();
+    changed["events"][record["googleTaskId"].as_str().unwrap()]["summary"] =
+        json!("Changed elsewhere");
+    save(root, STATE, &changed);
+    let other = pending_for(root, TWO);
+    let other_path = record_path(other["id"].as_str().unwrap());
+    fs::remove_file(root.join(&other_path)).unwrap();
+    let before = snapshot(root);
+    held(root, &id, "not ledger-owned");
+    assert_eq!(snapshot(root), before);
+    save(root, STATE, &state);
+    save(root, &other_path, &other);
     assert_eq!(ok(root, DRAIN)["synced"].as_array().unwrap().len(), 2);
     assert_eq!(
         get(root, LEDGER)["events"][record["googleTaskId"].as_str().unwrap()]["relPath"],
@@ -1268,6 +1280,10 @@ fn moved_persisted_insert_prevents_publication_and_drain_until_restored() {
                 ONE,
                 &TIMED.replace("title:", "calendarEventId: desktop-event\ntitle:"),
             );
+            let before = snapshot(root);
+            held(root, id, "not ledger-owned");
+            assert_eq!(snapshot(root), before);
+            continue;
         }
         ok(root, DRAIN);
         move_one(root);
@@ -1327,7 +1343,157 @@ fn delete_rechecks_backrefs_even_when_the_original_note_is_gone() {
     assert_eq!(get(root, LEDGER)["events"]["evt-a"], entry);
     assert_eq!(fs::read_to_string(root.join(MOVED)).unwrap(), live);
     let before = snapshot(root);
-    assert_eq!(ok(root, PUBLISH)["counts"]["adopted"], 0);
-    held(root, id, MOVED);
+    let preview = ok(root, PREVIEW);
+    assert_eq!(preview["superseded"], json!([id]));
     assert_eq!(snapshot(root), before);
+    let plan = ok(root, PUBLISH);
+    assert_eq!(plan["superseded"], preview["superseded"]);
+    assert_eq!(
+        plan["actions"],
+        json!([{"relPath":MOVED,"action":"patch","eventId":"evt-a"}])
+    );
+    assert!(!root.join(record_path(id)).exists());
+    ok(root, DRAIN);
+    assert_eq!(get(root, LEDGER)["events"]["evt-a"]["relPath"], MOVED);
+    assert!(
+        get(root, STATE)["calls"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|call| call["op"] != "calendarDelete")
+    );
+    converged(root, 2, 2);
+}
+
+fn queued_delete() -> TempDir {
+    let mut entry = parse(TRACKED)["ledger"]["events"]["evt-a"].clone();
+    entry["relPath"] = json!(ONE);
+    let tmp = fixture(
+        &json!({"notes":{(ONE):"---\ncalendarEventId: evt-a\ncalendarId: team\nstatus: cancelled\n---\n"},
+        "ledger":{"schema":1,"events":{"evt-a":entry}}}),
+    );
+    let root = tmp.path();
+    let mut state = get(root, STATE);
+    state["events"] = json!({"evt-a":entry["payload"]});
+    save(root, STATE, &state);
+    ok(root, PUBLISH);
+    tmp
+}
+
+#[test]
+fn moved_inactive_backrefs_are_cleared_only_on_the_default_calendar() {
+    for status in [
+        "status: cancelled\ncalendarStart: invalid",
+        "status: active",
+    ] {
+        let tmp = queued_delete();
+        let root = tmp.path();
+        let deletion = pending_for(root, ONE);
+        move_one(root);
+        put(
+            root,
+            MOVED,
+            &format!("---\ncalendarEventId: evt-a\ncalendarId: team\n{status}\n---\nBody\n"),
+        );
+        let foreign = "---\ncalendarEventId: evt-a\ncalendarId: other\ncalendarStart: '2026-07-21T10:00:00Z'\n---\n";
+        put(root, TWO, foreign);
+        assert_eq!(ok(root, PUBLISH)["superseded"], json!([]));
+        let report = ok(root, DRAIN);
+        assert_eq!(report["synced"], json!([deletion["id"]]));
+        assert_eq!(
+            fs::read_to_string(root.join(MOVED)).unwrap(),
+            format!("---\n{status}\n---\nBody\n")
+        );
+        assert_eq!(fs::read_to_string(root.join(TWO)).unwrap(), foreign);
+        converged(root, 1, 0);
+    }
+}
+
+#[test]
+fn live_again_only_supersedes_a_provably_unsent_delete() {
+    for kind in ["unsent", "sent", "syncing", "uncertain", "receipt"] {
+        let tmp = queued_delete();
+        let root = tmp.path();
+        let mut deletion = pending_for(root, ONE);
+        let id = deletion["id"].as_str().unwrap().to_owned();
+        match kind {
+            "sent" => deletion["attempts"] = json!(1),
+            "syncing" => deletion["status"] = json!("syncing"),
+            "uncertain" => deletion["lastError"] = json!("provider_outcome_unknown: interrupted"),
+            "receipt" => {
+                let ledger = get(root, LEDGER);
+                ok(root, DRAIN);
+                save(root, LEDGER, &ledger);
+            }
+            _ => (),
+        }
+        save(root, &record_path(&id), &deletion);
+        put(
+            root,
+            ONE,
+            &TIMED.replace("title:", "calendarEventId: evt-a\ntitle:"),
+        );
+        let before = snapshot(root);
+        let preview = ok(root, PREVIEW);
+        assert_eq!(snapshot(root), before);
+        let plan = ok(root, PUBLISH);
+        assert_eq!(plan["superseded"], preview["superseded"]);
+        if kind == "unsent" {
+            assert_eq!(plan["superseded"], json!([id]));
+            assert_eq!(plan["counts"]["patches"], 1);
+            ok(root, DRAIN);
+            converged(root, 1, 1);
+        } else {
+            assert_eq!(plan["superseded"], json!([]));
+            assert_eq!(ok(root, DRAIN)["synced"], json!([]));
+            assert_eq!(snapshot(root), before);
+        }
+    }
+}
+
+#[test]
+fn retry_does_not_turn_an_empty_id_attempt_into_an_unsent_insert() {
+    for prior_error in [None, Some("previous attempt failed")] {
+        let tmp = pair();
+        let root = tmp.path();
+        ok(root, PUBLISH);
+        let mut record = pending_for(root, ONE);
+        let id = record["id"].as_str().unwrap().to_owned();
+        record["status"] = json!("retryNeeded");
+        if let Some(error) = prior_error {
+            record["lastError"] = json!(error);
+        }
+        save(root, &record_path(&id), &record);
+        ok(root, &["google", "retry", &id]);
+        move_one(root);
+        let plan = ok(root, PUBLISH);
+        assert_eq!(plan["superseded"], json!([]));
+        assert!(plan["held"][&id].as_str().unwrap().contains(ONE));
+        assert_eq!(held(root, &id, "google drain")["synced"], json!([]));
+        assert_eq!(get(root, STATE)["calls"], json!([]));
+    }
+}
+
+#[test]
+fn foreign_backref_cannot_block_or_receive_an_owned_deletion() {
+    let tmp = queued_delete();
+    let root = tmp.path();
+    let deletion = pending_for(root, ONE);
+    fs::remove_file(root.join(record_path(deletion["id"].as_str().unwrap()))).unwrap();
+    move_one(root);
+    let foreign = "---\ncalendarEventId: evt-a\ncalendarId: other\ncalendarStart: '2026-07-21T10:00:00Z'\n---\n";
+    put(root, TWO, foreign);
+    let plan = ok(root, PREVIEW);
+    assert_eq!(plan["counts"]["skippedForeign"], 1);
+    assert_eq!(plan["counts"]["deletes"], 1);
+    ok(root, PUBLISH);
+    assert_eq!(pending_for(root, MOVED)["op"], "calendarDelete");
+    ok(root, DRAIN);
+    assert_eq!(fs::read_to_string(root.join(TWO)).unwrap(), foreign);
+    assert!(
+        !fs::read_to_string(root.join(MOVED))
+            .unwrap()
+            .contains("calendarEventId")
+    );
+    converged(root, 1, 0);
 }

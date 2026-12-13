@@ -84,7 +84,7 @@ impl Ledger {
     }
 
     // Some(id) means the effect already happened: local settlement only.
-    pub fn authorize(&self, ws: &Workspace, sim: &Simulation, r: &Value) -> Result<Option<String>> {
+    pub fn authorize(&self, sim: &Simulation, r: &Value) -> Result<Option<String>> {
         let target = r["calendarId"]
             .as_str()
             .context("missing calendarId. Restore the outbox destination")?;
@@ -107,19 +107,12 @@ impl Ledger {
                         || s.starts_with("provider_outcome_unknown:")
                 });
             let unbound = self.unbound(r);
-            if !id.is_empty() && result.is_none() && sim.matches_event(id, &r["calendar"]) {
-                // A recovered ready record may have lost the interruption
-                // marker. In that case require the same backref as adoption.
-                if interrupted
-                    || (unbound
-                        && backref(&read_note(ws, r["taskPath"].as_str().unwrap())?).as_deref()
-                            == Some(id))
-                {
-                    result = Some(id.to_owned());
-                }
+            let matches_event = !id.is_empty() && sim.matches_event(id, &r["calendar"]);
+            if interrupted && matches_event {
+                result = Some(id.to_owned());
             }
             ensure!(
-                !unbound || result.is_some(),
+                !unbound || (result.is_some() && matches_event),
                 "calendar event is not ledger-owned and the insert is unverified. Reconcile the saved ID with the original fixture event before replay"
             );
             if id.is_empty() || unbound {
@@ -154,14 +147,13 @@ impl Ledger {
         sim: &Simulation,
         r: &Value,
         receipt: Option<&str>,
-    ) -> Result<()> {
+    ) -> Result<Vec<String>> {
         let path = r["taskPath"].as_str().unwrap();
-        let file = ws.checked(path)?;
-        let deleting = r["op"] == "calendarDelete";
-        if deleting && !file.try_exists()? {
+        if r["op"] == "calendarDelete" {
             require_parent(ws, path)?;
-            return Ok(());
+            return delete_targets(ws, sim, r["googleTaskId"].as_str().unwrap());
         }
+        let file = ws.checked(path)?;
         let doc =
             Document::parse(&fs::read_to_string(file).with_context(|| {
                 format!("inspect missing calendar note {path:?} before replay")
@@ -180,27 +172,24 @@ impl Ledger {
                 .as_deref()
                 .is_some_and(|id| id == original || Some(id) == receipt)
                 || (linked.is_none()
-                    && (original.is_empty()
-                        || deleting
-                        || (self.unbound(r) && receipt == Some(original)))),
+                    && (original.is_empty() || (self.unbound(r) && receipt == Some(original)))),
             "note now points at another event. Reconcile before replay"
         );
-        if deleting {
-            ensure!(
-                cancelled(&doc) || payload(&doc, path, sim)?.is_none(),
-                "event has a live note. Preview sync before deleting"
-            );
-        }
-        // An upsert sends the queued snapshot. The next sync reconciles
-        // subsequent note edits against that exact payload in the ledger.
-        Ok(())
+        // An upsert sends the queued snapshot; only its original note may bind.
+        Ok(vec![path.to_owned()])
     }
 
-    pub fn settle(&mut self, ws: &Workspace, r: &Value, id: &str, dest: &str) -> Result<()> {
-        let path = r["taskPath"].as_str().unwrap();
-        let file = ws.checked(path)?;
+    pub fn settle(
+        &mut self,
+        ws: &Workspace,
+        r: &Value,
+        id: &str,
+        dest: &str,
+        paths: &[String],
+    ) -> Result<()> {
         let deleting = r["op"] == "calendarDelete";
-        if !deleting || file.try_exists()? {
+        for path in paths {
+            let file = ws.checked(path)?;
             let raw = fs::read_to_string(&file)?;
             let mut doc = Document::parse(&raw)?;
             if deleting && backref(&doc).as_deref() == Some(id) {
@@ -231,7 +220,7 @@ impl Ledger {
         if deleting {
             self.0["events"].as_object_mut().unwrap().remove(id);
         } else {
-            self.bind(id, path, dest, &r["calendar"]);
+            self.bind(id, r["taskPath"].as_str().unwrap(), dest, &r["calendar"]);
         }
         self.save(ws)
     }
@@ -471,8 +460,29 @@ fn read_note(ws: &Workspace, path: &str) -> Result<Document> {
     Ok(doc)
 }
 
-// A queued path can be stale even when its old parent still exists. Check
-// every current backref while holding the same lock as the provider effect.
+// Resolve current note paths under the workspace lock without changing the
+// queued path, which is part of the receipt identity. Only live default-calendar
+// references veto the delete. Inactive references must be cleared on success.
+fn delete_targets(ws: &Workspace, sim: &Simulation, id: &str) -> Result<Vec<String>> {
+    let (_, dest) = sim.destination(None)?;
+    let mut targets = Vec::new();
+    for path in scan_paths(ws)? {
+        let doc = read_note(ws, &path)?;
+        if backref(&doc).as_deref() != Some(id)
+            || calendar(&doc).is_some_and(|key| !sim.matches_calendar(&key, dest))
+        {
+            continue;
+        }
+        ensure!(
+            cancelled(&doc) || payload(&doc, &path, sim)?.is_none(),
+            "event {id} has a live note at {path:?}. Run calendar sync --dry-run and review superseded deletes before calendar sync --simulate"
+        );
+        ws.ensure_unclaimed(&doc)?;
+        targets.push(path);
+    }
+    Ok(targets)
+}
+
 pub(crate) fn check_other_backrefs(ws: &Workspace, path: &str, id: &str) -> Result<()> {
     for current in scan_paths(ws)? {
         if current != path {
@@ -493,16 +503,15 @@ fn plan_sync(
     destination: &str,
 ) -> Result<CalendarPlan> {
     let paths = scan_paths(ws)?;
-    let missing = MissingUpserts::inspect(ws, sim, ledger, records);
+    let mut missing = MissingUpserts::inspect(ws, sim, ledger, records);
     let pending: Vec<_> = records
         .iter()
-        .filter(|r| {
-            r.calendar() && r.data["status"] != "synced" && !missing.superseded.contains(r.id())
-        })
+        .filter(|r| r.calendar() && r.data["status"] != "synced")
         .collect();
-    let busy = |path: &str, id: Option<&str>| {
+    let busy = |path: &str, id: Option<&str>, superseded: &BTreeSet<String>| {
         pending.iter().any(|r| {
-            r.data["taskPath"] == path || id.is_some_and(|id| r.data["googleTaskId"] == id)
+            !superseded.contains(r.id())
+                && (r.data["taskPath"] == path || id.is_some_and(|id| r.data["googleTaskId"] == id))
         })
     };
     let mut actions = vec![];
@@ -511,7 +520,6 @@ fn plan_sync(
     let mut unchanged = 0;
     let mut live = BTreeSet::new();
     let mut refs = BTreeMap::new();
-    let mut foreign = BTreeSet::new();
     for path in paths {
         let doc = read_note(ws, &path)?;
         let id = backref(&doc);
@@ -519,12 +527,8 @@ fn plan_sync(
         let other = calendar
             .as_ref()
             .is_some_and(|s| !sim.matches_calendar(s, destination));
-        if let Some(id) = &id {
-            if other {
-                foreign.insert(id.clone());
-            } else {
-                refs.entry(id.clone()).or_insert_with(|| path.clone());
-            }
+        if !other && let Some(id) = &id {
+            refs.entry(id.clone()).or_insert_with(|| path.clone());
         }
         let entry = id
             .as_ref()
@@ -558,7 +562,24 @@ fn plan_sync(
             continue;
         };
         scanned += 1;
-        let action = if busy(&path, id.as_deref()) || (id.is_none() && !missing.held.is_empty()) {
+        // A live backref cancels a queued delete only if no effect was possible.
+        // Ignore that delete immediately so this scan can plan the current note.
+        if let Some(event) = id.as_deref() {
+            for record in &pending {
+                let r = &record.data;
+                if r["op"] == "calendarDelete"
+                    && r["googleTaskId"] == event
+                    && record.never_sent(sim, ledger)
+                    && ledger.authorize(sim, r).is_ok()
+                {
+                    require_parent(ws, r["taskPath"].as_str().unwrap())?;
+                    missing.superseded.insert(record.id().to_owned());
+                }
+            }
+        }
+        let action = if busy(&path, id.as_deref(), &missing.superseded)
+            || (id.is_none() && !missing.held.is_empty())
+        {
             "pending"
         } else if let Some(id) = &id {
             if !live.insert(id.clone()) {
@@ -588,7 +609,7 @@ fn plan_sync(
     }
     let entries: BTreeMap<_, _> = ledger.0["events"].as_object().unwrap().iter().collect();
     for (id, e) in entries {
-        if live.contains(id) || foreign.contains(id) {
+        if live.contains(id) {
             continue;
         }
         if e["calendarId"] != destination {
@@ -606,7 +627,7 @@ fn plan_sync(
             .get(id)
             .map(String::as_str)
             .unwrap_or(e["relPath"].as_str().unwrap());
-        if busy(path, Some(id)) {
+        if busy(path, Some(id), &missing.superseded) {
             continue;
         }
         require_parent(ws, e["relPath"].as_str().unwrap())?;
@@ -685,7 +706,7 @@ impl Workspace {
                 ledger.0["events"][id]["relPath"] = json!(a.rel_path);
                 ledger_changed = true;
             }
-            ledger.authorize(self, &sim, &record)?;
+            ledger.authorize(&sim, &record)?;
             ledger.validate_note(self, &sim, &record, None)?;
             queue.push(record);
         }
