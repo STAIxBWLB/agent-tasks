@@ -1,5 +1,11 @@
 //! Offline replay of desktop outbox records. Keep unknown fields on disk.
-use crate::{Status, Workspace, calendar::Ledger, simulation::Simulation, storage::atomic, text};
+use crate::{
+    Status, Workspace,
+    calendar::{Ledger, check_other_backrefs},
+    simulation::Simulation,
+    storage::atomic,
+    text,
+};
 use anyhow::{Context, Result, ensure};
 use atask_frontmatter::Document;
 use chrono::Utc;
@@ -40,15 +46,20 @@ impl Record {
         )
     }
 
-    fn insert(&self) -> bool {
-        matches!(self.data["op"].as_str(), Some("calendarUpsert" | "upsert"))
-            && self.data["googleTaskId"] == ""
+    fn insert(&self, ledger: &Ledger) -> bool {
+        ledger.unbound(&self.data)
+            || (matches!(self.data["op"].as_str(), Some("calendarUpsert" | "upsert"))
+                && self.data["googleTaskId"] == "")
     }
 
     fn ready(&self, ws: &Workspace) -> Result<bool> {
         let r = &self.data;
         if uncertain(r) {
-            return Ok(false);
+            // A persisted insert ID can be settled locally, but authorize()
+            // must prove the effect first. Never resend an uncertain call.
+            return Ok(r["op"] == "calendarUpsert"
+                && r["googleTaskId"] != ""
+                && matches!(r["status"].as_str(), Some("syncing" | "ready")));
         }
         Ok(match r["status"].as_str() {
             Some("ready" | "syncing") => true,
@@ -119,7 +130,7 @@ pub(crate) struct MissingUpserts {
 }
 
 impl MissingUpserts {
-    pub fn inspect(ws: &Workspace, sim: &Simulation, records: &[Record]) -> Self {
+    pub fn inspect(ws: &Workspace, sim: &Simulation, ledger: &Ledger, records: &[Record]) -> Self {
         let mut missing = Self::default();
         for record in records {
             let r = &record.data;
@@ -132,7 +143,8 @@ impl MissingUpserts {
                 continue;
             }
             let id = record.id();
-            let never_sent = r["status"] == "ready"
+            let never_sent = !ledger.unbound(r)
+                && r["status"] == "ready"
                 && r["attempts"] == 0
                 && !uncertain(r)
                 && !sim.has_receipt(id);
@@ -145,7 +157,7 @@ impl MissingUpserts {
                 {
                     missing.superseded.insert(id.into());
                 }
-            } else if record.insert() {
+            } else if record.insert(ledger) {
                 missing.held.insert(id.into(), format!(
                     "calendar insert {id} has no accessible note at {path:?}. Put the note back at that path, reconcile any uncertain outcome, run google drain, then move it"
                 ));
@@ -248,11 +260,11 @@ impl Workspace {
     // Reserve each note once per provider object kind, including failed or
     // interrupted inserts which can still be retried. A receipt does not
     // release the reservation until the note and record have been settled.
-    pub(crate) fn check_inserts(&self, records: &[Record]) -> Result<()> {
+    pub(crate) fn check_inserts(&self, ledger: &Ledger, records: &[Record]) -> Result<()> {
         let mut inserts = BTreeMap::new();
         for r in records
             .iter()
-            .filter(|r| r.insert() && r.data["status"] != "synced")
+            .filter(|r| r.insert(ledger) && r.data["status"] != "synced")
         {
             let path = r.data["taskPath"].as_str().unwrap();
             // Missing notes remain reserved by path. Their recovery is per record.
@@ -318,21 +330,23 @@ impl Workspace {
     pub fn retry(&self, id: &str) -> Result<()> {
         let sim = Simulation::open(self, true)?;
         let records = self.records()?;
-        self.check_inserts(&records)?;
+        let ledger = Ledger::load(self)?;
+        self.check_inserts(&ledger, &records)?;
         let mut record = records
             .into_iter()
             .find(|r| r.data["id"] == id)
             .context("unknown outbox id. Run google status")?;
+        let local_only = record.calendar() && ledger.authorize(self, &sim, &record.data)?.is_some();
         ensure!(
             matches!(
                 record.data["status"].as_str(),
                 Some("retryNeeded" | "authBlocked")
-            ) && !uncertain(&record.data),
+            ) && (!uncertain(&record.data)
+                || (local_only
+                    && record.data["op"] == "calendarUpsert"
+                    && record.data["googleTaskId"] != "")),
             "item is not safely retryable. Check google status and reconcile uncertain outcomes first"
         );
-        if record.calendar() {
-            Ledger::load(self)?.authorize(&sim, &record.data)?;
-        }
         let r = &mut record.data;
         r["status"] = json!("ready");
         r["updatedAt"] = json!(Utc::now().to_rfc3339());
@@ -388,21 +402,30 @@ impl Workspace {
         let data = &record.data;
         let note = data["taskPath"].as_str().unwrap();
         self.fixture_note(note)?;
-        let receipt = sim.receipt(data)?;
         if record.calendar() {
-            ledger.authorize(sim, data)?;
+            let receipt = ledger.authorize(self, sim, data)?;
+            ensure!(
+                !uncertain(data) || receipt.is_some(),
+                "uncertain calendar outcome. Verify the original event before replay"
+            );
             ensure!(
                 !missing.superseded.contains(record.id()),
                 "note missing at {note:?}. Run calendar sync --dry-run, then calendar sync --simulate to replace the unsent snapshot"
             );
-            if record.insert()
+            if record.insert(ledger)
                 && receipt.is_none()
                 && let Some(reason) = missing.held.values().next()
             {
                 anyhow::bail!("new calendar insert held. {reason}");
             }
             ledger.validate_note(self, sim, data, receipt.as_deref())?;
-        } else if data["op"] == "upsert" {
+            if data["op"] == "calendarDelete" || ledger.unbound(data) {
+                check_other_backrefs(self, note, data["googleTaskId"].as_str().unwrap())?;
+            }
+            return Ok(receipt);
+        }
+        let receipt = sim.receipt(data)?;
+        if data["op"] == "upsert" {
             self.task_upsert(data, receipt.as_deref(), false)?;
             ensure!(
                 data["payload"]["title"].is_string(),
@@ -424,8 +447,8 @@ impl Workspace {
         let mut sim = Simulation::open(self, true)?;
         let mut ledger = Ledger::load(self)?;
         let records = self.records()?;
-        self.check_inserts(&records)?;
-        let missing = MissingUpserts::inspect(self, &sim, &records);
+        self.check_inserts(&ledger, &records)?;
+        let missing = MissingUpserts::inspect(self, &sim, &ledger, &records);
         let mut report = DrainReport {
             held: missing.held.clone(),
             ..Default::default()

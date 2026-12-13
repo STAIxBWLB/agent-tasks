@@ -194,17 +194,29 @@ impl Simulation {
         .context("cannot persist fake provider state. Check fixture permissions before retrying")
     }
 
+    pub fn matches_event(&self, id: &str, payload: &Value) -> bool {
+        self.fixture.events.get(id) == Some(payload)
+    }
+
     // A receipt and its effect share one atomic file. A crash before the local
     // record is marked synced will resume settlement without another call.
     pub fn receipt(&self, record: &Value) -> Result<Option<String>> {
         let Some(r) = self.fixture.receipts.get(record["id"].as_str().unwrap()) else {
             return Ok(None);
         };
-        ensure!(
-            r["intent"] == intent(record),
-            "outbox ID reused with different input. Restore the original fixture record"
-        );
         let expected = result_id(record);
+        if r["intent"] != intent(record) {
+            // The desktop can persist the returned ID before binding the note.
+            // Only that one field may differ from the original insert intent.
+            let mut original = record.clone();
+            original["googleTaskId"] = json!("");
+            ensure!(
+                record["op"] == "calendarUpsert"
+                    && expected == result_id(&original)
+                    && r["intent"] == intent(&original),
+                "outbox ID reused with different input. Restore the original fixture record"
+            );
+        }
         ensure!(
             r["result"] == expected,
             "invalid receipt ID. Restore the matching fake provider state before replay"

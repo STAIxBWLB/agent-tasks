@@ -1155,3 +1155,179 @@ fn malformed_prepared_and_upsert_notes_name_the_repair_target() {
     }
     assert_eq!(get(root, STATE)["calls"], json!([]));
 }
+
+// Maru commits the returned ID to the outbox before either local binding.
+fn persisted_insert(root: &Path, status: &str) -> Value {
+    ok(root, PUBLISH);
+    let mut record = pending_for(root, ONE);
+    record["status"] = json!(status);
+    record["googleTaskId"] = json!("desktop-event");
+    if status == "authBlocked" {
+        record["lastError"] =
+            json!("provider_outcome_unknown: verify the external result before retry");
+    }
+    if status == "retryNeeded" {
+        record["attempts"] = json!(1);
+        record["lastError"] = json!("write_back_failed: interrupted binding");
+    }
+    save(root, &record_path(record["id"].as_str().unwrap()), &record);
+    let mut state = get(root, STATE);
+    state["events"] = json!({"desktop-event":record["calendar"]});
+    save(root, STATE, &state);
+    record
+}
+
+#[test]
+fn persisted_insert_recovers_only_local_bindings_without_a_patch() {
+    for status in ["syncing", "retryNeeded", "authBlocked"] {
+        for linked in [false, true] {
+            let tmp = fixture(&json!({"notes":{(ONE):TIMED}}));
+            let root = tmp.path();
+            let record = persisted_insert(root, status);
+            let id = record["id"].as_str().unwrap();
+            if linked {
+                put(
+                    root,
+                    ONE,
+                    &TIMED.replace("title:", "calendarEventId: desktop-event\ntitle:"),
+                );
+            }
+            if status != "syncing" {
+                ok(root, &["google", "retry", id]);
+            }
+            let queued = get(root, &record_path(id));
+            let before = get(root, STATE);
+            assert_eq!(ok(root, DRAIN)["synced"], json!([id]));
+            assert_eq!(get(root, STATE), before);
+            let entry = &get(root, LEDGER)["events"]["desktop-event"];
+            assert_eq!(entry["relPath"], ONE);
+            assert_eq!(entry["payload"], record["calendar"]);
+            assert!(
+                fs::read_to_string(root.join(ONE))
+                    .unwrap()
+                    .contains("calendarEventId: desktop-event")
+            );
+            // Crash again after the ledger write, before the status change.
+            save(root, &record_path(id), &queued);
+            assert_eq!(ok(root, DRAIN)["synced"], json!([id]));
+            assert_eq!(get(root, STATE), before);
+            converged(root, 0, 1);
+        }
+    }
+}
+
+#[test]
+fn persisted_id_with_a_verified_empty_id_receipt_settles_once() {
+    let tmp = pair();
+    let root = tmp.path();
+    ok(root, PUBLISH);
+    let mut record = pending_for(root, ONE);
+    interrupt_one(root, &record);
+    let id = record["id"].as_str().unwrap().to_owned();
+    let state = get(root, STATE);
+    record["googleTaskId"] = state["receipts"][&id]["result"].clone();
+    record["status"] = json!("syncing");
+    record["lastError"] =
+        json!("provider_outcome_unknown: verify the external result before retry");
+    save(root, &record_path(&id), &record);
+    assert_eq!(ok(root, DRAIN)["synced"].as_array().unwrap().len(), 2);
+    assert_eq!(
+        get(root, LEDGER)["events"][record["googleTaskId"].as_str().unwrap()]["relPath"],
+        ONE
+    );
+    converged(root, 2, 2);
+}
+
+#[test]
+fn moved_persisted_insert_prevents_publication_and_drain_until_restored() {
+    for status in ["syncing", "ready", "retryNeeded"] {
+        let tmp = pair();
+        let root = tmp.path();
+        let record = persisted_insert(root, status);
+        let id = record["id"].as_str().unwrap();
+        move_one(root);
+        let before = snapshot(root);
+        for command in [PREVIEW, PUBLISH] {
+            let plan = ok(root, command);
+            assert_eq!(plan["counts"]["inserts"], 0);
+            assert!(plan["held"][id].as_str().unwrap().contains(ONE));
+            assert_eq!(plan["superseded"], json!([]));
+        }
+        let report = held(root, id, "google drain");
+        assert_eq!(report["held"].as_object().unwrap().len(), 2);
+        assert_eq!(snapshot(root), before);
+        fs::rename(root.join(MOVED), root.join(ONE)).unwrap();
+        if status == "retryNeeded" {
+            ok(root, &["google", "retry", id]);
+        }
+        if status == "ready" {
+            // The bare ready record lacks evidence distinguishing it from an unowned patch.
+            held(root, id, "not ledger-owned");
+            put(
+                root,
+                ONE,
+                &TIMED.replace("title:", "calendarEventId: desktop-event\ntitle:"),
+            );
+        }
+        ok(root, DRAIN);
+        move_one(root);
+        ok(root, PUBLISH);
+        converged(root, 1, 2);
+    }
+}
+
+#[test]
+fn missing_or_conflicting_insert_evidence_never_authorizes_a_provider_patch() {
+    let tmp = fixture(&json!({"notes":{(ONE):TIMED}}));
+    let root = tmp.path();
+    let record = persisted_insert(root, "syncing");
+    let id = record["id"].as_str().unwrap();
+    let state = get(root, STATE);
+    for event in [json!(null), json!({"summary":"unrelated"})] {
+        let mut other = state.clone();
+        other["events"]["desktop-event"] = event;
+        save(root, STATE, &other);
+        let before = snapshot(root);
+        held(root, id, "not ledger-owned");
+        assert_eq!(snapshot(root), before);
+    }
+    save(root, STATE, &state);
+    put(
+        root,
+        ONE,
+        &TIMED.replace("title:", "calendarEventId: different\ntitle:"),
+    );
+    held(root, id, "another event");
+    assert_eq!(get(root, STATE), state);
+    assert!(!root.join(LEDGER).exists());
+}
+
+#[test]
+fn delete_rechecks_backrefs_even_when_the_original_note_is_gone() {
+    let mut entry = parse(TRACKED)["ledger"]["events"]["evt-a"].clone();
+    entry["relPath"] = json!(ONE);
+    let live = TIMED.replace("title:", "calendarEventId: evt-a\ntitle:");
+    let cancelled = live.replace("title:", "status: cancelled\ntitle:");
+    let tmp = fixture(&json!({"notes":{(ONE):cancelled,(TWO):TIMED},
+        "ledger":{"schema":1,"events":{"evt-a":entry}}}));
+    let root = tmp.path();
+    let mut state = get(root, STATE);
+    state["events"] = json!({"evt-a":entry["payload"]});
+    save(root, STATE, &state);
+    ok(root, PUBLISH);
+    let deletion = pending_for(root, ONE);
+    assert_eq!(deletion["op"], "calendarDelete");
+    let id = deletion["id"].as_str().unwrap();
+    move_one(root);
+    put(root, MOVED, &live);
+    let report = held(root, id, MOVED);
+    assert_eq!(report["synced"].as_array().unwrap().len(), 1);
+    assert_eq!(get(root, STATE)["calls"].as_array().unwrap().len(), 1);
+    assert_eq!(get(root, STATE)["events"]["evt-a"], entry["payload"]);
+    assert_eq!(get(root, LEDGER)["events"]["evt-a"], entry);
+    assert_eq!(fs::read_to_string(root.join(MOVED)).unwrap(), live);
+    let before = snapshot(root);
+    assert_eq!(ok(root, PUBLISH)["counts"]["adopted"], 0);
+    held(root, id, MOVED);
+    assert_eq!(snapshot(root), before);
+}

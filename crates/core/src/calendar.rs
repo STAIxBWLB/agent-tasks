@@ -74,12 +74,23 @@ impl Ledger {
         entry["payload"] = payload.clone();
         entry["syncedAt"] = json!(Utc::now().to_rfc3339());
     }
-    pub fn authorize(&self, sim: &Simulation, r: &Value) -> Result<()> {
+    // A nonempty ID without a ledger binding may be an interrupted insert.
+    // Reserve it conservatively, but require evidence before settling it.
+    pub fn unbound(&self, r: &Value) -> bool {
+        r["op"] == "calendarUpsert"
+            && r["googleTaskId"]
+                .as_str()
+                .is_some_and(|id| !id.is_empty() && self.0["events"].get(id).is_none())
+    }
+
+    // Some(id) means the effect already happened: local settlement only.
+    pub fn authorize(&self, ws: &Workspace, sim: &Simulation, r: &Value) -> Result<Option<String>> {
         let target = r["calendarId"]
             .as_str()
             .context("missing calendarId. Restore the outbox destination")?;
         let (_, dest) = sim.destination(Some(target))?;
         let id = r["googleTaskId"].as_str().unwrap();
+        let mut result = sim.receipt(r)?;
         if r["op"] == "calendarUpsert" {
             ensure!(
                 ["summary", "startIso", "endIso", "timeZone"]
@@ -87,22 +98,45 @@ impl Ledger {
                     .all(|k| r["calendar"][k].is_string()),
                 "invalid calendar payload. Restore the timed note and outbox record"
             );
-            if id.is_empty() {
-                let receipt = sim.receipt(r)?;
+            // A crash can leave the ID on the record alone, or it can leave
+            // both bindings written before the final synced status. Neither
+            // window calls for a second effect when the snapshot is confirmed.
+            let interrupted = r["status"] == "syncing"
+                || r["lastError"].as_str().is_some_and(|s| {
+                    s.starts_with("write_back_failed:")
+                        || s.starts_with("provider_outcome_unknown:")
+                });
+            let unbound = self.unbound(r);
+            if !id.is_empty() && result.is_none() && sim.matches_event(id, &r["calendar"]) {
+                // A recovered ready record may have lost the interruption
+                // marker. In that case require the same backref as adoption.
+                if interrupted
+                    || (unbound
+                        && backref(&read_note(ws, r["taskPath"].as_str().unwrap())?).as_deref()
+                            == Some(id))
+                {
+                    result = Some(id.to_owned());
+                }
+            }
+            ensure!(
+                !unbound || result.is_some(),
+                "calendar event is not ledger-owned and the insert is unverified. Reconcile the saved ID with the original fixture event before replay"
+            );
+            if id.is_empty() || unbound {
                 for (event, entry) in self.0["events"].as_object().unwrap() {
                     ensure!(
                         entry["calendarId"] != dest
                             || entry["relPath"] != r["taskPath"]
-                            || Some(event.as_str()) == receipt.as_deref(),
+                            || Some(event.as_str()) == result.as_deref(),
                         "calendar note already has a ledger event. Restore the backref before inserting"
                     );
                 }
-                return Ok(());
+                return Ok(result);
             }
         }
         let entry = &self.0["events"][id];
-        if entry.is_null() && r["op"] == "calendarDelete" && sim.receipt(r)?.is_some() {
-            return Ok(());
+        if entry.is_null() && r["op"] == "calendarDelete" && result.is_some() {
+            return Ok(result);
         }
         ensure!(
             !id.is_empty() && entry["calendarId"] == dest,
@@ -112,7 +146,7 @@ impl Ledger {
             entry["relPath"] == r["taskPath"],
             "calendar ledger path changed. Reconcile the note before replay"
         );
-        Ok(())
+        Ok(result)
     }
     pub fn validate_note(
         &self,
@@ -145,7 +179,10 @@ impl Ledger {
             linked
                 .as_deref()
                 .is_some_and(|id| id == original || Some(id) == receipt)
-                || (linked.is_none() && (original.is_empty() || deleting)),
+                || (linked.is_none()
+                    && (original.is_empty()
+                        || deleting
+                        || (self.unbound(r) && receipt == Some(original)))),
             "note now points at another event. Reconcile before replay"
         );
         if deleting {
@@ -378,13 +415,7 @@ fn wildcard(pattern: &str, text: &str) -> bool {
     pattern.all(|p| p == '*')
 }
 
-fn plan_sync(
-    ws: &Workspace,
-    sim: &Simulation,
-    ledger: &Ledger,
-    records: &[Record],
-    destination: &str,
-) -> Result<CalendarPlan> {
+fn scan_paths(ws: &Workspace) -> Result<Vec<String>> {
     let ignore = Ignore::load(ws)?;
     let mut paths = Vec::new();
     for name in ["tasks", "calendar"] {
@@ -427,7 +458,42 @@ fn plan_sync(
         bucket.sort();
         paths.extend(bucket);
     }
-    let missing = MissingUpserts::inspect(ws, sim, records);
+    Ok(paths)
+}
+
+fn read_note(ws: &Workspace, path: &str) -> Result<Document> {
+    let raw = fs::read_to_string(ws.checked(path)?).with_context(|| {
+        format!("incomplete calendar scan. Check permissions and encoding of {path:?}")
+    })?;
+    let doc = Document::parse(&raw)
+        .with_context(|| format!("incomplete calendar scan. Repair frontmatter in {path:?}"))?;
+    validate_links(&doc).with_context(|| format!("check calendar fields in {path:?}"))?;
+    Ok(doc)
+}
+
+// A queued path can be stale even when its old parent still exists. Check
+// every current backref while holding the same lock as the provider effect.
+pub(crate) fn check_other_backrefs(ws: &Workspace, path: &str, id: &str) -> Result<()> {
+    for current in scan_paths(ws)? {
+        if current != path {
+            ensure!(
+                backref(&read_note(ws, &current)?).as_deref() != Some(id),
+                "event {id} is linked at {current:?}. Reconcile the moved or duplicate note with the queued path {path:?} before replay"
+            );
+        }
+    }
+    Ok(())
+}
+
+fn plan_sync(
+    ws: &Workspace,
+    sim: &Simulation,
+    ledger: &Ledger,
+    records: &[Record],
+    destination: &str,
+) -> Result<CalendarPlan> {
+    let paths = scan_paths(ws)?;
+    let missing = MissingUpserts::inspect(ws, sim, ledger, records);
     let pending: Vec<_> = records
         .iter()
         .filter(|r| {
@@ -447,12 +513,7 @@ fn plan_sync(
     let mut refs = BTreeMap::new();
     let mut foreign = BTreeSet::new();
     for path in paths {
-        let raw = fs::read_to_string(ws.checked(&path)?).with_context(|| {
-            format!("incomplete calendar scan. Check permissions and encoding of {path:?}")
-        })?;
-        let doc = Document::parse(&raw)
-            .with_context(|| format!("incomplete calendar scan. Repair frontmatter in {path:?}"))?;
-        validate_links(&doc).with_context(|| format!("check calendar fields in {path:?}"))?;
+        let doc = read_note(ws, &path)?;
         let id = backref(&doc);
         let calendar = calendar(&doc);
         let other = calendar
@@ -579,7 +640,7 @@ impl Workspace {
         let (_, dest) = sim.destination(requested)?;
         let mut ledger = Ledger::load(self)?;
         let records = self.records()?;
-        self.check_inserts(&records)?;
+        self.check_inserts(&ledger, &records)?;
         let mut plan = plan_sync(self, &sim, &ledger, &records, dest)?;
         if !simulate {
             return Ok(plan);
@@ -624,7 +685,7 @@ impl Workspace {
                 ledger.0["events"][id]["relPath"] = json!(a.rel_path);
                 ledger_changed = true;
             }
-            ledger.authorize(&sim, &record)?;
+            ledger.authorize(self, &sim, &record)?;
             ledger.validate_note(self, &sim, &record, None)?;
             queue.push(record);
         }
