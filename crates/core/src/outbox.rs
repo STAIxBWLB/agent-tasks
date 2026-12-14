@@ -42,10 +42,46 @@ impl Record {
         )
     }
 
-    fn insert(&self, ledger: &Ledger) -> bool {
-        ledger.unbound(&self.data)
-            || (matches!(self.data["op"].as_str(), Some("calendarUpsert" | "upsert"))
-                && self.data["googleTaskId"] == "")
+    fn new_insert(&self) -> bool {
+        matches!(self.data["op"].as_str(), Some("calendarUpsert" | "upsert"))
+            && self.data["googleTaskId"] == ""
+    }
+
+    fn uncertain(&self) -> bool {
+        let error = self.data["lastError"].as_str().unwrap_or_default();
+        [
+            "provider_outcome_unknown:",
+            "provider_succeeded_local_commit_failed:",
+            "write_back_failed:",
+        ]
+        .iter()
+        .any(|prefix| error.starts_with(prefix))
+    }
+
+    // Test the outcome before looking for a binding. A never-sent update
+    // and a known failure cannot leave an unaccounted-for provider object.
+    fn unfinished_insert(&self, ws: &Workspace, sim: &Simulation, ledger: &Ledger) -> bool {
+        let r = &self.data;
+        if r["status"] == "synced"
+            || !(r["status"] == "syncing" || self.uncertain() || sim.has_receipt(self.id()))
+        {
+            return false;
+        }
+        self.new_insert()
+            || ledger.unbound(r)
+            || (r["op"] == "upsert" && !ws.task_linked(r["googleTaskId"].as_str().unwrap()))
+    }
+
+    fn missing_calendar_note(&self, ws: &Workspace) -> Option<String> {
+        let path = self.data["taskPath"].as_str().unwrap();
+        if self.data["op"] != "calendarUpsert" || ws.fixture_note(path).is_ok_and(|p| p.is_file()) {
+            return None;
+        }
+        Some(format!(
+            "{} calendar upsert {} has no accessible note at {path:?}. Put the note back at that path, run google drain, then move it again",
+            self.data["status"].as_str().unwrap(),
+            self.id()
+        ))
     }
 
     pub fn never_sent(&self, sim: &Simulation) -> bool {
@@ -84,13 +120,7 @@ impl Record {
         }
         let error = r["lastError"].as_str().unwrap_or_default();
         ensure!(
-            ![
-                "provider_outcome_unknown:",
-                "provider_succeeded_local_commit_failed:",
-                "write_back_failed:"
-            ]
-            .iter()
-            .any(|prefix| error.starts_with(prefix)),
+            !self.uncertain(),
             "uncertain or interrupted record {id} has no matching receipt. Reconcile the original fixture and restore its receipt before running google drain"
         );
         ensure!(
@@ -131,29 +161,79 @@ pub struct DrainReport {
 #[derive(Default)]
 pub(crate) struct Holds {
     pub reasons: BTreeMap<String, String>,
-    pub missing_insert: Option<String>,
+    pub calendar_insert: Option<String>,
+    task_insert: Option<String>,
 }
 
 impl Holds {
-    pub fn inspect(ws: &Workspace, ledger: &Ledger, records: &[Record]) -> Self {
+    fn block_kind(&mut self, record: &Record, reason: &str) {
+        let blocker = if record.calendar() {
+            &mut self.calendar_insert
+        } else {
+            &mut self.task_insert
+        };
+        blocker
+            .get_or_insert_with(|| format!("insert {} remains unresolved. {reason}", record.id()));
+    }
+
+    fn reason(&self, record: &Record) -> Option<&str> {
+        if let Some(reason) = self.reasons.get(record.id()) {
+            return Some(reason);
+        }
+        if !record.new_insert() {
+            return None;
+        }
+        if record.calendar() {
+            self.calendar_insert.as_deref()
+        } else {
+            self.task_insert.as_deref()
+        }
+    }
+
+    pub fn inspect(ws: &Workspace, sim: &Simulation, ledger: &Ledger, records: &[Record]) -> Self {
         let mut holds = Self::default();
         let mut inserts = BTreeMap::new();
         for record in records.iter().filter(|r| r.data["status"] != "synced") {
             let r = &record.data;
             let id = record.id();
             let path = r["taskPath"].as_str().unwrap();
-            let file = ws.fixture_note(path);
-            if r["op"] == "calendarUpsert" && !file.as_ref().is_ok_and(|p| p.is_file()) {
-                let reason = format!(
-                    "{} calendar upsert {id} has no accessible note at {path:?}. Put the note back at that path, run google drain, then move it again",
-                    r["status"].as_str().unwrap()
-                );
-                if record.insert(ledger) {
-                    holds.missing_insert.get_or_insert_with(|| reason.clone());
-                }
-                holds.reasons.insert(id.into(), reason);
+            let missing = record.missing_calendar_note(ws);
+            if let Some(reason) = &missing {
+                holds.reasons.insert(id.into(), reason.clone());
             }
-            if record.insert(ledger) {
+            if record.unfinished_insert(ws, sim, ledger) {
+                let reason = if let Some(reason) = missing {
+                    reason
+                } else if r["op"] == "upsert"
+                    && !record.new_insert()
+                    && !record.uncertain()
+                    && !sim.has_receipt(id)
+                {
+                    format!(
+                        "saved task ID {} has no live link or receipt. Restore the matching receipt and run google drain, or put the ID back on the note and run google retry {id}",
+                        r["googleTaskId"]
+                    )
+                } else {
+                    match record.check_replay(sim, ledger, false) {
+                        Err(error) => error.to_string(),
+                        Ok(_) => format!(
+                            "Check the receipt and note at {path:?}, then run google drain to finish binding"
+                        ),
+                    }
+                };
+                holds.block_kind(record, &reason);
+                holds.reasons.insert(id.into(), reason);
+                continue;
+            }
+            // Missing calendar notes veto new calendar inserts even before
+            // the first attempt. A patch with a missing note holds only itself.
+            if let Some(reason) = missing
+                && (record.new_insert() || ledger.unbound(r))
+            {
+                holds.block_kind(record, &reason);
+            }
+            if record.new_insert() {
+                let file = ws.fixture_note(path);
                 let identity = file
                     .ok()
                     .and_then(|p| p.canonicalize().ok())
@@ -235,7 +315,7 @@ impl Workspace {
             );
             records.push(Record { path, data });
         }
-        records.sort_by(|a, b| a.path.cmp(&b.path));
+        records.sort_by(|a, b| a.id().cmp(b.id()));
         Ok(records)
     }
 
@@ -263,6 +343,22 @@ impl Workspace {
                 })
             })
             .collect())
+    }
+
+    fn task_linked(&self, id: &str) -> bool {
+        // An unreadable scan cannot prove a link. Keep the insert hold.
+        all_note_paths(self).is_ok_and(|paths| {
+            paths.iter().any(|path| {
+                self.fixture_note(path)
+                    .ok()
+                    .and_then(|file| fs::read_to_string(file).ok())
+                    .and_then(|raw| Document::parse(&raw).ok())
+                    .is_some_and(|doc| {
+                        doc.field("<<").is_none()
+                            && text(&doc, "googleTaskId").as_deref() == Some(id)
+                    })
+            })
+        })
     }
 
     fn task_upsert(&self, data: &Value, result: Option<&str>, bind: bool) -> Result<()> {
@@ -318,13 +414,19 @@ impl Workspace {
         let sim = Simulation::open(self, true)?;
         let records = self.records()?;
         let ledger = Ledger::load(self)?;
-        let holds = Holds::inspect(self, &ledger, &records);
+        let holds = Holds::inspect(self, &sim, &ledger, &records);
         let mut record = records
             .into_iter()
             .find(|r| r.id() == id)
             .context("unknown outbox id. Run google status")?;
         record.check_replay(&sim, &ledger, true)?;
-        if let Some(reason) = holds.reasons.get(id) {
+        // An explicit retry can release an empty-ID interruption, but
+        // cannot erase the evidence of a saved ID awaiting its binding.
+        if record.new_insert() && record.data["status"] == "syncing" {
+            if let Some(reason) = record.missing_calendar_note(self) {
+                anyhow::bail!("{reason}");
+            }
+        } else if let Some(reason) = holds.reasons.get(id) {
             anyhow::bail!("{reason}");
         }
         if record.calendar() {
@@ -412,7 +514,6 @@ impl Workspace {
         sim: &Simulation,
         ledger: &Ledger,
         record: &Record,
-        holds: &Holds,
     ) -> Result<(Option<String>, Vec<String>)> {
         let data = &record.data;
         let note = data["taskPath"].as_str().unwrap();
@@ -420,11 +521,8 @@ impl Workspace {
         self.fixture_note(note)?;
         if record.calendar() {
             ledger.authorize(sim, data, receipt.as_deref())?;
-            if record.insert(ledger)
-                && receipt.is_none()
-                && let Some(reason) = &holds.missing_insert
-            {
-                anyhow::bail!("new calendar insert held. {reason}");
+            if let Some(reason) = record.missing_calendar_note(self) {
+                anyhow::bail!("{reason}");
             }
             let targets = ledger.validate_note(self, sim, data, receipt.as_deref())?;
             if ledger.unbound(data) {
@@ -453,74 +551,90 @@ impl Workspace {
     pub fn drain(&self) -> Result<DrainReport> {
         let mut sim = Simulation::open(self, true)?;
         let mut ledger = Ledger::load(self)?;
-        let records = self.records()?;
-        let holds = Holds::inspect(self, &ledger, &records);
+        let mut records = self.records()?;
         let mut report = DrainReport::default();
-        for mut record in records.into_iter().filter(|r| r.data["status"] != "synced") {
-            let id = record.id().to_owned();
-            if let Some(reason) = holds.reasons.get(&id) {
-                report.held.insert(id, reason.clone());
-                continue;
+        let mut holds = Holds::default();
+        // Settle every receipt before reserving notes or considering new calls.
+        // A failed settlement remains on disk with its receipt for the next run.
+        for settle_only in [true, false] {
+            if !settle_only {
+                holds = Holds::inspect(self, &sim, &ledger, &records);
             }
-            let (receipt, targets) = match self.preflight(&sim, &ledger, &record, &holds) {
-                Ok(preflight) => preflight,
-                Err(error) => {
-                    report.held.insert(id, format!("{error:#}"));
+            for record in &mut records {
+                if record.data["status"] == "synced" || sim.has_receipt(record.id()) != settle_only
+                {
                     continue;
                 }
-            };
-            // The fake effect and receipt are committed together under the lock.
-            // Leave the original outbox bytes untouched until settlement succeeds
-            // or the adapter reports a known retryable failure.
-            let result = if receipt.is_some() {
-                receipt
-            } else {
-                let result = match sim.call(&record.data) {
-                    Ok(result) => result,
+                let id = record.id().to_owned();
+                if let Some(reason) = holds.reason(record) {
+                    report.held.insert(id, reason.to_owned());
+                    continue;
+                }
+                let (receipt, targets) = match self.preflight(&sim, &ledger, record) {
+                    Ok(preflight) => preflight,
                     Err(error) => {
                         report.held.insert(id, format!("{error:#}"));
                         continue;
                     }
                 };
-                sim.save()?;
-                record.data["attempts"] = json!(
-                    record.data["attempts"]
-                        .as_u64()
-                        .unwrap_or(0)
-                        .saturating_add(1)
-                );
-                result
-            };
-            if let Some(remote_id) = result {
-                let settled = if record.calendar() {
-                    sim.destination(None).and_then(|(_, dest)| {
-                        ledger.settle(self, &record.data, &remote_id, dest, &targets)
-                    })
-                } else if record.data["op"] == "upsert" {
-                    self.task_upsert(&record.data, Some(&remote_id), true)
+                // The fake effect and receipt are committed together under the lock.
+                // Leave the original outbox bytes untouched until settlement succeeds
+                // or the adapter reports a known retryable failure.
+                let result = if receipt.is_some() {
+                    receipt
                 } else {
-                    Ok(())
+                    let result = match sim.call(&record.data) {
+                        Ok(result) => result,
+                        Err(error) => {
+                            report.held.insert(id, format!("{error:#}"));
+                            continue;
+                        }
+                    };
+                    sim.save()?;
+                    record.data["attempts"] = json!(
+                        record.data["attempts"]
+                            .as_u64()
+                            .unwrap_or(0)
+                            .saturating_add(1)
+                    );
+                    result
                 };
-                if let Err(error) = settled {
-                    report.held.insert(id, format!(
-                        "receipt saved but local settlement failed: {error:#}. Repair the fixture and run google drain to finish without another call"));
-                    continue;
+                if let Some(remote_id) = result {
+                    let settled = if record.calendar() {
+                        sim.destination(None).and_then(|(_, dest)| {
+                            ledger.settle(self, &record.data, &remote_id, dest, &targets)
+                        })
+                    } else if record.data["op"] == "upsert" {
+                        self.task_upsert(&record.data, Some(&remote_id), true)
+                    } else {
+                        Ok(())
+                    };
+                    if let Err(error) = settled {
+                        let reason = format!(
+                            "receipt saved but local settlement failed: {error:#}. Repair the fixture and run google drain to finish without another call"
+                        );
+                        if !settle_only && record.unfinished_insert(self, &sim, &ledger) {
+                            holds.block_kind(record, &reason);
+                        }
+                        report.held.insert(id, reason);
+                        continue;
+                    }
+                    record.data["googleTaskId"] = json!(remote_id);
+                    record.data["status"] = json!("synced");
+                    let obj = record.data.as_object_mut().unwrap();
+                    obj.remove("lastError");
+                    obj.remove("nextRetryAt");
+                    report.synced.push(id);
+                } else {
+                    record.data["status"] = json!("retryNeeded");
+                    record.data["lastError"] =
+                        json!("simulated failure. Run google retry with this id");
+                    record.data.as_object_mut().unwrap().remove("nextRetryAt");
+                    report.failed.push(id);
                 }
-                record.data["googleTaskId"] = json!(remote_id);
-                record.data["status"] = json!("synced");
-                let obj = record.data.as_object_mut().unwrap();
-                obj.remove("lastError");
-                obj.remove("nextRetryAt");
-                report.synced.push(id);
-            } else {
-                record.data["status"] = json!("retryNeeded");
-                record.data["lastError"] =
-                    json!("simulated failure. Run google retry with this id");
-                record.data.as_object_mut().unwrap().remove("nextRetryAt");
-                report.failed.push(id);
+                record.data["updatedAt"] = json!(Utc::now().to_rfc3339());
+                record.save()?;
             }
-            record.data["updatedAt"] = json!(Utc::now().to_rfc3339());
-            record.save()?;
         }
         Ok(report)
     }

@@ -84,6 +84,18 @@ impl Ledger {
                 .is_some_and(|id| !id.is_empty() && self.0["events"].get(id).is_none())
     }
 
+    fn check_insert_path(&self, path: &str, dest: &str, receipt: Option<&str>) -> Result<()> {
+        for (event, entry) in self.0["events"].as_object().unwrap() {
+            ensure!(
+                entry["calendarId"] != dest
+                    || entry["relPath"] != path
+                    || Some(event.as_str()) == receipt,
+                "calendar note {path:?} already has a ledger event {event}. Restore the backref or drain its planned delete and run calendar sync --dry-run again"
+            );
+        }
+        Ok(())
+    }
+
     // Some(id) means the effect already happened: local settlement only.
     pub fn authorize(&self, sim: &Simulation, r: &Value, receipt: Option<&str>) -> Result<()> {
         let target = r["calendarId"]
@@ -103,15 +115,7 @@ impl Ledger {
                 "saved calendar ID has no ledger binding or matching receipt. Reconcile the original fixture event before replay"
             );
             if id.is_empty() || self.unbound(r) {
-                for (event, entry) in self.0["events"].as_object().unwrap() {
-                    ensure!(
-                        entry["calendarId"] != dest
-                            || entry["relPath"] != r["taskPath"]
-                            || Some(event.as_str()) == receipt,
-                        "calendar note already has a ledger event. Restore the backref before inserting"
-                    );
-                }
-                return Ok(());
+                return self.check_insert_path(r["taskPath"].as_str().unwrap(), dest, receipt);
             }
         }
         let entry = &self.0["events"][id];
@@ -323,7 +327,7 @@ pub struct CalendarPlan {
     pub superseded: BTreeSet<String>,
     pub held: BTreeMap<String, String>,
     #[serde(skip)]
-    moved: Vec<(String, String)>,
+    ledger_changed: bool,
 }
 
 // Maru patterns use full relative paths when a slash is present, otherwise
@@ -506,13 +510,13 @@ pub(crate) fn check_other_backrefs(ws: &Workspace, path: &str, id: &str) -> Resu
 fn plan_sync(
     ws: &Workspace,
     sim: &Simulation,
-    ledger: &Ledger,
+    ledger: &mut Ledger,
     records: &[Record],
     destination: &str,
 ) -> Result<CalendarPlan> {
     let ignore = Ignore::load(ws)?;
     let paths = all_note_paths(ws)?;
-    let mut holds = Holds::inspect(ws, ledger, records);
+    let mut holds = Holds::inspect(ws, sim, ledger, records);
     let mut superseded = BTreeSet::new();
     let pending: Vec<_> = records
         .iter()
@@ -616,7 +620,7 @@ fn plan_sync(
             }
         }
         let action = if busy(&path, id.as_deref(), &superseded)
-            || (id.is_none() && holds.missing_insert.is_some())
+            || (id.is_none() && holds.calendar_insert.is_some())
         {
             "pending"
         } else if let Some(id) = &id {
@@ -682,6 +686,30 @@ fn plan_sync(
             payload: None,
         });
     }
+    // Project all moves on the in-memory ledger before authorizing any insert.
+    // An edited note can vacate a path that sorts before its new location.
+    for a in &actions {
+        if matches!(a.action, "patch" | "delete")
+            && let Some(id) = &a.event_id
+            && ledger.0["events"][id]["relPath"] != a.rel_path
+        {
+            moved.push((id.clone(), a.rel_path.clone()));
+        }
+    }
+    for (id, path) in &moved {
+        ledger.0["events"][id]["relPath"] = json!(path);
+    }
+    actions.retain(|a| {
+        if a.action == "insert"
+            && let Err(error) = ledger.check_insert_path(&a.rel_path, destination, None)
+        {
+            holds
+                .reasons
+                .insert(format!("calendarInsert:{}", a.rel_path), error.to_string());
+            return false;
+        }
+        true
+    });
     let count = |kind: &str| actions.iter().filter(|a| a.action == kind).count();
     let counts = json!({
         "scanned": scanned, "unchanged": unchanged, "pending": count("pending"),
@@ -695,7 +723,7 @@ fn plan_sync(
         counts,
         superseded,
         held: holds.reasons,
-        moved,
+        ledger_changed: !moved.is_empty(),
     })
 }
 
@@ -705,17 +733,14 @@ impl Workspace {
         let (_, dest) = sim.destination(requested)?;
         let mut ledger = Ledger::load(self)?;
         let records = self.records()?;
-        let mut plan = plan_sync(self, &sim, &ledger, &records, dest)?;
+        let mut plan = plan_sync(self, &sim, &mut ledger, &records, dest)?;
         if !simulate {
             return Ok(plan);
         }
         plan.dry_run = false;
         let now = Utc::now().to_rfc3339();
         let mut queue = Vec::new();
-        let mut ledger_changed = !plan.moved.is_empty();
-        for (id, path) in &plan.moved {
-            ledger.0["events"][id]["relPath"] = json!(path);
-        }
+        let mut ledger_changed = plan.ledger_changed;
         for a in &plan.actions {
             if matches!(a.action, "skipForeign" | "pending") {
                 continue;
@@ -742,12 +767,6 @@ impl Workspace {
             });
             if let Some(payload) = &a.payload {
                 record["calendar"] = payload.clone();
-            }
-            if let Some(id) = a.event_id.as_ref()
-                && ledger.0["events"][id]["relPath"] != a.rel_path
-            {
-                ledger.0["events"][id]["relPath"] = json!(a.rel_path);
-                ledger_changed = true;
             }
             ledger.authorize(&sim, &record, None)?;
             ledger.validate_note(self, &sim, &record, None)?;
