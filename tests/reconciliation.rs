@@ -467,7 +467,8 @@ fn duplicate_inserts_never_reach_provider_even_after_commit_before_binding() {
             save(root, &second, &record);
             let before = snapshot(root);
             for _ in 0..2 {
-                refused(root, DRAIN, "first and second");
+                let report = held(root, "first", "first and second");
+                assert!(report["held"]["second"].is_string());
                 assert_eq!(
                     get(root, STATE)["calls"].as_array().unwrap().len(),
                     usize::from(interrupted)
@@ -771,41 +772,61 @@ fn move_one(root: &Path) {
 }
 
 #[test]
-fn sync_supersedes_only_unsent_moved_upserts() {
+fn missing_upserts_are_held_with_or_without_the_parent_directory() {
     for patch in [false, true] {
-        let tmp = pair();
-        let root = tmp.path();
-        if patch {
-            let mut entry = parse(TRACKED)["ledger"]["events"]["evt-a"].clone();
-            entry["relPath"] = json!(ONE);
-            save(root, LEDGER, &json!({"schema":1,"events":{"evt-a":entry}}));
-            put(
-                root,
-                ONE,
-                &TIMED.replace("title:", "calendarEventId: evt-a\ntitle:"),
+        for missing_parent in [false, true] {
+            let tmp = pair();
+            let root = tmp.path();
+            let old = "tasks/active/nested/one.md";
+            fs::remove_file(root.join(ONE)).unwrap();
+            put(root, old, TIMED);
+            if patch {
+                let mut entry = parse(TRACKED)["ledger"]["events"]["evt-a"].clone();
+                entry["relPath"] = json!(old);
+                save(root, LEDGER, &json!({"schema":1,"events":{"evt-a":entry}}));
+                put(
+                    root,
+                    old,
+                    &TIMED.replace("title:", "calendarEventId: evt-a\ntitle:"),
+                );
+            }
+            ok(root, PUBLISH);
+            let record = pending_for(root, old);
+            let id = record["id"].as_str().unwrap();
+            fs::rename(root.join(old), root.join(ONE)).unwrap();
+            if missing_parent {
+                fs::remove_dir(root.join("tasks/active/nested")).unwrap();
+            }
+            let before = snapshot(root);
+            for cmd in [PREVIEW, PUBLISH] {
+                let plan = ok(root, cmd);
+                let reason = plan["held"][id].as_str().unwrap();
+                assert!(
+                    reason.contains(old)
+                        && reason.contains("google drain")
+                        && reason.contains("move")
+                );
+                assert_eq!(plan["superseded"], json!([]));
+                assert_eq!(plan["counts"]["inserts"], 0);
+                assert_eq!(before, snapshot(root));
+            }
+            let report = held(root, id, old);
+            assert_eq!(
+                report["synced"].as_array().unwrap().len(),
+                usize::from(patch)
             );
+            assert_eq!(
+                get(root, STATE)["calls"].as_array().unwrap().len(),
+                usize::from(patch)
+            );
+            if !patch {
+                assert_eq!(report["held"].as_object().unwrap().len(), 2);
+            }
+            fs::create_dir_all(root.join("tasks/active/nested")).unwrap();
+            fs::rename(root.join(ONE), root.join(old)).unwrap();
+            ok(root, DRAIN);
+            converged(root, 2, 2);
         }
-        ok(root, PUBLISH);
-        let record = pending_for(root, ONE);
-        let id = record["id"].as_str().unwrap();
-        move_one(root);
-        let report = held(root, id, "calendar sync --simulate");
-        assert_eq!(report["synced"].as_array().unwrap().len(), 1);
-        assert_eq!(get(root, STATE)["calls"].as_array().unwrap().len(), 1);
-        let before = snapshot(root);
-        let preview = ok(root, PREVIEW);
-        assert_eq!(preview["superseded"], json!([id]));
-        assert_eq!(snapshot(root), before);
-        let plan = ok(root, PUBLISH);
-        assert_eq!(plan["superseded"], preview["superseded"]);
-        assert_eq!(
-            plan["actions"][0]["action"],
-            if patch { "patch" } else { "insert" }
-        );
-        assert_eq!(plan["actions"][0]["relPath"], MOVED);
-        assert!(!root.join(record_path(id)).exists());
-        ok(root, DRAIN);
-        converged(root, 2, 2);
     }
 }
 
@@ -1026,87 +1047,54 @@ fn merged_ownership_and_times_never_become_insert_or_delete_candidates() {
 }
 
 #[test]
-fn prepared_deletes_only_replay_landed_and_authorized_effects_once() {
-    let tmp = fixture(&parse(TRACKED));
-    let root = tmp.path();
-    let mut state = get(root, STATE);
-    state["tasks"] = json!({"gone":{},"present":{}});
-    state["events"] = json!({"evt-c":{},"evt-d":{},"evt-a":{},"foreign":{}});
-    save(root, STATE, &state);
-    for (id, path) in [
-        ("gone", "tasks/active/gone.md"),
-        ("present", "tasks/active/a.md"),
+fn every_prepared_operation_is_held_even_after_a_move_or_a_local_delete() {
+    for op in [
+        "complete",
+        "reopen",
+        "delete",
+        "upsert",
+        "calendarUpsert",
+        "calendarDelete",
     ] {
-        save(
-            root,
-            &record_path(id),
-            &json!({
-                "id":id,"op":"delete","taskPath":path,"googleTaskId":id,"status":"prepared","attempts":0
-            }),
-        );
+        let tmp = fixture(&parse(TRACKED));
+        let root = tmp.path();
+        let path = if op == "calendarDelete" {
+            "calendar/d.md"
+        } else {
+            ONE
+        };
+        if !op.starts_with("calendar") {
+            put(
+                root,
+                ONE,
+                "---\ngoogleTaskId: g\ngoogleTaskListId: l\nstatus: done\n---\n",
+            );
+            if op == "delete" {
+                move_one(root);
+            }
+        }
+        let record = json!({"id":"unconfirmed","status":"prepared","op":op,"taskPath":path,
+            "googleTaskId":if op.starts_with("calendar") {"evt-d"} else {"g"},
+            "googleTaskListId":"l","calendarId":DEFAULT});
+        save(root, &record_path("unconfirmed"), &record);
+        let before = snapshot(root);
+        if op.starts_with("calendar") {
+            assert!(
+                ok(root, PREVIEW)["held"]["unconfirmed"]
+                    .as_str()
+                    .unwrap()
+                    .contains("prepared")
+            );
+        }
+        held(root, "unconfirmed", "prepared");
+        refused(root, &["google", "retry", "unconfirmed"], "prepared");
+        assert_eq!(snapshot(root), before);
+        if op == "delete" {
+            fs::remove_file(root.join(MOVED)).unwrap();
+            held(root, "unconfirmed", "prepared");
+        }
+        assert_eq!(get(root, STATE)["calls"], json!([]));
     }
-    for (id, path) in [
-        ("evt-c", "tasks/active/c.md"),
-        ("evt-d", "calendar/d.md"),
-        ("evt-a", "tasks/active/a.md"),
-        ("foreign", "calendar/foreign.md"),
-    ] {
-        save(
-            root,
-            &record_path(id),
-            &json!({
-                "id":id,"op":"calendarDelete","taskPath":path,"googleTaskId":id,
-                "calendarId":DEFAULT,"status":"prepared","attempts":0
-            }),
-        );
-    }
-    let report = ok(root, DRAIN);
-    assert_eq!(report["synced"], json!(["evt-c", "evt-d", "gone"]));
-    assert!(
-        report["held"]["present"]
-            .as_str()
-            .unwrap()
-            .contains("did not land")
-    );
-    assert_eq!(get(root, &record_path("present"))["status"], "prepared");
-    assert!(
-        report["held"]["foreign"]
-            .as_str()
-            .unwrap()
-            .contains("ledger-owned")
-    );
-    assert!(
-        report["held"]["evt-a"]
-            .as_str()
-            .unwrap()
-            .contains("live note")
-    );
-    let saved = get(root, STATE);
-    assert_eq!(saved["calls"].as_array().unwrap().len(), 3);
-    assert_eq!(saved["tasks"], json!({"present":{}}));
-    assert_eq!(saved["events"], json!({"evt-a":{},"foreign":{}}));
-    let ledger = get(root, LEDGER);
-    for id in ["evt-c", "evt-d"] {
-        assert!(ledger["events"].get(id).is_none());
-    }
-    assert!(ledger["events"].get("evt-a").is_some());
-    assert!(
-        !fs::read_to_string(root.join("calendar/d.md"))
-            .unwrap()
-            .contains("calendarEventId")
-    );
-    for id in ["evt-c", "evt-d", "gone"] {
-        let file = record_path(id);
-        let mut record = get(root, &file);
-        assert_eq!(record["status"], "synced");
-        record["status"] = json!("prepared");
-        save(root, &file, &record);
-    }
-    assert_eq!(ok(root, DRAIN)["synced"], report["synced"]);
-    let before = snapshot(root);
-    assert_eq!(ok(root, DRAIN)["synced"], json!([]));
-    assert_eq!(get(root, STATE), saved);
-    assert_eq!(snapshot(root), before);
 }
 
 #[test]
@@ -1131,29 +1119,40 @@ fn reopening_before_drain_holds_stale_completions_without_a_call() {
     record["status"] = json!("syncing");
     save(root, &record_path(&id), &record);
     move_one(root);
+    held(root, &id, "google retry");
+    ok(root, &["google", "retry", &id]);
     held(root, &id, "stale task transition");
     assert_eq!(get(root, STATE)["calls"], json!([]));
 }
 
 #[test]
-fn malformed_prepared_and_upsert_notes_name_the_repair_target() {
+fn malformed_upsert_names_the_repair_target() {
     let tmp = fixture(&parse(INITIAL));
     let root = tmp.path();
     put(root, "tasks/active/focus.md", "---\nstatus: [\n---\n");
-    for (op, status) in [("complete", "prepared"), ("upsert", "ready")] {
-        let mut record = task_upsert("old");
-        record["op"] = json!(op);
-        record["status"] = json!(status);
-        save(root, &record_path("patch"), &record);
-        let report = held(root, "patch", "repair YAML frontmatter");
-        assert!(
-            report["held"]["patch"]
-                .as_str()
-                .unwrap()
-                .contains("tasks/active/focus.md")
-        );
-    }
-    assert_eq!(get(root, STATE)["calls"], json!([]));
+    save(root, &record_path("patch"), &task_upsert("old"));
+    put(
+        root,
+        TWO,
+        "---\nstatus: done\ngoogleTaskId: separate\n---\n",
+    );
+    save(
+        root,
+        &record_path("transition"),
+        &json!({
+            "id":"transition", "op":"complete", "status":"ready",
+            "taskPath":ONE, "googleTaskId":"separate"
+        }),
+    );
+    let report = held(root, "patch", "repair YAML frontmatter");
+    assert_eq!(report["synced"], json!(["transition"]));
+    assert!(
+        report["held"]["patch"]
+            .as_str()
+            .unwrap()
+            .contains("tasks/active/focus.md")
+    );
+    assert_eq!(get(root, STATE)["calls"].as_array().unwrap().len(), 1);
 }
 
 // Maru commits the returned ID to the outbox before either local binding.
@@ -1178,13 +1177,13 @@ fn persisted_insert(root: &Path, status: &str) -> Value {
 }
 
 #[test]
-fn persisted_insert_recovers_only_local_bindings_without_a_patch() {
-    for status in ["syncing", "retryNeeded", "authBlocked"] {
+fn a_saved_event_id_and_matching_event_map_never_replace_a_receipt() {
+    for status in ["ready", "syncing", "retryNeeded", "authBlocked"] {
+        let tmp = fixture(&json!({"notes":{(ONE):TIMED}}));
+        let root = tmp.path();
+        let record = persisted_insert(root, status);
+        let id = record["id"].as_str().unwrap();
         for linked in [false, true] {
-            let tmp = fixture(&json!({"notes":{(ONE):TIMED}}));
-            let root = tmp.path();
-            let record = persisted_insert(root, status);
-            let id = record["id"].as_str().unwrap();
             if linked {
                 put(
                     root,
@@ -1192,26 +1191,11 @@ fn persisted_insert_recovers_only_local_bindings_without_a_patch() {
                     &TIMED.replace("title:", "calendarEventId: desktop-event\ntitle:"),
                 );
             }
-            if status != "syncing" {
-                ok(root, &["google", "retry", id]);
-            }
-            let queued = get(root, &record_path(id));
-            let before = get(root, STATE);
-            assert_eq!(ok(root, DRAIN)["synced"], json!([id]));
-            assert_eq!(get(root, STATE), before);
-            let entry = &get(root, LEDGER)["events"]["desktop-event"];
-            assert_eq!(entry["relPath"], ONE);
-            assert_eq!(entry["payload"], record["calendar"]);
-            assert!(
-                fs::read_to_string(root.join(ONE))
-                    .unwrap()
-                    .contains("calendarEventId: desktop-event")
-            );
-            // Crash again after the ledger write, before the status change.
-            save(root, &record_path(id), &queued);
-            assert_eq!(ok(root, DRAIN)["synced"], json!([id]));
-            assert_eq!(get(root, STATE), before);
-            converged(root, 0, 1);
+            let before = snapshot(root);
+            held(root, id, "receipt");
+            refused(root, &["google", "retry", id], "receipt");
+            assert_eq!(snapshot(root), before);
+            assert_eq!(get(root, STATE)["calls"], json!([]));
         }
     }
 }
@@ -1230,18 +1214,7 @@ fn persisted_id_with_a_verified_empty_id_receipt_settles_once() {
     record["lastError"] =
         json!("provider_outcome_unknown: verify the external result before retry");
     save(root, &record_path(&id), &record);
-    let mut changed = state.clone();
-    changed["events"][record["googleTaskId"].as_str().unwrap()]["summary"] =
-        json!("Changed elsewhere");
-    save(root, STATE, &changed);
-    let other = pending_for(root, TWO);
-    let other_path = record_path(other["id"].as_str().unwrap());
-    fs::remove_file(root.join(&other_path)).unwrap();
-    let before = snapshot(root);
-    held(root, &id, "not ledger-owned");
-    assert_eq!(snapshot(root), before);
-    save(root, STATE, &state);
-    save(root, &other_path, &other);
+    refused(root, &["google", "retry", &id], "receipt");
     assert_eq!(ok(root, DRAIN)["synced"].as_array().unwrap().len(), 2);
     assert_eq!(
         get(root, LEDGER)["events"][record["googleTaskId"].as_str().unwrap()]["relPath"],
@@ -1269,53 +1242,10 @@ fn moved_persisted_insert_prevents_publication_and_drain_until_restored() {
         assert_eq!(report["held"].as_object().unwrap().len(), 2);
         assert_eq!(snapshot(root), before);
         fs::rename(root.join(MOVED), root.join(ONE)).unwrap();
-        if status == "retryNeeded" {
-            ok(root, &["google", "retry", id]);
-        }
-        if status == "ready" {
-            // The bare ready record lacks evidence distinguishing it from an unowned patch.
-            held(root, id, "not ledger-owned");
-            put(
-                root,
-                ONE,
-                &TIMED.replace("title:", "calendarEventId: desktop-event\ntitle:"),
-            );
-            let before = snapshot(root);
-            held(root, id, "not ledger-owned");
-            assert_eq!(snapshot(root), before);
-            continue;
-        }
-        ok(root, DRAIN);
-        move_one(root);
-        ok(root, PUBLISH);
-        converged(root, 1, 2);
+        held(root, id, "receipt");
+        assert_eq!(get(root, &record_path(id)), record);
+        assert_eq!(get(root, STATE)["calls"].as_array().unwrap().len(), 1);
     }
-}
-
-#[test]
-fn missing_or_conflicting_insert_evidence_never_authorizes_a_provider_patch() {
-    let tmp = fixture(&json!({"notes":{(ONE):TIMED}}));
-    let root = tmp.path();
-    let record = persisted_insert(root, "syncing");
-    let id = record["id"].as_str().unwrap();
-    let state = get(root, STATE);
-    for event in [json!(null), json!({"summary":"unrelated"})] {
-        let mut other = state.clone();
-        other["events"]["desktop-event"] = event;
-        save(root, STATE, &other);
-        let before = snapshot(root);
-        held(root, id, "not ledger-owned");
-        assert_eq!(snapshot(root), before);
-    }
-    save(root, STATE, &state);
-    put(
-        root,
-        ONE,
-        &TIMED.replace("title:", "calendarEventId: different\ntitle:"),
-    );
-    held(root, id, "another event");
-    assert_eq!(get(root, STATE), state);
-    assert!(!root.join(LEDGER).exists());
 }
 
 #[test]
@@ -1411,14 +1341,21 @@ fn moved_inactive_backrefs_are_cleared_only_on_the_default_calendar() {
 
 #[test]
 fn live_again_only_supersedes_a_provably_unsent_delete() {
-    for kind in ["unsent", "sent", "syncing", "uncertain", "receipt"] {
+    for kind in [
+        "unsent",
+        "sent",
+        "syncing",
+        "released",
+        "uncertain",
+        "receipt",
+    ] {
         let tmp = queued_delete();
         let root = tmp.path();
         let mut deletion = pending_for(root, ONE);
         let id = deletion["id"].as_str().unwrap().to_owned();
         match kind {
             "sent" => deletion["attempts"] = json!(1),
-            "syncing" => deletion["status"] = json!("syncing"),
+            "syncing" | "released" => deletion["status"] = json!("syncing"),
             "uncertain" => deletion["lastError"] = json!("provider_outcome_unknown: interrupted"),
             "receipt" => {
                 let ledger = get(root, LEDGER);
@@ -1428,6 +1365,9 @@ fn live_again_only_supersedes_a_provably_unsent_delete() {
             _ => (),
         }
         save(root, &record_path(&id), &deletion);
+        if kind == "released" {
+            ok(root, &["google", "retry", &id]);
+        }
         put(
             root,
             ONE,
@@ -1496,4 +1436,205 @@ fn foreign_backref_cannot_block_or_receive_an_owned_deletion() {
             .contains("calendarEventId")
     );
     converged(root, 1, 0);
+}
+
+fn task_delete(key: &str, remote: &str) -> Value {
+    json!({"id":key,"op":"delete","status":"ready","attempts":0,
+        "taskPath":ONE,"googleTaskId":remote,"googleTaskListId":"list"})
+}
+
+#[test]
+fn ready_delete_checks_both_links_after_a_move_and_keeps_processing() {
+    let tmp = pair();
+    let root = tmp.path();
+    put(
+        root,
+        ONE,
+        "---\ngoogleTaskId: linked\ngoogleTaskListId: list\n---\n",
+    );
+    move_one(root);
+    let state = json!({"schema":"atask.fake.v1","tasks":{"linked":{},"gone":{}},"calls":[]});
+    save(root, STATE, &state);
+    save(root, &record_path("a"), &task_delete("a", "linked"));
+    save(root, &record_path("b"), &task_delete("b", "gone"));
+    let report = held(root, "a", "linked");
+    assert_eq!(report["synced"], json!(["b"]));
+    assert_eq!(get(root, STATE)["tasks"], json!({"linked":{}}));
+    assert_eq!(get(root, STATE)["calls"].as_array().unwrap().len(), 1);
+    put(
+        root,
+        MOVED,
+        "---\ngoogleTaskId: linked\ngoogleTaskListId: different\n---\n",
+    );
+    assert_eq!(ok(root, DRAIN)["synced"], json!(["a"]));
+    assert_eq!(get(root, STATE)["calls"].as_array().unwrap().len(), 2);
+}
+
+#[test]
+fn only_due_retries_are_sent_and_prepared_receipts_stay_held() {
+    let tmp = pair();
+    let root = tmp.path();
+    for (key, date) in [
+        ("due", "2000-01-01T00:00:00Z"),
+        ("future", "2999-01-01T00:00:00Z"),
+    ] {
+        let mut record = task_delete(key, key);
+        record["status"] = json!("retryNeeded");
+        record["nextRetryAt"] = json!(date);
+        save(root, &record_path(key), &record);
+    }
+    assert_eq!(
+        held(root, "future", "retryNeeded")["synced"],
+        json!(["due"])
+    );
+    let mut prepared = task_delete("due", "due");
+    prepared["status"] = json!("prepared");
+    save(root, &record_path("due"), &prepared);
+    assert_eq!(held(root, "due", "prepared")["synced"], json!([]));
+    assert_eq!(get(root, STATE)["calls"].as_array().unwrap().len(), 1);
+}
+
+#[test]
+fn interrupted_records_require_receipts_or_explicit_release() {
+    for (status, error, why) in [
+        ("syncing", None, "google retry"),
+        ("authBlocked", None, "google retry"),
+        ("retryNeeded", None, "google retry"),
+        (
+            "ready",
+            Some("provider_outcome_unknown: pending"),
+            "receipt",
+        ),
+        (
+            "retryNeeded",
+            Some("provider_succeeded_local_commit_failed: interrupted"),
+            "receipt",
+        ),
+        ("syncing", Some("write_back_failed: interrupted"), "receipt"),
+    ] {
+        let tmp = pair();
+        let root = tmp.path();
+        let mut record = task_delete("a", "gone");
+        record["status"] = json!(status);
+        record["lastError"] = json!(error);
+        save(root, &record_path("a"), &record);
+        held(root, "a", why);
+        assert_eq!(get(root, STATE)["calls"], json!([]));
+        if error.is_some() {
+            refused(root, &["google", "retry", "a"], "receipt");
+        } else {
+            ok(root, &["google", "retry", "a"]);
+            assert_eq!(ok(root, DRAIN)["synced"], json!(["a"]));
+            assert_eq!(get(root, STATE)["calls"].as_array().unwrap().len(), 1);
+            record["lastError"] = json!("provider_succeeded_local_commit_failed: interrupted");
+            save(root, &record_path("a"), &record);
+            refused(root, &["google", "retry", "a"], "receipt");
+            assert_eq!(ok(root, DRAIN)["synced"], json!(["a"]));
+            assert_eq!(get(root, STATE)["calls"].as_array().unwrap().len(), 1);
+        }
+    }
+}
+
+#[test]
+fn provider_rejections_leave_no_changes_that_leak_into_the_next_record() {
+    let tmp = pair();
+    let root = tmp.path();
+    let mut insert = task_upsert("");
+    insert["id"] = json!("a");
+    insert["taskPath"] = json!(ONE);
+    insert["attempts"] = json!(3);
+    save(root, &record_path("a"), &insert);
+    put(root, TWO, "---\nstatus: done\ngoogleTaskId: invalid\n---\n");
+    save(
+        root,
+        &record_path("b"),
+        &json!({"id":"b","op":"complete","taskPath":TWO,
+        "status":"ready","googleTaskId":"invalid"}),
+    );
+    save(root, &record_path("c"), &task_delete("c", "independent"));
+    let collision = format!("fake-{}", hash("a"));
+    let tasks = json!({(collision):{"title":"keep"},"invalid":false});
+    save(
+        root,
+        STATE,
+        &json!({"schema":"atask.fake.v1","tasks":tasks}),
+    );
+    let before = fs::read(root.join(record_path("b"))).unwrap();
+    let report = held(root, "a", "collision");
+    assert_eq!(report["synced"], json!(["c"]));
+    assert_eq!(before, fs::read(root.join(record_path("b"))).unwrap());
+    held(root, "b", "invalid fake task");
+    let state = get(root, STATE);
+    assert_eq!(state["tasks"], tasks);
+    assert_eq!(state["calls"].as_array().unwrap().len(), 1);
+    assert_eq!(state["calls"][0]["record"], "c");
+    assert_eq!(state["receipts"].as_object().unwrap().len(), 1);
+}
+
+#[test]
+fn receipt_resumes_failed_task_and_calendar_binding_without_repeating_the_effect() {
+    for calendar in [true, false] {
+        let tmp = pair();
+        let root = tmp.path();
+        let field = if calendar {
+            "calendarEventId"
+        } else {
+            "googleTaskId"
+        };
+        put(
+            root,
+            ONE,
+            &TIMED.replace("title:", &format!("{field}: &blank ''\ntitle:")),
+        );
+        for (id, note) in [("a", ONE), ("b", TWO)] {
+            let mut record = task_upsert("");
+            record["id"] = json!(id);
+            record["taskPath"] = json!(note);
+            if calendar {
+                record["op"] = json!("calendarUpsert");
+                record["calendarId"] = json!(DEFAULT);
+                record["calendar"] = json!({"summary":"Initial","startIso":"2026-07-21T19:00:00+09:00",
+                    "endIso":"2026-07-21T20:00:00+09:00","timeZone":"Asia/Seoul"});
+            }
+            save(root, &record_path(id), &record);
+        }
+        let report = held(root, "a", "google drain");
+        assert_eq!(report["synced"], json!(["b"]));
+        let state = get(root, STATE);
+        let id = state["receipts"]["a"]["result"].as_str().unwrap();
+        assert_eq!(state["calls"].as_array().unwrap().len(), 2);
+        if calendar {
+            let ledger = get(root, LEDGER);
+            assert_eq!(ledger["events"].as_object().unwrap().len(), 1);
+            assert!(ledger["events"].get(id).is_none());
+        }
+        held(root, "a", "google drain");
+        put(root, ONE, TIMED);
+        assert_eq!(ok(root, DRAIN)["synced"], json!(["a"]));
+        assert!(fs::read_to_string(root.join(ONE)).unwrap().contains(id));
+        assert_eq!(state, get(root, STATE));
+        if calendar {
+            converged(root, 2, 2);
+        }
+    }
+}
+
+#[test]
+fn title_fallback_removes_only_the_last_extension() {
+    let tmp = fixture(&json!({"notes":{}}));
+    let root = tmp.path();
+    let note = "---\ncalendarStart: '2026-07-21T10:00:00Z'\n---\n";
+    put(root, "tasks/active/Focus.MD", note);
+    put(root, "tasks/active/focus.md.md", note);
+    ok(root, PUBLISH);
+    assert_eq!(
+        pending_for(root, "tasks/active/Focus.MD")["calendar"]["summary"],
+        "Focus"
+    );
+    assert_eq!(
+        pending_for(root, "tasks/active/focus.md.md")["calendar"]["summary"],
+        "focus.md"
+    );
+    ok(root, DRAIN);
+    converged(root, 2, 2);
 }

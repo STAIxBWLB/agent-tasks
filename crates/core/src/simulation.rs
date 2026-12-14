@@ -185,17 +185,13 @@ impl Simulation {
         self.fixture.receipts.contains_key(id)
     }
 
-    fn save(&self) -> Result<()> {
+    pub fn save(&self) -> Result<()> {
         atomic(
             &self.file,
             &serde_json::to_vec_pretty(&self.fixture)?,
             false,
         )
         .context("cannot persist fake provider state. Check fixture permissions before retrying")
-    }
-
-    pub fn matches_event(&self, id: &str, payload: &Value) -> bool {
-        self.fixture.events.get(id) == Some(payload)
     }
 
     // A receipt and its effect share one atomic file. A crash before the local
@@ -231,12 +227,11 @@ impl Simulation {
         let id = result_id(record);
         let f = &mut self.fixture;
         let failed = f.fail_once.iter().any(|s| s == key);
-        f.calls.push(
-            json!({"shim":self.settings.gws_binary,"record":key,"op":op,"id":id,"failed":failed}),
-        );
+        let call =
+            json!({"shim":self.settings.gws_binary,"record":key,"op":op,"id":id,"failed":failed});
         if failed {
             f.fail_once.retain(|s| s != key);
-            self.save()?;
+            f.calls.push(call);
             return Ok(None);
         }
         let collection = if op.starts_with("calendar") {
@@ -274,9 +269,9 @@ impl Simulation {
             }
             _ => anyhow::bail!("unknown operation. Inspect the outbox before retrying"),
         }
+        f.calls.push(call);
         f.receipts
             .insert(key.into(), json!({"intent":intent(record),"result":id}));
-        self.save()?;
         Ok(Some(id))
     }
 }

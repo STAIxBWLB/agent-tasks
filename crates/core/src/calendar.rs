@@ -1,7 +1,7 @@
 //! Plan from a complete synthetic note scan. Only simulation enqueues work.
 use crate::{
     Workspace,
-    outbox::{MissingUpserts, Record},
+    outbox::{Holds, Record},
     simulation::Simulation,
     storage::atomic,
     text,
@@ -29,6 +29,7 @@ fn require_parent(ws: &Workspace, path: &str) -> Result<()> {
     Ok(())
 }
 
+#[derive(Clone)]
 pub(crate) struct Ledger(Value);
 impl Ledger {
     pub fn load(ws: &Workspace) -> Result<Self> {
@@ -84,13 +85,12 @@ impl Ledger {
     }
 
     // Some(id) means the effect already happened: local settlement only.
-    pub fn authorize(&self, sim: &Simulation, r: &Value) -> Result<Option<String>> {
+    pub fn authorize(&self, sim: &Simulation, r: &Value, receipt: Option<&str>) -> Result<()> {
         let target = r["calendarId"]
             .as_str()
             .context("missing calendarId. Restore the outbox destination")?;
         let (_, dest) = sim.destination(Some(target))?;
         let id = r["googleTaskId"].as_str().unwrap();
-        let mut result = sim.receipt(r)?;
         if r["op"] == "calendarUpsert" {
             ensure!(
                 ["summary", "startIso", "endIso", "timeZone"]
@@ -98,38 +98,25 @@ impl Ledger {
                     .all(|k| r["calendar"][k].is_string()),
                 "invalid calendar payload. Restore the timed note and outbox record"
             );
-            // A crash can leave the ID on the record alone, or it can leave
-            // both bindings written before the final synced status. Neither
-            // window calls for a second effect when the snapshot is confirmed.
-            let interrupted = r["status"] == "syncing"
-                || r["lastError"].as_str().is_some_and(|s| {
-                    s.starts_with("write_back_failed:")
-                        || s.starts_with("provider_outcome_unknown:")
-                });
-            let unbound = self.unbound(r);
-            let matches_event = !id.is_empty() && sim.matches_event(id, &r["calendar"]);
-            if interrupted && matches_event {
-                result = Some(id.to_owned());
-            }
             ensure!(
-                !unbound || (result.is_some() && matches_event),
-                "calendar event is not ledger-owned and the insert is unverified. Reconcile the saved ID with the original fixture event before replay"
+                !self.unbound(r) || receipt.is_some(),
+                "saved calendar ID has no ledger binding or matching receipt. Reconcile the original fixture event before replay"
             );
-            if id.is_empty() || unbound {
+            if id.is_empty() || self.unbound(r) {
                 for (event, entry) in self.0["events"].as_object().unwrap() {
                     ensure!(
                         entry["calendarId"] != dest
                             || entry["relPath"] != r["taskPath"]
-                            || Some(event.as_str()) == result.as_deref(),
+                            || Some(event.as_str()) == receipt,
                         "calendar note already has a ledger event. Restore the backref before inserting"
                     );
                 }
-                return Ok(result);
+                return Ok(());
             }
         }
         let entry = &self.0["events"][id];
-        if entry.is_null() && r["op"] == "calendarDelete" && result.is_some() {
-            return Ok(result);
+        if entry.is_null() && r["op"] == "calendarDelete" && receipt.is_some() {
+            return Ok(());
         }
         ensure!(
             !id.is_empty() && entry["calendarId"] == dest,
@@ -139,7 +126,7 @@ impl Ledger {
             entry["relPath"] == r["taskPath"],
             "calendar ledger path changed. Reconcile the note before replay"
         );
-        Ok(result)
+        Ok(())
     }
     pub fn validate_note(
         &self,
@@ -217,12 +204,16 @@ impl Ledger {
                 atomic(&file, doc.raw().as_bytes(), false)?;
             }
         }
+        // Only publish a new in-memory binding after the durable write succeeds.
+        let mut next = self.clone();
         if deleting {
-            self.0["events"].as_object_mut().unwrap().remove(id);
+            next.0["events"].as_object_mut().unwrap().remove(id);
         } else {
-            self.bind(id, r["taskPath"].as_str().unwrap(), dest, &r["calendar"]);
+            next.bind(id, r["taskPath"].as_str().unwrap(), dest, &r["calendar"]);
         }
-        self.save(ws)
+        next.save(ws)?;
+        *self = next;
+        Ok(())
     }
 }
 
@@ -300,11 +291,11 @@ fn payload(doc: &Document, path: &str, sim: &Simulation) -> Result<Option<Value>
         .or_else(|| start.checked_add_signed(Duration::hours(1)))
         .context("time overflow. Check calendarStart")?;
     let summary = text(doc, "title").unwrap_or_else(|| {
-        path.rsplit('/')
-            .next()
+        std::path::Path::new(path)
+            .file_stem()
             .unwrap()
-            .trim_end_matches(".md")
-            .into()
+            .to_string_lossy()
+            .into_owned()
     });
     Ok(Some(
         json!({"summary":summary,"startIso":start.to_rfc3339(),"endIso":end.to_rfc3339(),"timeZone":tz.name()}),
@@ -405,7 +396,16 @@ fn wildcard(pattern: &str, text: &str) -> bool {
 }
 
 fn scan_paths(ws: &Workspace) -> Result<Vec<String>> {
-    let ignore = Ignore::load(ws)?;
+    note_paths(ws, &Ignore::load(ws)?)
+}
+
+// A task may have moved to any bucket. Calendar exclusions cannot prove
+// the absence of task/list links when authorizing a task deletion.
+pub(crate) fn all_note_paths(ws: &Workspace) -> Result<Vec<String>> {
+    note_paths(ws, &Ignore(Vec::new()))
+}
+
+fn note_paths(ws: &Workspace, ignore: &Ignore) -> Result<Vec<String>> {
     let mut paths = Vec::new();
     for name in ["tasks", "calendar"] {
         let dir = ws.checked(name)?;
@@ -503,11 +503,20 @@ fn plan_sync(
     destination: &str,
 ) -> Result<CalendarPlan> {
     let paths = scan_paths(ws)?;
-    let mut missing = MissingUpserts::inspect(ws, sim, ledger, records);
+    let mut holds = Holds::inspect(ws, ledger, records);
+    let mut superseded = BTreeSet::new();
     let pending: Vec<_> = records
         .iter()
         .filter(|r| r.calendar() && r.data["status"] != "synced")
         .collect();
+    for record in &pending {
+        if let Err(error) = record.check_replay(sim, ledger, false) {
+            holds
+                .reasons
+                .entry(record.id().into())
+                .or_insert_with(|| format!("{error:#}"));
+        }
+    }
     let busy = |path: &str, id: Option<&str>, superseded: &BTreeSet<String>| {
         pending.iter().any(|r| {
             !superseded.contains(r.id())
@@ -569,16 +578,16 @@ fn plan_sync(
                 let r = &record.data;
                 if r["op"] == "calendarDelete"
                     && r["googleTaskId"] == event
-                    && record.never_sent(sim, ledger)
-                    && ledger.authorize(sim, r).is_ok()
+                    && record.never_sent(sim)
+                    && ledger.authorize(sim, r, None).is_ok()
                 {
                     require_parent(ws, r["taskPath"].as_str().unwrap())?;
-                    missing.superseded.insert(record.id().to_owned());
+                    superseded.insert(record.id().to_owned());
                 }
             }
         }
-        let action = if busy(&path, id.as_deref(), &missing.superseded)
-            || (id.is_none() && !missing.held.is_empty())
+        let action = if busy(&path, id.as_deref(), &superseded)
+            || (id.is_none() && holds.missing_insert.is_some())
         {
             "pending"
         } else if let Some(id) = &id {
@@ -627,7 +636,7 @@ fn plan_sync(
             .get(id)
             .map(String::as_str)
             .unwrap_or(e["relPath"].as_str().unwrap());
-        if busy(path, Some(id), &missing.superseded) {
+        if busy(path, Some(id), &superseded) {
             continue;
         }
         require_parent(ws, e["relPath"].as_str().unwrap())?;
@@ -649,8 +658,8 @@ fn plan_sync(
         dry_run: true,
         actions,
         counts,
-        superseded: missing.superseded,
-        held: missing.held,
+        superseded,
+        held: holds.reasons,
         moved,
     })
 }
@@ -661,7 +670,6 @@ impl Workspace {
         let (_, dest) = sim.destination(requested)?;
         let mut ledger = Ledger::load(self)?;
         let records = self.records()?;
-        self.check_inserts(&ledger, &records)?;
         let mut plan = plan_sync(self, &sim, &ledger, &records, dest)?;
         if !simulate {
             return Ok(plan);
@@ -706,7 +714,7 @@ impl Workspace {
                 ledger.0["events"][id]["relPath"] = json!(a.rel_path);
                 ledger_changed = true;
             }
-            ledger.authorize(&sim, &record)?;
+            ledger.authorize(&sim, &record, None)?;
             ledger.validate_note(self, &sim, &record, None)?;
             queue.push(record);
         }
