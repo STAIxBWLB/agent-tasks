@@ -460,23 +460,31 @@ fn read_note(ws: &Workspace, path: &str) -> Result<Document> {
     Ok(doc)
 }
 
+fn check_inactive(doc: &Document, path: &str, sim: &Simulation, id: &str) -> Result<()> {
+    ensure!(
+        cancelled(doc)
+            || payload(doc, path, sim)
+                .with_context(|| format!("check calendar fields in {path:?}"))?
+                .is_none(),
+        "event {id} has a live note at {path:?}. Reconcile its calendar link and run calendar sync --dry-run before deleting"
+    );
+    Ok(())
+}
+
 // Resolve current note paths under the workspace lock without changing the
 // queued path, which is part of the receipt identity. Only live default-calendar
 // references veto the delete. Inactive references must be cleared on success.
 fn delete_targets(ws: &Workspace, sim: &Simulation, id: &str) -> Result<Vec<String>> {
     let (_, dest) = sim.destination(None)?;
     let mut targets = Vec::new();
-    for path in scan_paths(ws)? {
+    for path in all_note_paths(ws)? {
         let doc = read_note(ws, &path)?;
         if backref(&doc).as_deref() != Some(id)
             || calendar(&doc).is_some_and(|key| !sim.matches_calendar(&key, dest))
         {
             continue;
         }
-        ensure!(
-            cancelled(&doc) || payload(&doc, &path, sim)?.is_none(),
-            "event {id} has a live note at {path:?}. Run calendar sync --dry-run and review superseded deletes before calendar sync --simulate"
-        );
+        check_inactive(&doc, &path, sim, id)?;
         ws.ensure_unclaimed(&doc)?;
         targets.push(path);
     }
@@ -502,7 +510,8 @@ fn plan_sync(
     records: &[Record],
     destination: &str,
 ) -> Result<CalendarPlan> {
-    let paths = scan_paths(ws)?;
+    let ignore = Ignore::load(ws)?;
+    let paths = all_note_paths(ws)?;
     let mut holds = Holds::inspect(ws, ledger, records);
     let mut superseded = BTreeSet::new();
     let pending: Vec<_> = records
@@ -529,13 +538,33 @@ fn plan_sync(
     let mut unchanged = 0;
     let mut live = BTreeSet::new();
     let mut refs = BTreeMap::new();
+    // Ignored notes can veto deletion. If a link cannot be read, keep
+    // processing visible notes and hold deletions until the scan is complete.
+    let mut ignored_links = BTreeMap::new();
+    let mut unreadable = None;
     for path in paths {
-        let doc = read_note(ws, &path)?;
+        let ignored = ignore.matches(&path);
+        let doc = match read_note(ws, &path) {
+            Err(error) if ignored => {
+                unreadable.get_or_insert_with(|| format!("{error:#}"));
+                continue;
+            }
+            result => result?,
+        };
         let id = backref(&doc);
         let calendar = calendar(&doc);
         let other = calendar
             .as_ref()
             .is_some_and(|s| !sim.matches_calendar(s, destination));
+        if ignored {
+            if !other
+                && let Some(id) = id
+                && let Err(error) = check_inactive(&doc, &path, sim, &id)
+            {
+                ignored_links.insert(id, format!("{error:#}"));
+            }
+            continue;
+        }
         if !other && let Some(id) = &id {
             refs.entry(id.clone()).or_insert_with(|| path.clone());
         }
@@ -637,6 +666,12 @@ fn plan_sync(
             .map(String::as_str)
             .unwrap_or(e["relPath"].as_str().unwrap());
         if busy(path, Some(id), &superseded) {
+            continue;
+        }
+        if let Some(reason) = ignored_links.get(id).or(unreadable.as_ref()) {
+            holds
+                .reasons
+                .insert(format!("calendarDelete:{id}"), reason.clone());
             continue;
         }
         require_parent(ws, e["relPath"].as_str().unwrap())?;

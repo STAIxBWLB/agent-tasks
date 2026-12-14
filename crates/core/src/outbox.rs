@@ -275,6 +275,11 @@ impl Workspace {
                 data["taskPath"]
             )
         })?;
+        ensure!(
+            doc.field("<<").is_none(),
+            "cannot verify task links in {}. Expand the YAML merge before replay",
+            data["taskPath"]
+        );
         self.ensure_unclaimed(&doc)?;
         for key in ["googleTaskId", "googleTaskListId"] {
             ensure!(
@@ -342,6 +347,15 @@ impl Workspace {
     // note paths, including when another note has taken the original path.
     fn validate_task(&self, data: &Value) -> Result<()> {
         let deleting = data["op"] == "delete";
+        if deleting {
+            let path = data["taskPath"].as_str().unwrap();
+            ensure!(
+                self.fixture_note(path)?
+                    .parent()
+                    .is_some_and(|dir| dir.is_dir()),
+                "incomplete task scan for {path:?}. Please restore its parent folder or create it empty if the notes were removed"
+            );
+        }
         let mut found = None;
         for path in all_note_paths(self)? {
             let raw = fs::read_to_string(self.fixture_note(&path)?).with_context(|| {
@@ -356,13 +370,23 @@ impl Workspace {
                     "cannot verify task links in {path:?}. Repair the YAML and expand any merge before deleting"
                 ),
             };
-            if text(&doc, "googleTaskId").as_deref() == data["googleTaskId"].as_str()
-                && text(&doc, "googleTaskListId").as_deref() == data["googleTaskListId"].as_str()
-            {
+            if text(&doc, "googleTaskId").as_deref() != data["googleTaskId"].as_str() {
+                continue;
+            }
+            let recorded = data["googleTaskListId"].as_str();
+            if deleting {
+                // Missing and default list names may refer to the same list.
+                let explicit = |s: &&str| !s.is_empty() && *s != "@default";
+                let current = doc.field("googleTaskListId").and_then(|v| v.as_str());
                 ensure!(
-                    !deleting,
+                    recorded
+                        .map(str::trim)
+                        .filter(explicit)
+                        .zip(current.map(str::trim).filter(explicit))
+                        .is_some_and(|(a, b)| a != b),
                     "task is still linked at {path:?}. Reconcile the task and list links before deleting"
                 );
+            } else if text(&doc, "googleTaskListId").as_deref() == recorded {
                 ensure!(
                     found.is_none(),
                     "ambiguous task. Reconcile duplicate Google task links before replay"

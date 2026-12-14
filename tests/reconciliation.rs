@@ -1638,3 +1638,143 @@ fn title_fallback_removes_only_the_last_extension() {
     ok(root, DRAIN);
     converged(root, 2, 2);
 }
+
+#[test]
+fn ignored_notes_veto_calendar_deletes_without_becoming_sync_inputs() {
+    let live = TIMED.replace("title:", "calendarEventId: evt-a\ntitle:");
+    for (ignore, note, blocked) in [
+        (".maruignore", live.as_str(), true),
+        (".anchorignore", live.as_str(), true),
+        (".maruignore", "---\ntitle: [\n---\n", true),
+        (
+            ".maruignore",
+            "---\n<<: {calendarEventId: evt-a}\n---\n",
+            true,
+        ),
+        (".maruignore", "invalid encoding", true),
+        (".maruignore", "---\ncalendarEventId: evt-a\n---\n", false),
+        (
+            ".maruignore",
+            "---\ncalendarEventId: evt-a\nstatus: cancelled\ncalendarStart: '2026-07-21T10:00:00Z'\n---\n",
+            false,
+        ),
+    ] {
+        let tmp = queued_delete();
+        let root = tmp.path();
+        let deletion = pending_for(root, ONE);
+        let id = deletion["id"].as_str().unwrap();
+        fs::remove_file(root.join(record_path(id))).unwrap();
+        move_one(root);
+        put(root, ignore, MOVED);
+        if note == "invalid encoding" {
+            fs::write(root.join(MOVED), [255]).unwrap();
+        } else {
+            put(root, MOVED, note);
+        }
+        put(root, TWO, TIMED);
+        let before = snapshot(root);
+        let preview = ok(root, PREVIEW);
+        assert_eq!(snapshot(root), before);
+        assert_eq!(preview["counts"]["deletes"], usize::from(!blocked));
+        assert_eq!(preview["counts"]["patches"], 0);
+        assert_eq!(preview["counts"]["inserts"], 1);
+        let plan = ok(root, PUBLISH);
+        assert_eq!(plan["actions"], preview["actions"]);
+        assert_eq!(plan["held"], preview["held"]);
+        if blocked {
+            assert!(
+                plan["held"]["calendarDelete:evt-a"]
+                    .as_str()
+                    .unwrap()
+                    .contains(MOVED)
+            );
+            // A delete queued before the note moved must be rechecked at drain.
+            save(root, &record_path(id), &deletion);
+            assert_eq!(held(root, id, MOVED)["synced"].as_array().unwrap().len(), 1);
+            assert_eq!(get(root, STATE)["calls"].as_array().unwrap().len(), 1);
+            assert!(get(root, STATE)["events"]["evt-a"].is_object());
+            assert!(get(root, LEDGER)["events"]["evt-a"].is_object());
+            assert_eq!(
+                fs::read(root.join(MOVED)).unwrap(),
+                before[&root.join(MOVED)]
+            );
+        } else {
+            assert_eq!(ok(root, DRAIN)["synced"].as_array().unwrap().len(), 2);
+            assert!(get(root, STATE)["events"].get("evt-a").is_none());
+            assert!(get(root, LEDGER)["events"].get("evt-a").is_none());
+        }
+    }
+}
+
+#[test]
+fn task_delete_requires_the_recorded_parent_even_when_every_root_is_missing() {
+    let tmp = fixture(&json!({"notes":{}}));
+    let root = tmp.path();
+    save(root, &record_path("a"), &task_delete("a", "removed"));
+    for dir in [None, Some("calendar"), Some("tasks")] {
+        if let Some(dir) = dir {
+            fs::create_dir(root.join(dir)).unwrap();
+        }
+        let report = held(root, "a", "restore");
+        assert!(report["held"]["a"].as_str().unwrap().contains(ONE));
+        assert_eq!(get(root, STATE)["calls"], json!([]));
+    }
+    fs::create_dir(root.join("tasks/active")).unwrap();
+    assert_eq!(ok(root, DRAIN)["synced"], json!(["a"]));
+    assert_eq!(get(root, STATE)["calls"].as_array().unwrap().len(), 1);
+}
+
+#[test]
+fn task_upsert_requires_explicit_links_before_using_a_merged_note() {
+    let tmp = fixture(&parse(INITIAL));
+    let root = tmp.path();
+    let note = "tasks/active/focus.md";
+    let merged = "---\n<<: {googleTaskId: old, googleTaskListId: resolved}\n---\n";
+    put(root, note, merged);
+    save(root, &record_path("patch"), &task_upsert(""));
+    let before = snapshot(root);
+    held(root, "patch", "YAML merge");
+    assert_eq!(before, snapshot(root));
+    assert_eq!(get(root, STATE)["calls"], json!([]));
+    put(
+        root,
+        note,
+        "---\ngoogleTaskId: old\ngoogleTaskListId: resolved\n---\n",
+    );
+    save(root, &record_path("patch"), &task_upsert("old"));
+    assert_eq!(ok(root, DRAIN)["synced"], json!(["patch"]));
+    assert_eq!(get(root, STATE)["calls"][0]["id"], "old");
+}
+
+#[test]
+fn task_delete_needs_distinct_explicit_lists_for_the_same_task_id() {
+    for (record_list, note_list) in [
+        (Some("list"), None),
+        (None, Some("list")),
+        (None, Some("@default")),
+        (Some("@default"), Some("list")),
+        (Some("list"), Some("@default")),
+        (Some(" "), Some("list")),
+        (None, None),
+    ] {
+        let tmp = pair();
+        let root = tmp.path();
+        let mut record = task_delete("a", "shared");
+        if let Some(list) = record_list {
+            record["googleTaskListId"] = json!(list);
+        } else {
+            record.as_object_mut().unwrap().remove("googleTaskListId");
+        }
+        save(root, &record_path("a"), &record);
+        let list = note_list.map_or(String::new(), |s| format!("googleTaskListId: '{s}'\n"));
+        put(
+            root,
+            TWO,
+            &format!("---\ngoogleTaskId: shared\n{list}---\n"),
+        );
+        let before = snapshot(root);
+        held(root, "a", "linked");
+        assert_eq!(before, snapshot(root));
+        assert_eq!(get(root, STATE)["calls"], json!([]));
+    }
+}
