@@ -554,6 +554,118 @@ fn prepare_failure_precedes_note_and_event_failure_follows_ready() {
     );
 }
 
+fn warning_fixture() -> TempDir {
+    let tmp = fixture(NOTE);
+    put(
+        tmp.path(),
+        "workspace.config.yaml",
+        "task_management:\n  gws_binary: fake-gws\n",
+    );
+    put(
+        tmp.path(),
+        "atask-fixture.json",
+        r#"{"schema":"atask.fake.v1","calls":[]}"#,
+    );
+    tmp
+}
+
+fn saved_warning(root: &Path, op: &str, from: &str, to: &str, status: &str) -> String {
+    let result = cli(
+        root,
+        &[
+            op,
+            from,
+            "--expected-revision",
+            &hash(&get(root, from)),
+            "--day",
+            "2026-07-21",
+        ],
+    )
+    .output()
+    .unwrap();
+    let warning = String::from_utf8(result.stderr).unwrap();
+    assert!(result.status.success(), "{warning}");
+    let saved: Value = serde_json::from_slice(&result.stdout).unwrap();
+    assert_eq!(saved["path"], to);
+    assert_eq!(saved["status"], status);
+    assert_eq!(saved["revision"], hash(&get(root, to)));
+    assert_eq!(ok(root, &["show", to]), saved);
+    assert!(!root.join(from).exists());
+
+    let records = outbox(root);
+    let mut matching = records.iter().filter(|r| r["op"] == op);
+    assert_eq!(matching.next().unwrap()["status"], "ready");
+    assert!(matching.next().is_none());
+    let drain = &["google", "drain"];
+    assert_eq!(ok(root, drain)["synced"].as_array().unwrap().len(), 1);
+    assert!(ok(root, drain)["synced"].as_array().unwrap().is_empty());
+    let provider: Value = serde_json::from_str(&get(root, "atask-fixture.json")).unwrap();
+    assert_eq!(
+        provider["calls"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|call| call["op"] == op)
+            .count(),
+        1
+    );
+
+    for private in ["Ship", "Body", "task-1", "g-1", "list-1", from, to] {
+        assert!(!warning.contains(private), "{warning}");
+    }
+    assert!(
+        warning.contains("task saved")
+            && warning.contains("atask show")
+            && warning.contains("returned path"),
+        "{warning}"
+    );
+    warning
+}
+
+#[test]
+fn saved_transition_warns_when_event_log_is_unavailable() {
+    let tmp = warning_fixture();
+    let root = tmp.path();
+    put(root, ".maru/today/events", "blocked");
+    let warning = saved_warning(root, "complete", ACTIVE, ARCHIVE, "done");
+    assert!(
+        warning.contains("event unavailable: ") && warning.contains("write access"),
+        "{warning}"
+    );
+    assert_eq!(get(root, ".maru/today/events"), "blocked");
+    let today: Value = serde_json::from_str(&get(root, TODAY)).unwrap();
+    assert_eq!(today["yesterday"][0]["status"], "done");
+}
+
+#[test]
+fn saved_transition_warns_when_today_snapshot_is_stale() {
+    let tmp = warning_fixture();
+    let root = tmp.path();
+    ok(
+        root,
+        &[
+            "complete",
+            ACTIVE,
+            "--expected-revision",
+            &hash(NOTE),
+            "--day",
+            "2026-07-21",
+        ],
+    );
+    ok(root, &["google", "drain"]);
+    let stale = get(root, TODAY).replace("2026-07-21", "2026-07-20");
+    put(root, TODAY, &stale);
+    let warning = saved_warning(root, "reopen", ARCHIVE, ACTIVE, "active");
+    assert!(
+        warning.contains("Today snapshot unchanged: wrong logical day")
+            && warning.contains("refresh Today"),
+        "{warning}"
+    );
+    assert_eq!(get(root, TODAY), stale);
+    let event: Value = serde_json::from_str(get(root, EVENTS).lines().last().unwrap()).unwrap();
+    assert_eq!(event["kind"], "task_reopened");
+}
+
 #[test]
 fn ambiguous_policy_cannot_be_interpreted_as_absent() {
     for header in [

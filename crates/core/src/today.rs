@@ -84,10 +84,18 @@ impl Workspace {
     // mutation and any owed provider operation have committed.
     pub(crate) fn reflect(&self, before: &Task, after: &Task, status: Status, clock: &Clock) {
         if let Err(e) = self.event(before, after, status, clock) {
-            eprintln!("task saved, event unavailable: {e}");
+            eprintln!(
+                "warning: task saved, event unavailable: {e}. \
+                 Run atask show with the returned path in the same workspace. \
+                 Check the logical day and write access to .maru/today/events/."
+            );
         }
         if let Err(e) = self.snapshot(&before.task_id, status, clock) {
-            eprintln!("task saved, Today snapshot unchanged: {e}");
+            eprintln!(
+                "warning: task saved, Today snapshot unchanged: {e}. \
+                 Run atask show with the returned path in the same workspace. \
+                 Verify the logical day and refresh Today."
+            );
         }
     }
 
