@@ -144,13 +144,8 @@ impl Ledger {
             require_parent(ws, path)?;
             return delete_targets(ws, sim, r["googleTaskId"].as_str().unwrap());
         }
-        let file = ws.checked(path)?;
-        let doc =
-            Document::parse(&fs::read_to_string(file).with_context(|| {
-                format!("inspect missing calendar note {path:?} before replay")
-            })?)?;
+        let doc = read_replay_note(ws, path)?;
         ws.ensure_unclaimed(&doc)?;
-        validate_links(&doc).with_context(|| format!("check calendar fields in {path:?}"))?;
         let (_, dest) = sim.destination(None)?;
         ensure!(
             calendar(&doc).is_none_or(|v| sim.matches_calendar(&v, dest)),
@@ -185,8 +180,8 @@ impl Ledger {
         let deleting = r["op"] == "calendarDelete";
         for path in paths {
             let file = ws.checked(path)?;
-            let raw = fs::read_to_string(&file)?;
-            let mut doc = Document::parse(&raw)?;
+            let mut doc = read_replay_note(ws, path)?;
+            let raw = doc.raw().to_owned();
             if deleting && backref(&doc).as_deref() == Some(id) {
                 for key in [
                     "calendarEventId",
@@ -455,11 +450,19 @@ pub(crate) fn all_note_paths(ws: &Workspace) -> Result<Vec<String>> {
 }
 
 fn read_note(ws: &Workspace, path: &str) -> Result<Document> {
+    calendar_note(ws, path, "retry the scan")
+}
+
+fn read_replay_note(ws: &Workspace, path: &str) -> Result<Document> {
+    calendar_note(ws, path, "rerun google drain")
+}
+
+fn calendar_note(ws: &Workspace, path: &str, next_step: &str) -> Result<Document> {
     let raw = fs::read_to_string(ws.checked(path)?).with_context(|| {
         format!("incomplete calendar scan. Check permissions and encoding of {path:?}")
     })?;
     let doc = Document::parse(&raw)
-        .with_context(|| format!("incomplete calendar scan. Repair frontmatter in {path:?}"))?;
+        .with_context(|| format!("Repair the frontmatter in {path:?}, then {next_step}"))?;
     validate_links(&doc).with_context(|| format!("check calendar fields in {path:?}"))?;
     Ok(doc)
 }

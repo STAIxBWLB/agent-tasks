@@ -2244,3 +2244,113 @@ fn unreadable_ignored_links_hold_receipt_binding_but_not_a_first_insert_or_linke
         assert_eq!(get(root, STATE)["calls"].as_array().unwrap().len(), 2);
     }
 }
+
+#[test]
+fn malformed_task_links_hold_deletes_until_repaired_even_in_ignored_notes() {
+    for ignored in [false, true] {
+        for (field, repair) in [
+            ("googleTaskId: [g1]", "googleTaskId: null"),
+            ("googleTaskId: {id: g1}", "googleTaskId: ''"),
+            ("googleTaskId: 3", "googleTaskId: null"),
+            (
+                "googleTaskId: g1\ngoogleTaskListId: [list]",
+                "googleTaskId: ''\ngoogleTaskListId: null",
+            ),
+        ] {
+            let tmp = pair();
+            let root = tmp.path();
+            if ignored {
+                put(root, ".maruignore", TWO);
+            }
+            put(root, TWO, &format!("---\n{field}\n---\n"));
+            save(
+                root,
+                STATE,
+                &json!({"schema":"atask.fake.v1","tasks":{"g1":{"title":"keep"}},"calls":[]}),
+            );
+            save(root, &record_path("remove"), &task_delete("remove", "g1"));
+            let before = snapshot(root);
+            let report = held(root, "remove", TWO);
+            assert!(
+                report["held"]["remove"]
+                    .as_str()
+                    .unwrap()
+                    .contains("Restore a single ID")
+            );
+            assert_eq!(snapshot(root), before);
+            assert_eq!(get(root, STATE)["calls"], json!([]));
+            assert_eq!(get(root, STATE)["tasks"]["g1"]["title"], "keep");
+            put(root, TWO, &format!("---\n{repair}\n---\n"));
+            assert_eq!(ok(root, DRAIN)["synced"], json!(["remove"]));
+            assert_eq!(get(root, STATE)["tasks"], json!({}));
+            assert_eq!(get(root, STATE)["calls"].as_array().unwrap().len(), 1);
+        }
+    }
+}
+
+#[test]
+fn malformed_unrelated_notes_do_not_prevent_completion_or_reopening() {
+    let tmp = pair();
+    let root = tmp.path();
+    put(
+        root,
+        ONE,
+        "---\ngoogleTaskId: g1\ngoogleTaskListId: [list]\n---\n",
+    );
+    put(root, "tasks/active/bad.md", "---\ntitle: [\n---\n");
+    fs::write(root.join("tasks/active/unreadable.md"), [255]).unwrap();
+    for (op, status, remote) in [
+        ("complete", "done", "completed"),
+        ("reopen", "active", "needsAction"),
+    ] {
+        put(
+            root,
+            TWO,
+            &format!("---\nstatus: {status}\ngoogleTaskId: g1\ngoogleTaskListId: list\n---\n"),
+        );
+        let mut record = task_delete(op, "g1");
+        record["op"] = json!(op);
+        save(root, &record_path(op), &record);
+        assert_eq!(ok(root, DRAIN)["synced"], json!([op]));
+        assert_eq!(get(root, STATE)["tasks"]["g1"]["status"], remote);
+    }
+    assert_eq!(get(root, STATE)["calls"].as_array().unwrap().len(), 2);
+}
+
+#[test]
+fn malformed_links_cannot_release_an_interrupted_task_insert() {
+    let tmp = pair();
+    let root = tmp.path();
+    let mut pending = insert_record(false, "pending", ONE);
+    pending["googleTaskId"] = json!("g1");
+    pending["status"] = json!("syncing");
+    save(root, &record_path("pending"), &pending);
+    save(root, &record_path("new"), &insert_record(false, "new", TWO));
+    put(
+        root,
+        ONE,
+        "---\ngoogleTaskId: g1\ngoogleTaskListId: {bad: list}\n---\n",
+    );
+    let before = snapshot(root);
+    held(root, "new", "pending");
+    refused(root, &["google", "retry", "pending"], "no live link");
+    assert_eq!(snapshot(root), before);
+}
+
+#[test]
+fn malformed_calendar_note_names_the_repair_and_drain_step() {
+    let tmp = fixture(&json!({"notes":{(ONE):TIMED}}));
+    let root = tmp.path();
+    ok(root, PUBLISH);
+    let record = pending_for(root, ONE);
+    let id = record["id"].as_str().unwrap();
+    put(root, ONE, "---\ntitle: [\n---\n");
+    let before = snapshot(root);
+    let report = held(root, id, ONE);
+    let reason = report["held"][id].as_str().unwrap();
+    assert!(reason.contains("frontmatter") && reason.contains("google drain"));
+    assert_eq!(snapshot(root), before);
+    put(root, ONE, TIMED);
+    assert_eq!(ok(root, DRAIN)["synced"], json!([id]));
+    converged(root, 1, 1);
+}

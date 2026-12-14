@@ -24,22 +24,6 @@ fn distinct_task_lists(a: Option<&str>, b: Option<&str>) -> bool {
         .is_some_and(|(a, b)| a != b)
 }
 
-fn task_note(raw: &str, path: &str) -> Result<Document> {
-    let doc = Document::parse(raw)
-        .with_context(|| format!("repair YAML frontmatter in {path:?} before replay"))?;
-    ensure!(
-        doc.field("<<").is_none(),
-        "cannot verify task links in {path:?}. Expand the YAML merge before replay"
-    );
-    for key in ["googleTaskId", "googleTaskListId"] {
-        ensure!(
-            doc.field(key).is_none_or(|v| v.is_string() || v.is_null()),
-            "invalid {key} in {path:?}. Restore a single ID before replay"
-        );
-    }
-    Ok(doc)
-}
-
 pub(crate) struct Record {
     path: PathBuf,
     pub data: Value,
@@ -370,18 +354,31 @@ impl Workspace {
             .collect())
     }
 
+    fn task_note(&self, path: &str) -> Result<Document> {
+        let raw = fs::read_to_string(self.fixture_note(path)?).with_context(|| {
+            format!("cannot verify task links. Restore read access and UTF-8 encoding at {path:?}")
+        })?;
+        let doc = Document::parse(&raw)
+            .with_context(|| format!("repair YAML frontmatter in {path:?} before replay"))?;
+        ensure!(
+            doc.field("<<").is_none(),
+            "cannot verify task links in {path:?}. Expand the YAML merge before replay"
+        );
+        for key in ["googleTaskId", "googleTaskListId"] {
+            ensure!(
+                doc.field(key).is_none_or(|v| v.is_string() || v.is_null()),
+                "invalid {key} in {path:?}. Restore a single ID or remove the field, then rerun google drain"
+            );
+        }
+        Ok(doc)
+    }
+
     fn task_linked(&self, id: &str) -> bool {
-        // An unreadable scan cannot prove a link. Keep the insert hold.
+        // Only a readable note with valid links proves an insert has settled.
         all_note_paths(self).is_ok_and(|paths| {
             paths.iter().any(|path| {
-                self.fixture_note(path)
-                    .ok()
-                    .and_then(|file| fs::read_to_string(file).ok())
-                    .and_then(|raw| Document::parse(&raw).ok())
-                    .is_some_and(|doc| {
-                        doc.field("<<").is_none()
-                            && text(&doc, "googleTaskId").as_deref() == Some(id)
-                    })
+                self.task_note(path)
+                    .is_ok_and(|doc| text(&doc, "googleTaskId").as_deref() == Some(id))
             })
         })
     }
@@ -397,12 +394,7 @@ impl Workspace {
             if other == path {
                 continue;
             }
-            let raw = fs::read_to_string(self.fixture_note(&other)?).with_context(|| {
-                format!(
-                    "cannot verify task links. Restore read access and UTF-8 encoding at {other:?}"
-                )
-            })?;
-            let doc = task_note(&raw, &other)?;
+            let doc = self.task_note(&other)?;
             if text(&doc, "googleTaskId").as_deref() != Some(id) {
                 continue;
             }
@@ -420,10 +412,7 @@ impl Workspace {
 
     fn task_upsert(&self, data: &Value, result: Option<&str>, bind: bool) -> Result<()> {
         let path = data["taskPath"].as_str().unwrap();
-        let file = self.checked(path)?;
-        let raw = fs::read_to_string(&file)
-            .context("cannot read task upsert note. Restore the fixture note before replay")?;
-        let mut doc = task_note(&raw, path)?;
+        let mut doc = self.task_note(path)?;
         self.ensure_unclaimed(&doc)?;
         let expected = result.unwrap_or_else(|| data["googleTaskId"].as_str().unwrap());
         let current = text(&doc, "googleTaskId");
@@ -443,6 +432,8 @@ impl Workspace {
             )?;
         }
         if bind {
+            let file = self.checked(path)?;
+            let raw = doc.raw().to_owned();
             // The note may have acquired a newer list since the record was queued.
             if current.is_none() {
                 doc.patch("googleTaskId", Some(expected))?;
@@ -513,26 +504,19 @@ impl Workspace {
         }
         let mut found = None;
         for path in all_note_paths(self)? {
-            let raw = fs::read_to_string(self.fixture_note(&path)?).with_context(|| {
-                format!("cannot check task links. Restore read access to {path:?}")
-            })?;
-            // A transition needs a positive link match. A delete needs proof
-            // of absence, so even one unreadable link must stop that delete.
-            let doc = match Document::parse(&raw) {
-                Ok(doc) if doc.field("<<").is_none() => doc,
-                _ if !deleting => continue,
-                _ => anyhow::bail!(
-                    "cannot verify task links in {path:?}. Repair the YAML and expand any merge before deleting"
-                ),
+            // Transitions require a positive match. A delete needs proof
+            // of absence, so any unreadable note must hold that delete.
+            let doc = match self.task_note(&path) {
+                Err(_) if !deleting => continue,
+                result => result?,
             };
             if text(&doc, "googleTaskId").as_deref() != data["googleTaskId"].as_str() {
                 continue;
             }
             let recorded = data["googleTaskListId"].as_str();
             if deleting {
-                let current = doc.field("googleTaskListId").and_then(|v| v.as_str());
                 ensure!(
-                    distinct_task_lists(recorded, current),
+                    distinct_task_lists(recorded, text(&doc, "googleTaskListId").as_deref()),
                     "task is still linked at {path:?}. Reconcile the task and list links before deleting"
                 );
             } else if text(&doc, "googleTaskListId").as_deref() == recorded {
