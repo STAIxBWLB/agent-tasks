@@ -67,17 +67,17 @@ impl Record {
         .any(|prefix| error.starts_with(prefix))
     }
 
-    // Test the outcome before looking for a binding. A never-sent update
-    // and a known failure cannot leave an unaccounted-for provider object.
+    // A saved ID without a binding remains unfinished in every unsynced
+    // state. Only an empty-ID insert needs evidence of an attempted call.
     fn unfinished_insert(&self, ws: &Workspace, sim: &Simulation, ledger: &Ledger) -> bool {
         let r = &self.data;
-        if r["status"] == "synced"
-            || !(r["status"] == "syncing" || self.uncertain() || sim.has_receipt(self.id()))
-        {
+        if r["status"] == "synced" {
             return false;
         }
-        self.new_insert()
-            || ledger.unbound(r)
+        if self.new_insert() {
+            return r["status"] == "syncing" || self.uncertain() || sim.has_receipt(self.id());
+        }
+        ledger.unbound(r)
             || (r["op"] == "upsert" && !ws.task_linked(r["googleTaskId"].as_str().unwrap()))
     }
 
@@ -211,10 +211,11 @@ impl Holds {
                 holds.reasons.insert(id.into(), reason.clone());
             }
             if record.unfinished_insert(ws, sim, ledger) {
+                let saved_task = r["op"] == "upsert" && !record.new_insert();
                 let reason = if let Some(reason) = missing {
                     reason
-                } else if r["op"] == "upsert"
-                    && !record.new_insert()
+                } else if saved_task
+                    && r["status"] == "syncing"
                     && !record.uncertain()
                     && !sim.has_receipt(id)
                 {
@@ -225,19 +226,25 @@ impl Holds {
                 } else {
                     match record.check_replay(sim, ledger, false) {
                         Err(error) => error.to_string(),
-                        Ok(_) => format!(
+                        Ok(Some(_)) => format!(
                             "Check the receipt and note at {path:?}, then run google drain to finish binding"
+                        ),
+                        Ok(None) => format!(
+                            "Check the saved task link at {path:?} and rerun google drain after binding"
                         ),
                     }
                 };
+                // Freeze the block for this pass regardless of ID order. The
+                // saved task itself still follows its normal replay/retry rules.
                 holds.block_kind(record, &reason);
-                holds.reasons.insert(id.into(), reason);
+                if !saved_task || r["status"] == "syncing" {
+                    holds.reasons.insert(id.into(), reason);
+                }
                 continue;
             }
-            // Missing calendar notes veto new calendar inserts even before
-            // the first attempt. A patch with a missing note holds only itself.
+            // A missing calendar note also blocks never-sent calendar inserts.
             if let Some(reason) = missing
-                && (record.new_insert() || ledger.unbound(r))
+                && record.new_insert()
             {
                 holds.block_kind(record, &reason);
             }
@@ -503,11 +510,15 @@ impl Workspace {
             );
         }
         let mut found = None;
+        let mut skipped = None;
         for path in all_note_paths(self)? {
             // Transitions require a positive match. A delete needs proof
             // of absence, so any unreadable note must hold that delete.
             let doc = match self.task_note(&path) {
-                Err(_) if !deleting => continue,
+                Err(error) if !deleting => {
+                    skipped.get_or_insert(error);
+                    continue;
+                }
                 result => result?,
             };
             if text(&doc, "googleTaskId").as_deref() != data["googleTaskId"].as_str() {
@@ -524,12 +535,18 @@ impl Workspace {
                     found.is_none(),
                     "ambiguous task. Reconcile duplicate Google task links before replay"
                 );
+                self.ensure_unclaimed(&doc)?;
                 found = Some(Status::explicit(&doc).context(
                     "missing or invalid transition status. Check the current task before replay",
                 )?);
             }
         }
         if !deleting {
+            if found.is_none()
+                && let Some(error) = skipped
+            {
+                return Err(error).context("task not found. A note could not be checked");
+            }
             let status =
                 found.context("task not found. Restore its task and list links before replay")?;
             ensure!(
