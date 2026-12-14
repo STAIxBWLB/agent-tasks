@@ -1,0 +1,4 @@
+# Documentation only. No scheduler reads this file.
+enabled: false
+interval_minutes: 60
+command: [atask, --workspace, ./synthetic-fixture, calendar, sync, --dry-run]

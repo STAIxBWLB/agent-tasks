@@ -20,3 +20,7 @@ sha2.workspace = true
 [[test]]
 name = "offline"
 path = "../../tests/offline.rs"
+
+[[test]]
+name = "reconciliation"
+path = "../../tests/reconciliation.rs"

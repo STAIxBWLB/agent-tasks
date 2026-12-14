@@ -25,6 +25,16 @@ struct Edit {
 
 #[derive(Subcommand)]
 enum Command {
+    /// Plan calendar operations in an isolated fixture.
+    Calendar {
+        #[command(subcommand)]
+        command: CalendarCommand,
+    },
+    /// Inspect or replay the fixture outbox. Never connects to Google.
+    Google {
+        #[command(subcommand)]
+        command: GoogleCommand,
+    },
     List,
     Show {
         path: String,
@@ -61,9 +71,43 @@ enum Command {
     },
 }
 
+#[derive(Subcommand)]
+enum CalendarCommand {
+    Sync {
+        #[arg(
+            long,
+            required_unless_present = "simulate",
+            conflicts_with = "simulate"
+        )]
+        dry_run: bool,
+        /// Enqueue into the local fake workspace only.
+        #[arg(long)]
+        simulate: bool,
+        #[arg(long)]
+        destination: Option<String>,
+    },
+    Bridge {
+        #[arg(long,required=true,action=clap::ArgAction::SetTrue)]
+        dry_run: bool,
+        #[arg(long)]
+        destination: Option<String>,
+    },
+}
+#[derive(Subcommand)]
+enum GoogleCommand {
+    Status,
+    Drain,
+    Retry { id: String },
+}
+
 fn main() -> Result<()> {
     let cli = Cli::parse();
-    let workspace = Workspace::open(&cli.workspace)?;
+    let workspace = match &cli.command {
+        Command::Calendar { .. } | Command::Google { .. } => {
+            Workspace::open_fixture(&cli.workspace)?
+        }
+        _ => Workspace::open(&cli.workspace)?,
+    };
     let change = |edit: Edit, action, day| {
         let mut clock = Clock::default();
         if let Some(day) = day {
@@ -72,6 +116,34 @@ fn main() -> Result<()> {
         workspace.change(&edit.path, &edit.expected_revision, action, &clock)
     };
     let result = match cli.command {
+        Command::Calendar { command } => {
+            let plan = match command {
+                CalendarCommand::Sync {
+                    simulate,
+                    destination,
+                    ..
+                } => serde_json::to_value(
+                    workspace.calendar_sync(destination.as_deref(), simulate)?,
+                )?,
+                CalendarCommand::Bridge { destination, .. } => {
+                    workspace.calendar_bridge(destination.as_deref())?
+                }
+            };
+            println!("{plan}");
+            return Ok(());
+        }
+        Command::Google { command } => {
+            let response = match command {
+                GoogleCommand::Status => serde_json::to_value(workspace.status()?)?,
+                GoogleCommand::Drain => serde_json::to_value(workspace.drain()?)?,
+                GoogleCommand::Retry { id } => {
+                    workspace.retry(&id)?;
+                    serde_json::json!({"requeued":id})
+                }
+            };
+            println!("{response}");
+            return Ok(());
+        }
         Command::List => {
             println!("{}", serde_json::to_string(&workspace.list()?)?);
             return Ok(());

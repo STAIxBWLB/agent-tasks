@@ -48,6 +48,56 @@ target/debug/atask --workspace "$demo" create "Check the draft" --status backlog
 - For linked tasks, completion prepares a record, writes the note, marks the record ready and then moves the note. Reopening queues an operation only after a matching synced completion. No provider is contacted. If publication fails, inspect the current path, note and outbox before retrying.
 - Monthly JSONL events and matching yesterday entries in existing desktop snapshots are best effort. The revision hash uses desktop field order and pretty JSON with a blank revision. Existing revision history and task logs are left intact.
 
+## Preview and replay offline
+
+Use only a disposable workspace with synthetic data. The following example starts with an empty ledger. It reads the sample configuration, selects the fake adapter and previews one timed note.
+
+```sh
+fixture=$(mktemp -d)
+mkdir -p "$fixture/.maru" "$fixture/tasks/active"
+touch "$fixture/.maru/atask.lock"
+echo '{"schema":"atask.fake.v1"}' > "$fixture/atask-fixture.json"
+awk '{print} /^task_management:/ {print "  gws_binary: fake-gws"}' tests/fixtures/calendar/workspace.config.yaml > "$fixture/workspace.config.yaml"
+cat > "$fixture/tasks/active/example.md" <<'NOTE'
+---
+title: Focus block
+calendarStart: "2026-07-21T10:00:00+09:00"
+---
+NOTE
+target/debug/atask --workspace "$fixture" calendar sync --dry-run
+```
+
+After reviewing the plan, publish to the fixture outbox, replay locally and inspect the next preview.
+
+```sh
+target/debug/atask --workspace "$fixture" calendar sync --simulate
+target/debug/atask --workspace "$fixture" google status
+target/debug/atask --workspace "$fixture" google drain
+target/debug/atask --workspace "$fixture" calendar sync --dry-run
+```
+
+- All calendar and Google commands require the fixture JSON and use the task writer lock. Windows fixtures need the empty lock file in advance so a preview never creates it. Writes require the literal adapter name `fake-gws`. The adapter stores calls, receipts, tasks and events in the JSON file. It never runs an executable or contacts a provider.
+- `calendar sync` scans Markdown under `tasks/` and `calendar/`. Only the configured writable default is accepted by key or ID with `--destination`. Simulation adopts existing backrefs without a call. It queues inserts for new timed notes and patches or deletes only for owned events in `.maru/today/calendar-sync.json`. Foreign events are skipped. Preview marks only visible timed notes as `pending`. Check `google status` before draining to see every outstanding record, including queued deletes and operations for cancelled or ignored notes.
+- Preview and simulation apply all ledger path changes before checking new inserts. If an unlinked note's path still belongs to an event, `held` shows `calendarInsert:PATH`. Restore its event link or review and drain the planned deletion, then preview again. Other notes can still be queued.
+- As an intentional difference from Maru, a missing parent folder for a deletion candidate stops the scan before publication. Restore the folder after an incomplete checkout. If the notes really were removed, create the folder empty to preview the deletions. Missing folders without deletion candidates are harmless.
+- `calendar bridge --dry-run` previews normalized busy intervals from the fixture's `bridge` object. Supply `complete: true`, RFC3339 `start` and `end`, a `sources` map from allowed keys to pages, and `destination` pages. Each page has `items` and optional `pageToken` and `nextPageToken`. Only [verified mirrors](tests/fixtures/calendar/README.md) entirely inside the horizon qualify for deletion. See [the inline example](tests/reconciliation.rs).
+- Expand top-level YAML merge keys before calendar sync or replay. The note editor cannot verify inherited event IDs, destinations, times or Google task links. Task upserts wait until those links are explicit.
+- A note without a title uses its file stem for the event summary. For example, `Focus.MD` becomes `Focus` and `focus.md.md` becomes `focus.md`. A writable alias for the default calendar is valid in a note.
+- Calendar upserts replay the queued snapshot. After editing a queued note, drain the snapshot and preview again to see the patch or cancellation. If the note is missing at its recorded path, preview and drain list the upsert in `held`, even if its parent directory is gone. Put the note back at that path, run `google drain`, then move it again. A missing insert note blocks new calendar inserts. Patches and deletes can continue.
+- A live timed note pointing to the event on the default calendar blocks deletion even after a move. For a visible live note, preview lists its never-sent delete under `superseded`, and simulation drops that delete and replans. An attempted or uncertain delete stays queued for review. After a successful deletion, drain clears links from cancelled and untimed notes at their current paths.
+- Notes matched by `.maruignore` or its fallback `.anchorignore` cannot trigger inserts or patches. Their live links still block deletion. If an ignored note is unreadable or its links cannot be verified, sync holds deletions and continues other work. Before a delete has an outbox ID, preview identifies it in `held` as `calendarDelete:EVENT_ID`.
+
+### Replay in the fixture
+
+- `google drain` reports `synced`, `failed` and `held` in JSON. Inspect all three even on a successful exit. Each held record keeps its original bytes. Its ID maps to a cause and recovery step. Two new inserts for the same note are held together. Malformed queue or ledger files and storage failures can stop the run.
+- Drain first settles receipts locally, then processes the remaining records in ID order. An unfinished insert blocks all new inserts of its kind, including unrelated notes, until the original outcome is resolved. Updates, deletes and inserts of the other kind can continue.
+- A saved task ID without a live note link or a saved event ID without a ledger entry blocks new inserts of that kind in every unsynced state. A ready task with a saved ID can still run its own checks and bind the note. Run `google drain` again after binding to process other inserts. An empty-ID insert is unfinished if it is syncing, has an uncertain outcome or has an unsettled receipt.
+- Drain sends only `ready` records and due retries after validation. Completion and reopening follow the task and list links across moves and check the current status. Without a receipt, any desktop execution claim on the matched task, including a released claim, leaves the change to Maru. Every `prepared` record stays held until its original local change is reconciled.
+- Task deletion requires the recorded note's parent folder to exist. Restore it or create it empty if the notes were removed. A matching task ID blocks deletion unless both list IDs are explicit and different. A missing list ID or `@default` cannot distinguish two tasks.
+- A matching receipt lets drain finish local changes without another call. For interrupted or uncertain writes and inserts with a saved event ID outside the ledger, restore the matching fixture receipt before draining. An event map entry alone cannot establish success. Automatic recovery of held records is deferred to #10.
+- To simulate a known failure, put a ready ID in the fixture's `failOnce` array. Inspect `google status`, run `google retry ID`, then `google drain`. For `authBlocked` or unmarked `syncing` records without receipts, first verify that no effect occurred. Retry can release an interrupted insert with no ID. For an interrupted task with an unlinked saved ID, restore the matching receipt and drain, or restore the note link before retrying. Retry refuses prepared records, uncertain outcomes and records with receipts.
+- The [schedule example](examples/calendar-preview.disabled.yaml) is disabled and has no installer. Any future live run needs separate authorization and human review of the initial plan. Scheduling must wait for verification of the first run and its replay.
+
 ## Checks
 
 ```sh

@@ -1,4 +1,8 @@
 //! Offline task notes. All mutations go through one locked, revision-checked path.
+mod bridge;
+pub mod calendar;
+pub mod outbox;
+mod simulation;
 mod storage;
 mod today;
 

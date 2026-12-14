@@ -1,0 +1,792 @@
+//! Plan from a complete synthetic note scan. Only simulation enqueues work.
+use crate::{
+    Workspace,
+    outbox::{Holds, Record},
+    simulation::Simulation,
+    storage::atomic,
+    text,
+};
+use anyhow::{Context, Result, ensure};
+use atask_frontmatter::Document;
+use chrono::{DateTime, Duration, NaiveDateTime, TimeZone, Utc};
+use chrono_tz::Tz;
+use serde::Serialize;
+use serde_json::{Value, json};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    fs,
+};
+use walkdir::WalkDir;
+
+const LEDGER: &str = ".maru/today/calendar-sync.json";
+
+fn require_parent(ws: &Workspace, path: &str) -> Result<()> {
+    let file = ws.checked(path)?;
+    ensure!(
+        file.parent().is_some_and(|p| p.is_dir()),
+        "incomplete calendar scan for {path:?}. Restore the missing folder or create it empty if its notes were intentionally removed"
+    );
+    Ok(())
+}
+
+#[derive(Clone)]
+pub(crate) struct Ledger(Value);
+impl Ledger {
+    pub fn load(ws: &Workspace) -> Result<Self> {
+        let path = ws.checked(LEDGER)?;
+        let data: Value = if path.try_exists()? {
+            serde_json::from_slice(
+                &fs::read(path)
+                    .context("cannot read calendar ledger. Check calendar-sync.json permissions")?,
+            )
+            .context("invalid calendar ledger. Restore schema 1")?
+        } else {
+            json!({"schema":1,"events":{}})
+        };
+        ensure!(
+            data["schema"] == 1 && data["events"].is_object(),
+            "unsupported calendar ledger. Restore schema 1 and its events map"
+        );
+        for (id, entry) in data["events"].as_object().unwrap() {
+            ensure!(
+                !id.is_empty()
+                    && entry["calendarId"].is_string()
+                    && entry["relPath"].is_string()
+                    && entry["payload"].is_object(),
+                "invalid calendar ledger entry. Restore its destination, path and payload"
+            );
+            ws.fixture_note(entry["relPath"].as_str().unwrap())?;
+        }
+        Ok(Self(data))
+    }
+    fn save(&self, ws: &Workspace) -> Result<()> {
+        let path = ws.checked(LEDGER)?;
+        atomic(
+            &path,
+            &serde_json::to_vec_pretty(&self.0)?,
+            !path.try_exists()?,
+        )
+        .context("ledger save failed. Inspect calendar-sync.json before replay")
+    }
+    fn bind(&mut self, id: &str, path: &str, dest: &str, payload: &Value) {
+        let entry = &mut self.0["events"][id];
+        entry["relPath"] = json!(path);
+        entry["calendarId"] = json!(dest);
+        entry["payload"] = payload.clone();
+        entry["syncedAt"] = json!(Utc::now().to_rfc3339());
+    }
+    // A nonempty ID without a ledger binding may be an interrupted insert.
+    // Reserve it conservatively, but require evidence before settling it.
+    pub fn unbound(&self, r: &Value) -> bool {
+        r["op"] == "calendarUpsert"
+            && r["googleTaskId"]
+                .as_str()
+                .is_some_and(|id| !id.is_empty() && self.0["events"].get(id).is_none())
+    }
+
+    fn check_insert_path(&self, path: &str, dest: &str, receipt: Option<&str>) -> Result<()> {
+        for (event, entry) in self.0["events"].as_object().unwrap() {
+            ensure!(
+                entry["calendarId"] != dest
+                    || entry["relPath"] != path
+                    || Some(event.as_str()) == receipt,
+                "calendar note {path:?} already has a ledger event {event}. Restore the backref or drain its planned delete and run calendar sync --dry-run again"
+            );
+        }
+        Ok(())
+    }
+
+    // Some(id) means the effect already happened: local settlement only.
+    pub fn authorize(&self, sim: &Simulation, r: &Value, receipt: Option<&str>) -> Result<()> {
+        let target = r["calendarId"]
+            .as_str()
+            .context("missing calendarId. Restore the outbox destination")?;
+        let (_, dest) = sim.destination(Some(target))?;
+        let id = r["googleTaskId"].as_str().unwrap();
+        if r["op"] == "calendarUpsert" {
+            ensure!(
+                ["summary", "startIso", "endIso", "timeZone"]
+                    .iter()
+                    .all(|k| r["calendar"][k].is_string()),
+                "invalid calendar payload. Restore the timed note and outbox record"
+            );
+            ensure!(
+                !self.unbound(r) || receipt.is_some(),
+                "saved calendar ID has no ledger binding or matching receipt. Reconcile the original fixture event before replay"
+            );
+            if id.is_empty() || self.unbound(r) {
+                return self.check_insert_path(r["taskPath"].as_str().unwrap(), dest, receipt);
+            }
+        }
+        let entry = &self.0["events"][id];
+        if entry.is_null() && r["op"] == "calendarDelete" && receipt.is_some() {
+            return Ok(());
+        }
+        ensure!(
+            !id.is_empty() && entry["calendarId"] == dest,
+            "calendar event is not ledger-owned at the default destination. Inspect calendar sync --dry-run"
+        );
+        ensure!(
+            entry["relPath"] == r["taskPath"],
+            "calendar ledger path changed. Reconcile the note before replay"
+        );
+        Ok(())
+    }
+    pub fn validate_note(
+        &self,
+        ws: &Workspace,
+        sim: &Simulation,
+        r: &Value,
+        receipt: Option<&str>,
+    ) -> Result<Vec<String>> {
+        let path = r["taskPath"].as_str().unwrap();
+        if r["op"] == "calendarDelete" {
+            require_parent(ws, path)?;
+            return delete_targets(ws, sim, r["googleTaskId"].as_str().unwrap());
+        }
+        let doc = read_replay_note(ws, path)?;
+        ws.ensure_unclaimed(&doc)?;
+        let (_, dest) = sim.destination(None)?;
+        ensure!(
+            calendar(&doc).is_none_or(|v| sim.matches_calendar(&v, dest)),
+            "note now targets a foreign calendar. Reconcile before replay"
+        );
+        let linked = backref(&doc);
+        let original = r["googleTaskId"].as_str().unwrap();
+        let expected = receipt.unwrap_or(original);
+        if linked.is_none() && !expected.is_empty() {
+            check_other_backrefs(ws, path, expected)?;
+        }
+        ensure!(
+            linked
+                .as_deref()
+                .is_some_and(|id| id == original || Some(id) == receipt)
+                || (linked.is_none()
+                    && (original.is_empty() || (self.unbound(r) && receipt == Some(original)))),
+            "note now points at another event. Reconcile before replay"
+        );
+        // An upsert sends the queued snapshot; only its original note may bind.
+        Ok(vec![path.to_owned()])
+    }
+
+    pub fn settle(
+        &mut self,
+        ws: &Workspace,
+        r: &Value,
+        id: &str,
+        dest: &str,
+        paths: &[String],
+    ) -> Result<()> {
+        let deleting = r["op"] == "calendarDelete";
+        for path in paths {
+            let file = ws.checked(path)?;
+            let mut doc = read_replay_note(ws, path)?;
+            let raw = doc.raw().to_owned();
+            if deleting && backref(&doc).as_deref() == Some(id) {
+                for key in [
+                    "calendarEventId",
+                    "calendar_event_id",
+                    "calendarId",
+                    "calendar_id",
+                ] {
+                    doc.patch(key, None)?;
+                }
+            } else if !deleting {
+                if backref(&doc).is_none() {
+                    doc.patch("calendarEventId", Some(id))?;
+                }
+                if calendar(&doc).is_none() {
+                    doc.patch("calendarId", Some(dest))?;
+                }
+            }
+            if raw != doc.raw() {
+                ensure!(
+                    fs::read_to_string(&file)? == raw,
+                    "calendar note changed. Inspect its event ID before replay"
+                );
+                atomic(&file, doc.raw().as_bytes(), false)?;
+            }
+        }
+        // Only publish a new in-memory binding after the durable write succeeds.
+        let mut next = self.clone();
+        if deleting {
+            next.0["events"].as_object_mut().unwrap().remove(id);
+        } else {
+            next.bind(id, r["taskPath"].as_str().unwrap(), dest, &r["calendar"]);
+        }
+        next.save(ws)?;
+        *self = next;
+        Ok(())
+    }
+}
+
+// A malformed or ambiguous value must never look like a missing link or time.
+fn validate_links(doc: &Document) -> Result<()> {
+    // Document preserves merge keys without expanding inherited fields. A
+    // hidden destination, backref or start must never look absent to the sweep.
+    ensure!(
+        doc.field("<<").is_none(),
+        "unsupported YAML merge key. Expand inherited fields into explicit top-level fields before calendar sync or replay"
+    );
+    validate_field(doc, "calendarId", "calendar_id")?;
+    validate_field(doc, "calendarEventId", "calendar_event_id")
+}
+
+fn validate_field(doc: &Document, key: &str, alias: &str) -> Result<()> {
+    for k in [key, alias] {
+        ensure!(
+            doc.field(k).is_none_or(|v| v.is_null() || v.is_string()),
+            "invalid {k}. Use a single string or remove the field"
+        );
+    }
+    if let (Some(a), Some(b)) = (text(doc, key), text(doc, alias)) {
+        ensure!(
+            a == b,
+            "conflicting {key} and {alias}. Keep one value before syncing"
+        );
+    }
+    Ok(())
+}
+
+fn backref(doc: &Document) -> Option<String> {
+    text(doc, "calendarEventId").or_else(|| text(doc, "calendar_event_id"))
+}
+fn calendar(doc: &Document) -> Option<String> {
+    text(doc, "calendarId").or_else(|| text(doc, "calendar_id"))
+}
+fn cancelled(doc: &Document) -> bool {
+    text(doc, "status").is_some_and(|s| s.eq_ignore_ascii_case("cancelled"))
+}
+fn instant(s: &str, tz: Tz) -> Result<DateTime<Tz>> {
+    if let Ok(t) = DateTime::parse_from_rfc3339(s) {
+        return Ok(t.with_timezone(&tz));
+    }
+    let naive = NaiveDateTime::parse_from_str(s, "%Y-%m-%dT%H:%M:%S")
+        .or_else(|_| NaiveDateTime::parse_from_str(s, "%Y-%m-%dT%H:%M"))
+        .context("invalid local time. Use RFC3339")?;
+    tz.from_local_datetime(&naive)
+        .single()
+        .context("ambiguous local time. Include an offset")
+}
+
+fn payload(doc: &Document, path: &str, sim: &Simulation) -> Result<Option<Value>> {
+    validate_field(doc, "calendarStart", "calendar_start")?;
+    let Some(start) = text(doc, "calendarStart").or_else(|| text(doc, "calendar_start")) else {
+        return Ok(None);
+    };
+    let tz: Tz = match text(doc, "timezone").and_then(|name| name.parse().ok()) {
+        Some(tz) => tz,
+        None => sim
+            .settings
+            .timezone
+            .as_deref()
+            .unwrap_or("UTC")
+            .parse()
+            .context(
+                "invalid configured timezone. Use an IANA time zone in workspace.config.yaml",
+            )?,
+    };
+    let start = instant(&start, tz)?;
+    let end = ["calendarEnd", "calendar_end"]
+        .iter()
+        .find_map(|key| {
+            doc.field(key)?
+                .as_str()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+        })
+        .and_then(|s| instant(s, tz).ok())
+        .filter(|end| *end > start)
+        .or_else(|| start.checked_add_signed(Duration::hours(1)))
+        .context("time overflow. Check calendarStart")?;
+    let summary = text(doc, "title").unwrap_or_else(|| {
+        std::path::Path::new(path)
+            .file_stem()
+            .unwrap()
+            .to_string_lossy()
+            .into_owned()
+    });
+    Ok(Some(
+        json!({"summary":summary,"startIso":start.to_rfc3339(),"endIso":end.to_rfc3339(),"timeZone":tz.name()}),
+    ))
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CalendarAction {
+    pub rel_path: String,
+    pub action: &'static str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub event_id: Option<String>,
+    #[serde(skip)]
+    payload: Option<Value>,
+}
+
+#[derive(Serialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct CalendarPlan {
+    pub destination: String,
+    pub dry_run: bool,
+    pub actions: Vec<CalendarAction>,
+    pub counts: Value,
+    pub superseded: BTreeSet<String>,
+    pub held: BTreeMap<String, String>,
+    #[serde(skip)]
+    ledger_changed: bool,
+}
+
+// Maru patterns use full relative paths when a slash is present, otherwise
+// each path segment is matched independently. No negation or character classes.
+struct Ignore(Vec<String>);
+impl Ignore {
+    fn load(ws: &Workspace) -> Result<Self> {
+        let mut patterns = [".DS_Store", ".gitkeep", ".keep", "Thumbs.db", "Icon\r"]
+            .map(String::from)
+            .to_vec();
+        for name in [".maruignore", ".anchorignore"] {
+            let file = ws.checked(name)?;
+            if !file.try_exists()? {
+                continue;
+            }
+            let raw = fs::read_to_string(file).with_context(|| {
+                format!("incomplete calendar scan. Check permissions and encoding of {name}")
+            })?;
+            for line in raw.lines().map(str::trim).filter(|s| !s.starts_with('#')) {
+                let normalized = line.replace('\\', "/");
+                let pattern = normalized.trim_matches('/');
+                if !pattern.is_empty() {
+                    patterns.push(pattern.into());
+                }
+            }
+            break;
+        }
+        Ok(Self(patterns))
+    }
+    fn matches(&self, path: &str) -> bool {
+        self.0.iter().any(|pattern| {
+            if pattern.contains(['*', '?']) {
+                if pattern.contains('/') {
+                    wildcard(pattern, path)
+                } else {
+                    path.split('/').any(|part| wildcard(pattern, part))
+                }
+            } else {
+                path.strip_prefix(pattern)
+                    .is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
+                    || path.split('/').any(|part| part == pattern)
+            }
+        })
+    }
+}
+
+fn wildcard(pattern: &str, text: &str) -> bool {
+    let mut pattern = pattern.chars();
+    let mut text = text.chars();
+    let mut retry = None;
+    while let Some(c) = text.clone().next() {
+        match pattern.next() {
+            Some('*') => retry = Some((pattern.clone(), text.clone())),
+            Some(p) if p == '?' || p == c => {
+                text.next();
+            }
+            _ => {
+                let Some((p, t)) = &mut retry else {
+                    return false;
+                };
+                if t.next().is_none() {
+                    return false;
+                }
+                pattern = p.clone();
+                text = t.clone();
+            }
+        }
+    }
+    pattern.all(|p| p == '*')
+}
+
+// Exclusions affect planning only. Link and deletion checks need every note.
+pub(crate) fn all_note_paths(ws: &Workspace) -> Result<Vec<String>> {
+    let mut paths = Vec::new();
+    for name in ["tasks", "calendar"] {
+        let dir = ws.checked(name)?;
+        if !dir.try_exists()? {
+            continue;
+        }
+        ensure!(
+            dir.is_dir(),
+            "incomplete calendar scan. Restore the fixture note directory"
+        );
+        let mut bucket = vec![];
+        for entry in WalkDir::new(dir).follow_links(false) {
+            let entry = entry.context("incomplete calendar scan. Check read permissions")?;
+            ensure!(
+                !entry.path_is_symlink(),
+                "incomplete calendar scan at {:?}. Replace the symbolic link with a regular fixture file",
+                entry.path().strip_prefix(&ws.root)?
+            );
+            if entry.file_type().is_file()
+                && entry
+                    .path()
+                    .extension()
+                    .is_some_and(|s| s.eq_ignore_ascii_case("md"))
+            {
+                let p = entry
+                    .path()
+                    .strip_prefix(&ws.root)?
+                    .to_str()
+                    .context("rename calendar note with UTF-8")?
+                    .replace(std::path::MAIN_SEPARATOR, "/");
+                ensure!(
+                    !p.contains(['\\', ':']),
+                    "invalid note path. Use relative workspace paths"
+                );
+                bucket.push(p);
+            }
+        }
+        bucket.sort();
+        paths.extend(bucket);
+    }
+    Ok(paths)
+}
+
+fn read_note(ws: &Workspace, path: &str) -> Result<Document> {
+    calendar_note(ws, path, "retry the scan")
+}
+
+fn read_replay_note(ws: &Workspace, path: &str) -> Result<Document> {
+    calendar_note(ws, path, "rerun google drain")
+}
+
+fn calendar_note(ws: &Workspace, path: &str, next_step: &str) -> Result<Document> {
+    let raw = fs::read_to_string(ws.checked(path)?).with_context(|| {
+        format!("incomplete calendar scan. Check permissions and encoding of {path:?}")
+    })?;
+    let doc = Document::parse(&raw)
+        .with_context(|| format!("Repair the frontmatter in {path:?}, then {next_step}"))?;
+    validate_links(&doc).with_context(|| format!("check calendar fields in {path:?}"))?;
+    Ok(doc)
+}
+
+fn check_inactive(doc: &Document, path: &str, sim: &Simulation, id: &str) -> Result<()> {
+    ensure!(
+        cancelled(doc)
+            || payload(doc, path, sim)
+                .with_context(|| format!("check calendar fields in {path:?}"))?
+                .is_none(),
+        "event {id} has a live note at {path:?}. Reconcile its calendar link and run calendar sync --dry-run before deleting"
+    );
+    Ok(())
+}
+
+// Resolve current note paths under the workspace lock without changing the
+// queued path, which is part of the receipt identity. Only live default-calendar
+// references veto the delete. Inactive references must be cleared on success.
+fn delete_targets(ws: &Workspace, sim: &Simulation, id: &str) -> Result<Vec<String>> {
+    let (_, dest) = sim.destination(None)?;
+    let mut targets = Vec::new();
+    for path in all_note_paths(ws)? {
+        let doc = read_note(ws, &path)?;
+        if backref(&doc).as_deref() != Some(id)
+            || calendar(&doc).is_some_and(|key| !sim.matches_calendar(&key, dest))
+        {
+            continue;
+        }
+        check_inactive(&doc, &path, sim, id)?;
+        ws.ensure_unclaimed(&doc)?;
+        targets.push(path);
+    }
+    Ok(targets)
+}
+
+fn check_other_backrefs(ws: &Workspace, path: &str, id: &str) -> Result<()> {
+    for current in all_note_paths(ws)? {
+        if current != path {
+            ensure!(
+                backref(&read_note(ws, &current)?).as_deref() != Some(id),
+                "event {id} is linked at {current:?}. Reconcile the moved or duplicate note with the queued path {path:?} before replay"
+            );
+        }
+    }
+    Ok(())
+}
+
+fn plan_sync(
+    ws: &Workspace,
+    sim: &Simulation,
+    ledger: &mut Ledger,
+    records: &[Record],
+    destination: &str,
+) -> Result<CalendarPlan> {
+    let ignore = Ignore::load(ws)?;
+    let paths = all_note_paths(ws)?;
+    let mut holds = Holds::inspect(ws, sim, ledger, records);
+    let mut superseded = BTreeSet::new();
+    let pending: Vec<_> = records
+        .iter()
+        .filter(|r| r.calendar() && r.data["status"] != "synced")
+        .collect();
+    for record in &pending {
+        if let Err(error) = record.check_replay(sim, ledger, false) {
+            holds
+                .reasons
+                .entry(record.id().into())
+                .or_insert_with(|| format!("{error:#}"));
+        }
+    }
+    let busy = |path: &str, id: Option<&str>, superseded: &BTreeSet<String>| {
+        pending.iter().any(|r| {
+            !superseded.contains(r.id())
+                && (r.data["taskPath"] == path || id.is_some_and(|id| r.data["googleTaskId"] == id))
+        })
+    };
+    let mut actions = vec![];
+    let mut moved = Vec::new();
+    let mut scanned = 0;
+    let mut unchanged = 0;
+    let mut live = BTreeSet::new();
+    let mut refs = BTreeMap::new();
+    // Ignored notes can veto deletion. If a link cannot be read, keep
+    // processing visible notes and hold deletions until the scan is complete.
+    let mut ignored_links = BTreeMap::new();
+    let mut unreadable = None;
+    for path in paths {
+        let ignored = ignore.matches(&path);
+        let doc = match read_note(ws, &path) {
+            Err(error) if ignored => {
+                unreadable.get_or_insert_with(|| format!("{error:#}"));
+                continue;
+            }
+            result => result?,
+        };
+        let id = backref(&doc);
+        let calendar = calendar(&doc);
+        let other = calendar
+            .as_ref()
+            .is_some_and(|s| !sim.matches_calendar(s, destination));
+        if ignored {
+            if !other
+                && let Some(id) = id
+                && let Err(error) = check_inactive(&doc, &path, sim, &id)
+            {
+                ignored_links.insert(id, format!("{error:#}"));
+            }
+            continue;
+        }
+        if !other && let Some(id) = &id {
+            refs.entry(id.clone()).or_insert_with(|| path.clone());
+        }
+        let entry = id
+            .as_ref()
+            .map(|id| &ledger.0["events"][id])
+            .filter(|v| !v.is_null());
+        let skip = other || entry.is_some_and(|e| e["calendarId"] != destination);
+        if skip || cancelled(&doc) {
+            // Count timed notes without interpreting irrelevant times. Cancelled
+            // events remain eligible for the ledger sweep below.
+            let timed = ["calendarStart", "calendar_start"].iter().any(|key| {
+                doc.field(key).is_some_and(|v| {
+                    !v.is_null() && v.as_str().is_none_or(|s| !s.trim().is_empty())
+                })
+            });
+            if timed {
+                scanned += 1;
+                if skip {
+                    actions.push(CalendarAction {
+                        rel_path: path,
+                        action: "skipForeign",
+                        event_id: id,
+                        payload: None,
+                    });
+                }
+            }
+            continue;
+        }
+        let Some(data) = payload(&doc, &path, sim)
+            .with_context(|| format!("check calendar fields in {path:?}"))?
+        else {
+            continue;
+        };
+        scanned += 1;
+        // A live backref cancels a queued delete only if no effect was possible.
+        // Ignore that delete immediately so this scan can plan the current note.
+        if let Some(event) = id.as_deref() {
+            for record in &pending {
+                let r = &record.data;
+                if r["op"] == "calendarDelete"
+                    && r["googleTaskId"] == event
+                    && record.never_sent(sim)
+                    && ledger.authorize(sim, r, None).is_ok()
+                {
+                    require_parent(ws, r["taskPath"].as_str().unwrap())?;
+                    superseded.insert(record.id().to_owned());
+                }
+            }
+        }
+        let action = if busy(&path, id.as_deref(), &superseded)
+            || (id.is_none() && holds.calendar_insert.is_some())
+        {
+            "pending"
+        } else if let Some(id) = &id {
+            if !live.insert(id.clone()) {
+                unchanged += 1;
+                continue;
+            }
+            match entry {
+                None => "adopt",
+                Some(e) if e["payload"] == data => {
+                    if e["relPath"] != path {
+                        moved.push((id.clone(), path));
+                    }
+                    unchanged += 1;
+                    continue;
+                }
+                Some(_) => "patch",
+            }
+        } else {
+            "insert"
+        };
+        actions.push(CalendarAction {
+            rel_path: path,
+            action,
+            event_id: id,
+            payload: Some(data),
+        });
+    }
+    let entries: BTreeMap<_, _> = ledger.0["events"].as_object().unwrap().iter().collect();
+    for (id, e) in entries {
+        if live.contains(id) {
+            continue;
+        }
+        if e["calendarId"] != destination {
+            if !actions.iter().any(|a| a.event_id.as_ref() == Some(id)) {
+                actions.push(CalendarAction {
+                    rel_path: e["relPath"].as_str().unwrap().into(),
+                    action: "skipForeign",
+                    event_id: Some(id.clone()),
+                    payload: None,
+                });
+            }
+            continue;
+        }
+        let path = refs
+            .get(id)
+            .map(String::as_str)
+            .unwrap_or(e["relPath"].as_str().unwrap());
+        if busy(path, Some(id), &superseded) {
+            continue;
+        }
+        if let Some(reason) = ignored_links.get(id).or(unreadable.as_ref()) {
+            holds
+                .reasons
+                .insert(format!("calendarDelete:{id}"), reason.clone());
+            continue;
+        }
+        require_parent(ws, e["relPath"].as_str().unwrap())?;
+        actions.push(CalendarAction {
+            rel_path: path.into(),
+            action: "delete",
+            event_id: Some(id.clone()),
+            payload: None,
+        });
+    }
+    // Project all moves on the in-memory ledger before authorizing any insert.
+    // An edited note can vacate a path that sorts before its new location.
+    for a in &actions {
+        if matches!(a.action, "patch" | "delete")
+            && let Some(id) = &a.event_id
+            && ledger.0["events"][id]["relPath"] != a.rel_path
+        {
+            moved.push((id.clone(), a.rel_path.clone()));
+        }
+    }
+    for (id, path) in &moved {
+        ledger.0["events"][id]["relPath"] = json!(path);
+    }
+    actions.retain(|a| {
+        if a.action == "insert"
+            && let Err(error) = ledger.check_insert_path(&a.rel_path, destination, None)
+        {
+            holds
+                .reasons
+                .insert(format!("calendarInsert:{}", a.rel_path), error.to_string());
+            return false;
+        }
+        true
+    });
+    let count = |kind: &str| actions.iter().filter(|a| a.action == kind).count();
+    let counts = json!({
+        "scanned": scanned, "unchanged": unchanged, "pending": count("pending"),
+        "inserts": count("insert"), "patches": count("patch"), "deletes": count("delete"),
+        "adopted": count("adopt"), "skippedForeign": count("skipForeign")
+    });
+    Ok(CalendarPlan {
+        destination: destination.into(),
+        dry_run: true,
+        actions,
+        counts,
+        superseded,
+        held: holds.reasons,
+        ledger_changed: !moved.is_empty(),
+    })
+}
+
+impl Workspace {
+    pub fn calendar_sync(&self, requested: Option<&str>, simulate: bool) -> Result<CalendarPlan> {
+        let sim = Simulation::open(self, simulate)?;
+        let (_, dest) = sim.destination(requested)?;
+        let mut ledger = Ledger::load(self)?;
+        let records = self.records()?;
+        let mut plan = plan_sync(self, &sim, &mut ledger, &records, dest)?;
+        if !simulate {
+            return Ok(plan);
+        }
+        plan.dry_run = false;
+        let now = Utc::now().to_rfc3339();
+        let mut queue = Vec::new();
+        let mut ledger_changed = plan.ledger_changed;
+        for a in &plan.actions {
+            if matches!(a.action, "skipForeign" | "pending") {
+                continue;
+            }
+            if a.action == "adopt" {
+                ledger.bind(
+                    a.event_id.as_deref().unwrap(),
+                    &a.rel_path,
+                    dest,
+                    a.payload.as_ref().unwrap(),
+                );
+                ledger_changed = true;
+                continue;
+            }
+            let op = if a.action == "delete" {
+                "calendarDelete"
+            } else {
+                "calendarUpsert"
+            };
+            let mut record = json!({
+                "id": uuid::Uuid::new_v4().to_string(), "op": op, "taskPath": a.rel_path,
+                "calendarId": dest, "googleTaskId": a.event_id.as_deref().unwrap_or(""),
+                "status": "ready", "attempts": 0, "createdAt": now, "updatedAt": now
+            });
+            if let Some(payload) = &a.payload {
+                record["calendar"] = payload.clone();
+            }
+            ledger.authorize(&sim, &record, None)?;
+            ledger.validate_note(self, &sim, &record, None)?;
+            queue.push(record);
+        }
+        // The scan and every draft were validated under the same workspace lock.
+        for record in &records {
+            if plan.superseded.contains(record.id()) {
+                record.discard_unsent()?;
+            }
+        }
+        if ledger_changed {
+            ledger.save(self)?;
+        }
+        for record in queue {
+            self.enqueue(&record)?;
+        }
+        Ok(plan)
+    }
+}
