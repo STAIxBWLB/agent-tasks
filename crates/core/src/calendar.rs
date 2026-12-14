@@ -158,6 +158,10 @@ impl Ledger {
         );
         let linked = backref(&doc);
         let original = r["googleTaskId"].as_str().unwrap();
+        let expected = receipt.unwrap_or(original);
+        if linked.is_none() && !expected.is_empty() {
+            check_other_backrefs(ws, path, expected)?;
+        }
         ensure!(
             linked
                 .as_deref()
@@ -275,12 +279,18 @@ fn payload(doc: &Document, path: &str, sim: &Simulation) -> Result<Option<Value>
     let Some(start) = text(doc, "calendarStart").or_else(|| text(doc, "calendar_start")) else {
         return Ok(None);
     };
-    let tz: Tz = text(doc, "timezone")
-        .as_ref()
-        .or(sim.settings.timezone.as_ref())
-        .map_or("UTC", String::as_str)
-        .parse()
-        .context("invalid timezone. Use an IANA time zone")?;
+    let tz: Tz = match text(doc, "timezone").and_then(|name| name.parse().ok()) {
+        Some(tz) => tz,
+        None => sim
+            .settings
+            .timezone
+            .as_deref()
+            .unwrap_or("UTC")
+            .parse()
+            .context(
+                "invalid configured timezone. Use an IANA time zone in workspace.config.yaml",
+            )?,
+    };
     let start = instant(&start, tz)?;
     let end = ["calendarEnd", "calendar_end"]
         .iter()
@@ -399,17 +409,8 @@ fn wildcard(pattern: &str, text: &str) -> bool {
     pattern.all(|p| p == '*')
 }
 
-fn scan_paths(ws: &Workspace) -> Result<Vec<String>> {
-    note_paths(ws, &Ignore::load(ws)?)
-}
-
-// A task may have moved to any bucket. Calendar exclusions cannot prove
-// the absence of task/list links when authorizing a task deletion.
+// Exclusions affect planning only. Link and deletion checks need every note.
 pub(crate) fn all_note_paths(ws: &Workspace) -> Result<Vec<String>> {
-    note_paths(ws, &Ignore(Vec::new()))
-}
-
-fn note_paths(ws: &Workspace, ignore: &Ignore) -> Result<Vec<String>> {
     let mut paths = Vec::new();
     for name in ["tasks", "calendar"] {
         let dir = ws.checked(name)?;
@@ -425,7 +426,8 @@ fn note_paths(ws: &Workspace, ignore: &Ignore) -> Result<Vec<String>> {
             let entry = entry.context("incomplete calendar scan. Check read permissions")?;
             ensure!(
                 !entry.path_is_symlink(),
-                "incomplete calendar scan. Use only regular fixture files"
+                "incomplete calendar scan at {:?}. Replace the symbolic link with a regular fixture file",
+                entry.path().strip_prefix(&ws.root)?
             );
             if entry.file_type().is_file()
                 && entry
@@ -443,9 +445,7 @@ fn note_paths(ws: &Workspace, ignore: &Ignore) -> Result<Vec<String>> {
                     !p.contains(['\\', ':']),
                     "invalid note path. Use relative workspace paths"
                 );
-                if !ignore.matches(&p) {
-                    bucket.push(p);
-                }
+                bucket.push(p);
             }
         }
         bucket.sort();
@@ -495,8 +495,8 @@ fn delete_targets(ws: &Workspace, sim: &Simulation, id: &str) -> Result<Vec<Stri
     Ok(targets)
 }
 
-pub(crate) fn check_other_backrefs(ws: &Workspace, path: &str, id: &str) -> Result<()> {
-    for current in scan_paths(ws)? {
+fn check_other_backrefs(ws: &Workspace, path: &str, id: &str) -> Result<()> {
+    for current in all_note_paths(ws)? {
         if current != path {
             ensure!(
                 backref(&read_note(ws, &current)?).as_deref() != Some(id),

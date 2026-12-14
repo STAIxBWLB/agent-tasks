@@ -2105,3 +2105,142 @@ fn missing_unsent_task_updates_do_not_block_new_inserts() {
         assert_eq!(get(root, STATE)["calls"].as_array().unwrap().len(), 1);
     }
 }
+
+fn check_replacement_note(calendar: bool, saved: bool, ignored: bool) {
+    let tmp = fixture(&json!({"notes":{(ONE):TIMED}}));
+    let root = tmp.path();
+    let file = record_path("insert");
+    let mut record = insert_record(calendar, "insert", ONE);
+    save(root, &file, &record);
+    assert_eq!(ok(root, DRAIN)["synced"], json!(["insert"]));
+    let state = get(root, STATE);
+    let remote = &state["receipts"]["insert"]["result"];
+    record["status"] = json!("syncing");
+    if saved {
+        record["googleTaskId"] = remote.clone();
+    }
+    save(root, &file, &record);
+    let archive = "tasks/archive/original.md";
+    fs::create_dir(root.join("tasks/archive")).unwrap();
+    fs::rename(root.join(ONE), root.join(archive)).unwrap();
+    put(root, ONE, "---\ntitle: Replacement\n---\n");
+    if ignored {
+        put(root, ".maruignore", archive);
+    }
+    let before = snapshot(root);
+    held(root, "insert", archive);
+    assert_eq!(snapshot(root), before);
+    fs::remove_file(root.join(ONE)).unwrap();
+    fs::rename(root.join(archive), root.join(ONE)).unwrap();
+    assert_eq!(ok(root, DRAIN)["synced"], json!(["insert"]));
+    assert_eq!(get(root, &file)["googleTaskId"], *remote);
+    assert_eq!(get(root, STATE), state);
+    assert_eq!(state["calls"].as_array().unwrap().len(), 1);
+    if calendar {
+        converged(root, 1, 1);
+    }
+}
+
+#[test]
+fn task_receipt_rejects_replacement_notes() {
+    for saved in [false, true] {
+        for ignored in [false, true] {
+            check_replacement_note(false, saved, ignored);
+        }
+    }
+}
+
+#[test]
+fn calendar_receipt_rejects_replacement_notes() {
+    for saved in [false, true] {
+        for ignored in [false, true] {
+            check_replacement_note(true, saved, ignored);
+        }
+    }
+}
+
+#[test]
+fn ready_task_binding_checks_every_other_note_before_the_call() {
+    let tmp = pair();
+    let root = tmp.path();
+    let mut record = insert_record(false, "patch", ONE);
+    record["googleTaskId"] = json!("existing");
+    save(root, &record_path("patch"), &record);
+    put(root, ".anchorignore", TWO);
+    for field in [
+        "",
+        "googleTaskListId: resolved",
+        "googleTaskListId: '@default'",
+        "googleTaskListId: [invalid]",
+    ] {
+        put(
+            root,
+            TWO,
+            &format!("---\ngoogleTaskId: existing\n{field}\n---\n"),
+        );
+        let before = snapshot(root);
+        held(root, "patch", TWO);
+        assert_eq!(snapshot(root), before);
+    }
+    put(
+        root,
+        TWO,
+        "---\ngoogleTaskId: existing\ngoogleTaskListId: distinct\n---\n",
+    );
+    put(root, ONE, "---\ngoogleTaskListId: distinct\n---\n");
+    let before = snapshot(root);
+    held(root, "patch", TWO);
+    assert_eq!(snapshot(root), before);
+    put(root, ONE, TIMED);
+    assert_eq!(ok(root, DRAIN)["synced"], json!(["patch"]));
+    assert_eq!(get(root, STATE)["calls"].as_array().unwrap().len(), 1);
+}
+
+#[test]
+fn invalid_note_timezone_uses_the_configured_default() {
+    let tmp = fixture(&json!({"notes":{}}));
+    let root = tmp.path();
+    let local = "---\ntimezone: No/Such_Zone\ncalendarStart: '2026-07-21T10:00'\n---\n";
+    put(root, ONE, local);
+    preview_then_publish(root);
+    let event = pending_for(root, ONE);
+    assert_eq!(event["calendar"]["timeZone"], "Asia/Seoul");
+    assert_eq!(event["calendar"]["startIso"], "2026-07-21T10:00:00+09:00");
+    put(root, ONE, &local.replace("2026-07-21T10:00", "bad-start"));
+    refused(root, PREVIEW, "invalid local time");
+}
+
+#[test]
+fn unreadable_ignored_links_hold_receipt_binding_but_not_a_first_insert_or_linked_update() {
+    for calendar in [false, true] {
+        let tmp = pair();
+        let root = tmp.path();
+        let file = record_path("bind");
+        let mut record = insert_record(calendar, "bind", ONE);
+        put(root, ".maruignore", TWO);
+        put(root, TWO, "---\ntitle: [\n---\n");
+        save(root, &file, &record);
+        assert_eq!(ok(root, DRAIN)["synced"], json!(["bind"]));
+        let provider = get(root, STATE);
+        let linked = fs::read_to_string(root.join(ONE)).unwrap();
+        record["status"] = json!("syncing");
+        save(root, &file, &record);
+        put(root, ONE, TIMED);
+        for invalid in ["---\ntitle: [\n---\n", "---\n<<: {title: Hidden}\n---\n"] {
+            put(root, TWO, invalid);
+            let before = snapshot(root);
+            held(root, "bind", TWO);
+            assert_eq!(snapshot(root), before);
+        }
+        put(root, TWO, TIMED);
+        assert_eq!(ok(root, DRAIN)["synced"], json!(["bind"]));
+        assert_eq!(get(root, STATE), provider);
+        assert_eq!(fs::read_to_string(root.join(ONE)).unwrap(), linked);
+        put(root, TWO, "---\ntitle: [\n---\n");
+        let mut update = insert_record(calendar, "update", ONE);
+        update["googleTaskId"] = provider["receipts"]["bind"]["result"].clone();
+        save(root, &record_path("update"), &update);
+        assert_eq!(ok(root, DRAIN)["synced"], json!(["update"]));
+        assert_eq!(get(root, STATE)["calls"].as_array().unwrap().len(), 2);
+    }
+}

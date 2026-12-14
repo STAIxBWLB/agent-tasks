@@ -1,7 +1,7 @@
 //! Offline replay of desktop outbox records. Keep unknown fields on disk.
 use crate::{
     Status, Workspace,
-    calendar::{Ledger, all_note_paths, check_other_backrefs},
+    calendar::{Ledger, all_note_paths},
     simulation::Simulation,
     storage::atomic,
     text,
@@ -14,6 +14,31 @@ use serde_json::{Value, json};
 use std::{collections::BTreeMap, fs, path::PathBuf};
 
 const OUTBOX: &str = ".maru/today/outbox";
+
+// Missing and default list names may refer to the same list.
+fn distinct_task_lists(a: Option<&str>, b: Option<&str>) -> bool {
+    let explicit = |s: &&str| !s.is_empty() && *s != "@default";
+    a.map(str::trim)
+        .filter(explicit)
+        .zip(b.map(str::trim).filter(explicit))
+        .is_some_and(|(a, b)| a != b)
+}
+
+fn task_note(raw: &str, path: &str) -> Result<Document> {
+    let doc = Document::parse(raw)
+        .with_context(|| format!("repair YAML frontmatter in {path:?} before replay"))?;
+    ensure!(
+        doc.field("<<").is_none(),
+        "cannot verify task links in {path:?}. Expand the YAML merge before replay"
+    );
+    for key in ["googleTaskId", "googleTaskListId"] {
+        ensure!(
+            doc.field(key).is_none_or(|v| v.is_string() || v.is_null()),
+            "invalid {key} in {path:?}. Restore a single ID before replay"
+        );
+    }
+    Ok(doc)
+}
 
 pub(crate) struct Record {
     path: PathBuf,
@@ -361,40 +386,68 @@ impl Workspace {
         })
     }
 
-    fn task_upsert(&self, data: &Value, result: Option<&str>, bind: bool) -> Result<()> {
-        let file = self.checked(data["taskPath"].as_str().unwrap())?;
-        let raw = fs::read_to_string(&file)
-            .context("cannot read task upsert note. Restore the fixture note before replay")?;
-        let mut doc = Document::parse(&raw).with_context(|| {
-            format!(
-                "repair YAML frontmatter in {} before replay",
-                data["taskPath"]
-            )
-        })?;
-        ensure!(
-            doc.field("<<").is_none(),
-            "cannot verify task links in {}. Expand the YAML merge before replay",
-            data["taskPath"]
-        );
-        self.ensure_unclaimed(&doc)?;
-        for key in ["googleTaskId", "googleTaskListId"] {
+    fn check_other_task_links(
+        &self,
+        path: &str,
+        id: &str,
+        recorded: Option<&str>,
+        current: Option<&str>,
+    ) -> Result<()> {
+        for other in all_note_paths(self)? {
+            if other == path {
+                continue;
+            }
+            let raw = fs::read_to_string(self.fixture_note(&other)?).with_context(|| {
+                format!(
+                    "cannot verify task links. Restore read access and UTF-8 encoding at {other:?}"
+                )
+            })?;
+            let doc = task_note(&raw, &other)?;
+            if text(&doc, "googleTaskId").as_deref() != Some(id) {
+                continue;
+            }
+            // Check the recorded list and any newer list the note will keep.
+            let other_list = text(&doc, "googleTaskListId");
             ensure!(
-                doc.field(key).is_none_or(|v| v.is_string() || v.is_null()),
-                "invalid {key}. Restore a single ID before replay"
+                distinct_task_lists(recorded, other_list.as_deref())
+                    && current
+                        .is_none_or(|list| distinct_task_lists(Some(list), other_list.as_deref())),
+                "task {id} is linked at {other:?}. Reconcile that link or restore the original note at {path:?} before replay"
             );
         }
+        Ok(())
+    }
+
+    fn task_upsert(&self, data: &Value, result: Option<&str>, bind: bool) -> Result<()> {
+        let path = data["taskPath"].as_str().unwrap();
+        let file = self.checked(path)?;
+        let raw = fs::read_to_string(&file)
+            .context("cannot read task upsert note. Restore the fixture note before replay")?;
+        let mut doc = task_note(&raw, path)?;
+        self.ensure_unclaimed(&doc)?;
         let expected = result.unwrap_or_else(|| data["googleTaskId"].as_str().unwrap());
         let current = text(&doc, "googleTaskId");
         ensure!(
             current.as_deref().is_none_or(|id| id == expected),
             "task relinked. Reconcile the existing googleTaskId with the outbox before retrying"
         );
+        // Preflight both receipt settlement and direct updates. A fresh insert
+        // acquires its ID only after the call and has no prior link to check.
+        let current_list = text(&doc, "googleTaskListId");
+        if !bind && current.is_none() && !expected.is_empty() {
+            self.check_other_task_links(
+                path,
+                expected,
+                data["googleTaskListId"].as_str(),
+                current_list.as_deref(),
+            )?;
+        }
         if bind {
             // The note may have acquired a newer list since the record was queued.
             if current.is_none() {
                 doc.patch("googleTaskId", Some(expected))?;
             }
-            if text(&doc, "googleTaskListId").is_none()
+            if current_list.is_none()
                 && let Some(list) = data["googleTaskListId"].as_str()
             {
                 doc.patch("googleTaskListId", Some(list))?;
@@ -477,15 +530,9 @@ impl Workspace {
             }
             let recorded = data["googleTaskListId"].as_str();
             if deleting {
-                // Missing and default list names may refer to the same list.
-                let explicit = |s: &&str| !s.is_empty() && *s != "@default";
                 let current = doc.field("googleTaskListId").and_then(|v| v.as_str());
                 ensure!(
-                    recorded
-                        .map(str::trim)
-                        .filter(explicit)
-                        .zip(current.map(str::trim).filter(explicit))
-                        .is_some_and(|(a, b)| a != b),
+                    distinct_task_lists(recorded, current),
                     "task is still linked at {path:?}. Reconcile the task and list links before deleting"
                 );
             } else if text(&doc, "googleTaskListId").as_deref() == recorded {
@@ -525,9 +572,6 @@ impl Workspace {
                 anyhow::bail!("{reason}");
             }
             let targets = ledger.validate_note(self, sim, data, receipt.as_deref())?;
-            if ledger.unbound(data) {
-                check_other_backrefs(self, note, data["googleTaskId"].as_str().unwrap())?;
-            }
             return Ok((receipt, targets));
         }
         if data["op"] == "upsert" {
