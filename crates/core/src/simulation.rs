@@ -207,8 +207,7 @@ impl Simulation {
             let mut original = record.clone();
             original["googleTaskId"] = json!("");
             ensure!(
-                record["op"] == "calendarUpsert"
-                    && expected == result_id(&original)
+                matches!(record["op"].as_str(), Some("upsert" | "calendarUpsert"))
                     && r["intent"] == intent(&original),
                 "outbox ID reused with different input. Restore the original fixture record"
             );

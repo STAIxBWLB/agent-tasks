@@ -1202,25 +1202,87 @@ fn a_saved_event_id_and_matching_event_map_never_replace_a_receipt() {
 
 #[test]
 fn persisted_id_with_a_verified_empty_id_receipt_settles_once() {
-    let tmp = pair();
+    for returned in [None, Some("calendar-returned-id")] {
+        replay_saved_insert("events", "calendarEventId", returned);
+    }
+}
+
+#[test]
+fn persisted_task_id_with_a_verified_empty_id_receipt_settles_once() {
+    for returned in [None, Some("task-returned-id")] {
+        replay_saved_insert("tasks", "googleTaskId", returned);
+    }
+}
+
+fn replay_saved_insert(collection: &str, link: &str, returned: Option<&str>) {
+    let tmp = fixture(&json!({"notes":{(ONE):TIMED}}));
     let root = tmp.path();
-    ok(root, PUBLISH);
+    if collection == "events" {
+        ok(root, PUBLISH);
+    } else {
+        let mut task = task_upsert("");
+        task["taskPath"] = json!(ONE);
+        save(root, &record_path("patch"), &task);
+    }
     let mut record = pending_for(root, ONE);
-    interrupt_one(root, &record);
     let id = record["id"].as_str().unwrap().to_owned();
-    let state = get(root, STATE);
-    record["googleTaskId"] = state["receipts"][&id]["result"].clone();
+    let file = record_path(&id);
+    assert_eq!(ok(root, DRAIN)["synced"], json!([id]));
+    let mut state = get(root, STATE);
+    assert_eq!(state["calls"].as_array().unwrap().len(), 1);
+    // Reconstruct the interval after saving the returned ID but before binding.
+    put(root, ONE, TIMED);
+    if collection == "events" {
+        fs::remove_file(root.join(LEDGER)).unwrap();
+    }
+    if let Some(remote) = returned {
+        let generated = state["receipts"][&id]["result"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        let objects = state[collection].as_object_mut().unwrap();
+        let object = objects.remove(&generated).unwrap();
+        objects.insert(remote.into(), object);
+        state["calls"][0]["id"] = json!(remote);
+        state["receipts"][&id]["result"] = json!(remote);
+        save(root, STATE, &state);
+    }
+    let remote = state["receipts"][&id]["result"].as_str().unwrap();
+    record["googleTaskId"] = json!(remote);
     record["status"] = json!("syncing");
     record["lastError"] =
         json!("provider_outcome_unknown: verify the external result before retry");
-    save(root, &record_path(&id), &record);
+    for (field, value, reason) in [
+        ("googleTaskId", "wrong-result", "invalid receipt ID"),
+        ("googleTaskListId", "changed-list", "different input"),
+        ("op", "delete", "different input"),
+    ] {
+        let mut mismatch = record.clone();
+        mismatch[field] = json!(value);
+        save(root, &file, &mismatch);
+        let before = snapshot(root);
+        held(root, &id, reason);
+        assert_eq!(snapshot(root), before);
+    }
+    save(root, &file, &record);
     refused(root, &["google", "retry", &id], "receipt");
-    assert_eq!(ok(root, DRAIN)["synced"].as_array().unwrap().len(), 2);
-    assert_eq!(
-        get(root, LEDGER)["events"][record["googleTaskId"].as_str().unwrap()]["relPath"],
-        ONE
-    );
-    converged(root, 2, 2);
+    assert_eq!(ok(root, DRAIN)["synced"], json!([id]));
+    let note = fs::read_to_string(root.join(ONE)).unwrap();
+    let doc = atask_frontmatter::Document::parse(&note).unwrap();
+    assert_eq!(doc.field(link).unwrap().as_str(), Some(remote));
+    assert_eq!(state[collection].as_object().unwrap().len(), 1);
+    assert!(state[collection][remote].is_object());
+    if collection == "events" {
+        assert_eq!(get(root, LEDGER)["events"][remote]["relPath"], ONE);
+        converged(root, 1, 1);
+    } else {
+        assert_eq!(
+            doc.field("googleTaskListId").unwrap().as_str(),
+            Some("resolved")
+        );
+        assert_eq!(ok(root, DRAIN)["synced"], json!([]));
+    }
+    assert_eq!(get(root, STATE), state);
 }
 
 #[test]
