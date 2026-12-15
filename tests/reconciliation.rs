@@ -1188,6 +1188,43 @@ fn only_a_confirmed_retry_can_patch_a_saved_event_without_a_receipt() {
 }
 
 #[test]
+fn clearing_only_the_event_id_keeps_a_writeback_retry_held() {
+    let tmp = fixture(&json!({"notes":{(ONE):TIMED}}));
+    let root = tmp.path();
+    ok(root, PUBLISH);
+    let mut record = pending_for(root, ONE);
+    let id = record["id"].as_str().unwrap().to_owned();
+    let file = record_path(&id);
+    record["status"] = json!("retryNeeded");
+    record["attempts"] = json!(1);
+    record["googleTaskId"] = json!("unowned");
+    record["lastError"] = json!("write_back_failed: interrupted binding");
+    record["nextRetryAt"] = json!("2000-01-01T00:00:00Z");
+    save(root, &file, &record);
+    let verify = "verify the provider has no event created for this note";
+    held(root, &id, verify);
+    refused(root, &["google", "retry", &id], verify);
+
+    record["googleTaskId"] = json!("");
+    save(root, &file, &record);
+    let before = snapshot(root);
+    held(root, &id, "uncertain");
+    refused(root, &["google", "retry", &id], "uncertain");
+    assert_eq!(snapshot(root), before);
+    assert_eq!(get(root, STATE)["calls"], json!([]));
+
+    // The fixture has never created an event. Model the verified manual repair.
+    record.as_object_mut().unwrap().remove("lastError");
+    save(root, &file, &record);
+    assert_eq!(ok(root, DRAIN)["synced"], json!([id]));
+    assert_eq!(
+        get(root, &file)["googleTaskId"],
+        format!("fake-{}", hash(&id))
+    );
+    converged(root, 1, 1);
+}
+
+#[test]
 fn persisted_id_with_a_verified_empty_id_receipt_settles_once() {
     for returned in [None, Some("calendar-returned-id")] {
         replay_saved_insert("events", "calendarEventId", returned);
@@ -2730,14 +2767,28 @@ fn recovery_case(row: [&str; 11]) {
                 "P34" => assert_prepared_hold(reason, "attempts is nonzero"),
                 _ => {}
             }
-            if matches!(case, "S04" | "S05" | "S31") {
+            if matches!(case, "S04" | "S31") {
                 assert!(
                     reason.contains("Confirm the event")
                         && reason.contains("link it")
-                        && reason.contains("clear the record's ID")
-                        && reason.contains("does not belong")
-                        && reason.contains("creates a new event")
+                        && reason.contains("Only clear the record's ID if the event does not belong to that note, because replay then creates a new event")
+                        && !reason.contains("write_back_failed:")
                         && reason.contains("google drain"),
+                    "{reason}"
+                );
+            }
+            if matches!(case, "S05" | "S36") {
+                assert!(
+                    reason.contains("link it")
+                        && reason.contains("does not belong")
+                        && reason
+                            .contains("verify the provider has no event created for this note")
+                        && reason.contains(
+                            "clear both the record's ID and the write_back_failed: marker"
+                        )
+                        && reason.contains("remove lastError")
+                        && reason.contains("run google drain again")
+                        && reason.contains("creates a new event"),
                     "{reason}"
                 );
             }

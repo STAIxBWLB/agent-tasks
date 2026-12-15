@@ -196,7 +196,7 @@ before the ledger is saved. Both windows must converge on the same ID.
 | S02 | calendarUpsert | syncing | - | - | U | timed, unlinked | held | 0 | same | Offline, legacy interruption |
 | S03 | calendarUpsert | authBlocked | - | - | U | timed, unlinked | held | 0 | same | Attempt, no release or receipt |
 | S04 | calendarUpsert | retryNeeded | - | - | U | timed, unlinked, no retry time | held | 0 | same | **Q1**, link U on the owner to reach S33 |
-| S05 | calendarUpsert | retryNeeded | writeback | - | U | timed, unlinked, due | held | 0 | same | **Q1**, link U on the owner to reach S13 |
+| S05 | calendarUpsert | retryNeeded | writeback | - | U | timed, unlinked, due | held | 0 | same | **Q1**, link U to reach S13. If U belongs elsewhere, verify the provider has no event for this note before clearing both the ID and marker |
 | S06 | calendarUpsert | syncing | unknown | - | U | timed, unlinked | held | 0 | same | Attempt, marker precedes dispatch |
 | S07 | calendarUpsert | authBlocked | unknown | - | U | timed, unlinked | held | 0 | same | Attempt, recovered unknown outcome |
 | S08 | calendarUpsert | authBlocked | commit | - | U | timed, unlinked | held | 0 | same | Attempt, successful exit with rejected local commit |
@@ -227,7 +227,7 @@ before the ledger is saved. Both windows must converge on the same ID.
 | S33 | calendarUpsert | retryNeeded | - | - | U | timed, linked U, no retry time | sent | 1 | bind U | Q1, one live owner confirms PATCH of U |
 | S34 | calendarUpsert | retryNeeded | - | - | U | timed, linked U, due | sent | 1 | bind U | Q1, one live owner confirms PATCH of U |
 | S35 | calendarUpsert | retryNeeded | - | - | U | timed, linked U, second ignored link | held | 0 | same | Q1, two owners |
-| S36 | calendarUpsert | retryNeeded | writeback | - | U | timed, linked U, conflicting event aliases, due | held | 0 | same | Q1, conflicting link |
+| S36 | calendarUpsert | retryNeeded | writeback | - | U | timed, linked U, conflicting event aliases, due | held | 0 | same | **Q1**, reconcile conflicting links. If U belongs elsewhere, verify the provider has no event for this note before clearing both the ID and marker |
 | S37 | calendarUpsert | retryNeeded | - | - | U | timed, linked U, foreign calendar | held | 0 | same | Q1, wrong destination |
 | S38 | calendarUpsert | retryNeeded | - | - | U | timed, linked U, cancelled | held | 0 | same | Q1, inactive owner |
 | S39 | calendarUpsert | retryNeeded | - | - | U | timed, linked U, unreadable ignored link | held | 0 | same | Q1, incomplete scan |
@@ -325,6 +325,7 @@ has changed. A cancelled note can be swept on the next sync after settlement.
 ## Reviewed decisions
 
 - **Q1. Unbound saved ID (S04, S05, S31).** Maru's crash test (`calendar_sync.rs:1237-1269`) expects a patch without either binding. Offline replay intentionally holds the record until ownership is confirmed. For `retryNeeded` with no receipt, no ledger entry and either no error or a write-back failure, confirm the event belongs to the note, set its `calendarEventId` and run `google drain`. One live, unambiguous link across both roots, including ignored notes, authorizes one PATCH of U when due or when no retry time is set. Drain saves the owner's current path in the record and binds U in the ledger before the PATCH. A known failure leaves that binding intact for retry. A conflicting or unreadable link, an invalid receipt or an unknown outcome keeps the hold. Only clear the record's ID if the event does not belong to that note. Replaying an empty ID creates a new event.
+  - With `write_back_failed:` (S05, S36), clearing the ID alone leaves an uncertain insert. Drain and retry both hold it. If the event belongs elsewhere, first verify the provider has no event created for this note. Then empty `googleTaskId`, remove the entire `lastError` field and run `google drain` again. The ordinary retry and ownership checks still apply.
 - **Q2. Missing original note (M09-M13, M21-M25).** Keep queued upserts held. Explicit retry can return an old upsert to ready with zero attempts and no error. Replacing it could create a second event. Only a proven unsent calendar delete can be superseded. P23 discards an uncommitted preparation before it enters ready.
 - **Q3. Moved owner (M27-M30, M53-M54, M57-M58).** Verify the original receipt before resolving the owner. Require an absent original path and one unambiguous live backref to the result ID across both note roots, including ignored files. Reject unreadable links, conflicting destinations and conflicting ledger owners. Preserve the original intent on restart, even if the ledger move already landed. The ledger follows the current path without any note edit or provider call. A matching title, payload or archive location alone cannot establish ownership.
 

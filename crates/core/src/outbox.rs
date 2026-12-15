@@ -16,7 +16,6 @@ use std::{collections::BTreeMap, fs, path::PathBuf};
 const OUTBOX: &str = ".maru/today/outbox";
 const FAILED: &str = "simulated failure. Run google retry with this id";
 const RELEASED_DELETE: &str = "previous outcome not recorded. Check the fixture before replay";
-const CONFIRM_EVENT: &str = "Confirm the event belongs to the note, then link it on exactly one live note with calendarEventId and run google drain again. Only clear the record's ID if the event does not belong to that note, because replay then creates a new event";
 
 // Missing and default list names may refer to the same list.
 fn distinct_task_lists(a: Option<&str>, b: Option<&str>) -> bool {
@@ -152,6 +151,17 @@ impl Record {
                     .is_some_and(|e| e.starts_with("write_back_failed:")))
     }
 
+    fn link_retry_guidance(&self) -> String {
+        let unowned = if self.data["lastError"].is_null() {
+            "Only clear the record's ID if the event does not belong to that note, because replay then creates a new event"
+        } else {
+            "If the event does not belong to that note, verify the provider has no event created for this note. Then clear both the record's ID and the write_back_failed: marker (empty googleTaskId and remove lastError) and run google drain again. Replay creates a new event"
+        };
+        format!(
+            "Confirm the event belongs to the note, then link it on exactly one live note with calendarEventId and run google drain again. {unowned}"
+        )
+    }
+
     // A verified receipt allows local settlement only. Explicit retry releases
     // an unmarked interruption after the operator has checked the fixture.
     pub fn check_replay(
@@ -189,7 +199,8 @@ impl Record {
         let error = r["lastError"].as_str().unwrap_or_default();
         if self.link_retry(sim, ledger) {
             bail!(
-                "saved event ID on {id} has no ledger entry or verified receipt. {CONFIRM_EVENT}"
+                "saved event ID on {id} has no ledger entry or verified receipt. {}",
+                self.link_retry_guidance()
             );
         }
         ensure!(
@@ -710,8 +721,13 @@ impl Workspace {
         let note = data["taskPath"].as_str().unwrap();
         if record.link_retry(sim, ledger) {
             self.fixture_note(note)?;
-            let owner = ledger.confirmed_owner(self, sim, data)
-                .with_context(|| format!("saved event ID on {} at {note:?} has no ledger entry or verified receipt. {CONFIRM_EVENT}", record.id()))?;
+            let owner = ledger.confirmed_owner(self, sim, data).with_context(|| {
+                format!(
+                    "saved event ID on {} at {note:?} has no ledger entry or verified receipt. {}",
+                    record.id(),
+                    record.link_retry_guidance()
+                )
+            })?;
             ensure!(
                 data["nextRetryAt"].is_null()
                     || data["nextRetryAt"]
