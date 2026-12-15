@@ -1022,3 +1022,83 @@ fn failures_identify_bad_values_and_recovery_steps() {
         assert_eq!(get(root, ACTIVE), raw);
     }
 }
+
+// Issue #12: a list or map googleTaskId is a link nobody can read. The note
+// still changes, nothing is queued, and the CLI says so. Missing, empty and
+// valid IDs keep today's records and provider calls, and stay silent.
+#[test]
+fn unreadable_google_task_id_warns_and_other_ids_keep_outbox_behavior() {
+    let cases = [
+        ("valid", Some("googleTaskId: g-1"), 1, false),
+        ("missing", None, 0, false),
+        ("empty", Some("googleTaskId: \"\""), 0, false),
+        ("list", Some("googleTaskId: [g-1, g-2]"), 0, true),
+        ("map", Some("googleTaskId: {id: g-1}"), 0, true),
+    ];
+    for (case, line, queued, warns) in cases {
+        let note = match line {
+            Some(line) => NOTE.replace("googleTaskId: g-1", line),
+            None => NOTE.replace("googleTaskId: g-1\n", ""),
+        };
+        let tmp = warning_fixture();
+        let root = tmp.path();
+        put(root, ACTIVE, &note);
+        let run = |op: &str, from: &str, to: &str, status: &str| {
+            let result = cli(
+                root,
+                &[
+                    op,
+                    from,
+                    "--expected-revision",
+                    &hash(&get(root, from)),
+                    "--day",
+                    "2026-07-21",
+                ],
+            )
+            .output()
+            .unwrap();
+            let stderr = String::from_utf8(result.stderr).unwrap();
+            assert!(result.status.success(), "{case} {op}: {stderr}");
+            let saved: Value = serde_json::from_slice(&result.stdout).unwrap();
+            assert_eq!(saved["path"], to, "{case} {op}");
+            assert_eq!(saved["status"], status, "{case} {op}");
+            assert_eq!(saved["revision"], hash(&get(root, to)), "{case} {op}");
+            if warns {
+                assert!(
+                    stderr.contains("googleTaskId")
+                        && stderr.contains("Restore a single ID or remove the field"),
+                    "{case} {op}: {stderr}"
+                );
+                for private in ["Ship", "Body", "task-1", "g-1", "g-2", "list-1", from, to] {
+                    assert!(!stderr.contains(private), "{case} {op}: {stderr}");
+                }
+            } else {
+                assert!(!stderr.contains("googleTaskId"), "{case} {op}: {stderr}");
+            }
+            let records = if root.join(OUTBOX).exists() {
+                outbox(root)
+            } else {
+                vec![]
+            };
+            assert_eq!(
+                records.iter().filter(|r| r["op"] == op).count(),
+                queued,
+                "{case} {op}"
+            );
+            ok(root, &["google", "drain"]);
+            let provider: Value = serde_json::from_str(&get(root, "atask-fixture.json")).unwrap();
+            assert_eq!(
+                provider["calls"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .filter(|call| call["op"] == op)
+                    .count(),
+                queued,
+                "{case} {op}"
+            );
+        };
+        run("complete", ACTIVE, ARCHIVE, "done");
+        run("reopen", ARCHIVE, ACTIVE, "active");
+    }
+}
