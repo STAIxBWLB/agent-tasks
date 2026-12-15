@@ -1060,7 +1060,11 @@ fn every_prepared_operation_is_held_even_after_a_move_or_a_local_delete() {
             );
         }
         held(root, "unconfirmed", "prepared");
-        refused(root, &["google", "retry", "unconfirmed"], "prepared");
+        refused(
+            root,
+            &["google", "retry", "unconfirmed"],
+            "run google drain instead",
+        );
         assert_eq!(snapshot(root), before);
         if op == "delete" {
             fs::remove_file(root.join(MOVED)).unwrap();
@@ -1150,7 +1154,7 @@ fn persisted_insert(root: &Path, status: &str) -> Value {
 }
 
 #[test]
-fn a_saved_event_id_and_matching_event_map_never_replace_a_receipt() {
+fn only_a_confirmed_retry_can_patch_a_saved_event_without_a_receipt() {
     for status in ["ready", "syncing", "retryNeeded", "authBlocked"] {
         let tmp = fixture(&json!({"notes":{(ONE):TIMED}}));
         let root = tmp.path();
@@ -1163,6 +1167,16 @@ fn a_saved_event_id_and_matching_event_map_never_replace_a_receipt() {
                     ONE,
                     &TIMED.replace("title:", "calendarEventId: desktop-event\ntitle:"),
                 );
+                if status == "retryNeeded" {
+                    let plan = preview_then_publish(root);
+                    assert_eq!(plan["counts"]["pending"], 1);
+                    let report = ok(root, DRAIN);
+                    assert_eq!(report["synced"], json!([id]), "{report}");
+                    assert_eq!(get(root, LEDGER)["events"]["desktop-event"]["relPath"], ONE);
+                    assert_eq!(get(root, STATE)["calls"][0]["id"], "desktop-event");
+                    converged(root, 1, 1);
+                    continue;
+                }
             }
             let before = snapshot(root);
             held(root, id, "receipt");
@@ -1171,6 +1185,43 @@ fn a_saved_event_id_and_matching_event_map_never_replace_a_receipt() {
             assert_eq!(get(root, STATE)["calls"], json!([]));
         }
     }
+}
+
+#[test]
+fn clearing_only_the_event_id_keeps_a_writeback_retry_held() {
+    let tmp = fixture(&json!({"notes":{(ONE):TIMED}}));
+    let root = tmp.path();
+    ok(root, PUBLISH);
+    let mut record = pending_for(root, ONE);
+    let id = record["id"].as_str().unwrap().to_owned();
+    let file = record_path(&id);
+    record["status"] = json!("retryNeeded");
+    record["attempts"] = json!(1);
+    record["googleTaskId"] = json!("unowned");
+    record["lastError"] = json!("write_back_failed: interrupted binding");
+    record["nextRetryAt"] = json!("2000-01-01T00:00:00Z");
+    save(root, &file, &record);
+    let verify = "verify the provider has no event created for this note";
+    held(root, &id, verify);
+    refused(root, &["google", "retry", &id], verify);
+
+    record["googleTaskId"] = json!("");
+    save(root, &file, &record);
+    let before = snapshot(root);
+    held(root, &id, "uncertain");
+    refused(root, &["google", "retry", &id], "uncertain");
+    assert_eq!(snapshot(root), before);
+    assert_eq!(get(root, STATE)["calls"], json!([]));
+
+    // The fixture has never created an event. Model the verified manual repair.
+    record.as_object_mut().unwrap().remove("lastError");
+    save(root, &file, &record);
+    assert_eq!(ok(root, DRAIN)["synced"], json!([id]));
+    assert_eq!(
+        get(root, &file)["googleTaskId"],
+        format!("fake-{}", hash(&id))
+    );
+    converged(root, 1, 1);
 }
 
 #[test]
@@ -1539,14 +1590,18 @@ fn interrupted_records_require_receipts_or_explicit_release() {
         (
             "ready",
             Some("provider_outcome_unknown: pending"),
-            "receipt",
+            "restore its receipt",
         ),
         (
             "retryNeeded",
             Some("provider_succeeded_local_commit_failed: interrupted"),
-            "receipt",
+            "restore its receipt",
         ),
-        ("syncing", Some("write_back_failed: interrupted"), "receipt"),
+        (
+            "syncing",
+            Some("write_back_failed: interrupted"),
+            "restore its receipt",
+        ),
     ] {
         let tmp = pair();
         let root = tmp.path();
@@ -1557,7 +1612,7 @@ fn interrupted_records_require_receipts_or_explicit_release() {
         held(root, "a", why);
         assert_eq!(get(root, STATE)["calls"], json!([]));
         if error.is_some() {
-            refused(root, &["google", "retry", "a"], "receipt");
+            refused(root, &["google", "retry", "a"], why);
         } else {
             ok(root, &["google", "retry", "a"]);
             assert_eq!(ok(root, DRAIN)["synced"], json!(["a"]));
@@ -1568,6 +1623,57 @@ fn interrupted_records_require_receipts_or_explicit_release() {
             assert_eq!(ok(root, DRAIN)["synced"], json!(["a"]));
             assert_eq!(get(root, STATE)["calls"].as_array().unwrap().len(), 1);
         }
+    }
+}
+
+#[test]
+fn unrecognized_errors_require_verification_before_manual_retry() {
+    for (status, error) in [
+        ("retryNeeded", "gws_spawn_failed: fixture detail"),
+        (
+            "retryNeeded",
+            "upsert_task_missing_recreating: fixture detail",
+        ),
+        ("retryNeeded", "429 fixture detail"),
+        ("authBlocked", "authentication required: fixture detail"),
+        ("syncing", "future_outcome: fixture detail"),
+        ("ready", "network unreachable: fixture detail"),
+    ] {
+        let tmp = fixture(&json!({"notes":{(ONE):TIMED}}));
+        let root = tmp.path();
+        let mut record = insert_record(true, "pending", ONE);
+        record["status"] = json!(status);
+        record["lastError"] = json!(error);
+        if status == "retryNeeded" {
+            record["nextRetryAt"] = json!("2000-01-01T00:00:00Z");
+        }
+        let file = record_path("pending");
+        save(root, &file, &record);
+        let before = snapshot(root);
+        let report = held(root, "pending", "unrecognized lastError");
+        let reason = report["held"]["pending"].as_str().unwrap();
+        assert!(
+            reason.contains("google status") && !reason.contains("fixture detail"),
+            "{reason}"
+        );
+        let next = if status == "ready" {
+            "Verify nothing was sent for this record, then clear lastError and run google drain"
+        } else {
+            "Verify nothing was sent for this record, then clear lastError and run google retry pending"
+        };
+        assert!(reason.contains(next), "{reason}");
+        refused(root, &["google", "retry", "pending"], next);
+        assert_eq!(snapshot(root), before);
+        assert_eq!(get(root, STATE)["calls"], json!([]));
+
+        // Model manual repair after checking the fixture's empty call log.
+        record.as_object_mut().unwrap().remove("lastError");
+        save(root, &file, &record);
+        if status != "ready" {
+            ok(root, &["google", "retry", "pending"]);
+        }
+        assert_eq!(ok(root, DRAIN)["synced"], json!(["pending"]));
+        converged(root, 1, 1);
     }
 }
 
@@ -2498,4 +2604,598 @@ fn linked_updates_allow_new_inserts_in_both_orders() {
             assert_eq!(state["calls"].as_array().unwrap().len(), 3);
         }
     }
+}
+
+// The table supplies the expected disposition, call delta and IDs. Construct
+// provider state independently of those outputs, including interrupted writes.
+#[test]
+fn recovery_matrix() {
+    let mut seen = std::collections::BTreeSet::new();
+    for line in include_str!("../docs/outbox-recovery.md").lines() {
+        let Some(body) = line.strip_prefix("| ").and_then(|s| s.strip_suffix(" |")) else {
+            continue;
+        };
+        if body.starts_with("Case |") || body.starts_with("--- |") {
+            continue;
+        }
+        let cols: [&str; 11] = body.split(" | ").collect::<Vec<_>>().try_into().unwrap();
+        assert!(seen.insert(cols[0]), "duplicate case {line}");
+        eprintln!("{line}");
+        recovery_case(cols);
+    }
+    assert_eq!(seen.len(), 191);
+}
+
+fn assert_prepared_hold(reason: &str, cause: &str) {
+    assert!(
+        reason.contains(cause)
+            && reason.contains("Reconcile the original note with the outbox")
+            && reason.contains("Reset attempts to 0 and clear")
+            && reason.contains("only after verifying the change was never sent")
+            && reason.contains("run google drain again")
+            && !reason.contains("instead of retry"),
+        "{reason}"
+    );
+}
+
+fn recovery_case(row: [&str; 11]) {
+    let [
+        case,
+        op,
+        status,
+        marker,
+        receipt,
+        key,
+        location,
+        result,
+        calls,
+        final_ids,
+        _,
+    ] = row;
+    let tmp = fixture(&json!({"notes":{}}));
+    let root = tmp.path();
+    let calendar = op.starts_with("calendar");
+    let deleting = matches!(op, "delete" | "calendarDelete");
+    let collection = if calendar { "events" } else { "tasks" };
+    let saved = if key == "-" { "" } else { key };
+    let generated = format!("fake-{}", hash(case));
+    let id = if saved.is_empty() {
+        generated.as_str()
+    } else {
+        saved
+    };
+    let mut r = match op {
+        "calendarDelete" => json!({"id":case,"taskPath":ONE,"calendarId":DEFAULT}),
+        "upsert" | "calendarUpsert" => insert_record(calendar, case, ONE),
+        _ => task_delete(case, saved),
+    };
+    r["op"] = json!(op);
+    r["status"] = json!(status);
+    r["googleTaskId"] = json!(saved);
+    r["attempts"] = json!(u32::from(
+        location.contains("attempts 1") || matches!(marker, "failure" | "writeback")
+    ));
+    if marker != "-" {
+        r["lastError"] = json!(match marker {
+            "unknown" => "provider_outcome_unknown: interrupted",
+            "commit" => "provider_succeeded_local_commit_failed: rejected",
+            "writeback" => "write_back_failed: interrupted",
+            "failure" => "simulated failure",
+            _ => panic!("unknown error marker {marker}"),
+        });
+    }
+    if location.ends_with(", due") {
+        r["nextRetryAt"] = json!("2000-01-01T00:00:00Z");
+    } else if location.contains("future retry") {
+        r["nextRetryAt"] = json!("2999-01-01T00:00:00Z");
+    }
+    let file = record_path(case);
+    save(root, &file, &r);
+    if op == "reopen" {
+        let mut previous = task_delete("prior", "T");
+        previous["op"] = json!("complete");
+        previous["status"] = json!("synced");
+        previous["createdAt"] = json!("2026-01-01T00:00:00Z");
+        previous["updatedAt"] = previous["createdAt"].clone();
+        save(root, &record_path("prior"), &previous);
+    }
+
+    let event = insert_record(true, case, ONE)["calendar"].clone();
+    let mut provider = get(root, STATE);
+    provider[collection] = json!({});
+    if (receipt != "-" || !saved.is_empty()) && !(deleting && receipt == "yes") {
+        provider[collection][id] = match op {
+            "calendarUpsert" | "calendarDelete" => event.clone(),
+            "complete" if receipt == "yes" => json!({"status":"completed"}),
+            "reopen" if receipt == "yes" => json!({"status":"needsAction"}),
+            "upsert" => r["payload"].clone(),
+            _ => json!({}),
+        };
+    }
+    if receipt != "-" {
+        let mut intent = json!([
+            case,
+            op,
+            ONE,
+            saved,
+            r["googleTaskListId"],
+            r["calendarId"],
+            r["calendar"],
+            r["payload"]
+        ]);
+        if matches!(op, "upsert" | "calendarUpsert") && matches!(key, "T" | "U") {
+            intent[3] = json!(""); // Original insert before the ID was persisted.
+        }
+        if matches!(case, "S22" | "M65") {
+            intent[2] = json!(MOVED);
+        }
+        let returned = if matches!(case, "A38" | "S21" | "S44") {
+            "wrong"
+        } else {
+            id
+        };
+        provider["receipts"][case] = json!({"intent":hash(&intent.to_string()),"result":returned});
+    }
+    save(root, STATE, &provider);
+    if key == "E" {
+        save(
+            root,
+            LEDGER,
+            &json!({"schema":1,"events":{"E":{
+                "relPath":ONE,"calendarId":DEFAULT,"payload":event
+            }}}),
+        );
+    }
+
+    if !location.contains("parent gone") {
+        fs::create_dir_all(root.join("tasks/active")).unwrap();
+    }
+    let note = if location.starts_with("completed") {
+        "tasks/archive/one.md"
+    } else if case == "S41" {
+        "calendar/current.md"
+    } else if case == "M66" {
+        "calendar/ignored.md"
+    } else if location.starts_with("moved") {
+        MOVED
+    } else {
+        ONE
+    };
+    if !matches!(
+        location.split(',').next().unwrap(),
+        "gone" | "missing" | "deleted"
+    ) {
+        if calendar {
+            calendar_case_note(root, case, note, location, key, id);
+        } else {
+            task_case_note(root, case, note, location);
+        }
+    }
+    if case == "P16" {
+        put(root, ".maruignore", MOVED);
+        put(root, MOVED, "---\ngoogleTaskId: [T]\n---\n");
+    }
+
+    let ws = Workspace::open_fixture(root).unwrap();
+    let before = snapshot(root);
+    if calendar {
+        let mut preview = serde_json::to_value(ws.calendar_sync(None, false).unwrap()).unwrap();
+        assert_eq!(snapshot(root), before);
+        preview["dryRun"] = json!(false);
+        assert_eq!(
+            serde_json::to_value(ws.calendar_sync(None, true).unwrap()).unwrap(),
+            preview
+        );
+        if result == "replaced" {
+            assert_eq!(preview["superseded"], json!([case]));
+            assert_eq!(get(root, LEDGER)["events"][id]["relPath"], note);
+        } else {
+            assert_eq!(preview["superseded"], json!([]));
+            assert_eq!(snapshot(root), before, "unexpected publication for {case}");
+            if final_ids.starts_with("move ") || (result == "sent" && key == "U") {
+                assert!(preview["held"][case].is_null(), "{preview}");
+            }
+        }
+    }
+    let report = serde_json::to_value(ws.drain().unwrap()).unwrap();
+    let state = get(root, STATE);
+    assert_eq!(
+        state["calls"].as_array().unwrap().len(),
+        calls.parse::<usize>().unwrap(),
+        "{report}"
+    );
+    if calls == "0" {
+        assert_eq!(state, provider);
+    } else {
+        assert_eq!(state["calls"][0]["id"], id);
+        assert_eq!(state["calls"][0]["op"], op);
+        assert_eq!(state["receipts"][case]["result"], id);
+    }
+    match result {
+        "held" => {
+            let reason = report["held"][case].as_str().unwrap();
+            assert!(reason.contains(". "), "{reason}");
+            match case {
+                "P25" => assert!(reason.contains("saved event ID"), "{reason}"),
+                "P32" | "P38" => assert_prepared_hold(reason, "a receipt exists"),
+                "P33" => assert_prepared_hold(reason, "lastError is set"),
+                "P34" => assert_prepared_hold(reason, "attempts is nonzero"),
+                _ => {}
+            }
+            if matches!(case, "S04" | "S31") {
+                assert!(
+                    reason.contains("Confirm the event")
+                        && reason.contains("link it")
+                        && reason.contains("Only clear the record's ID if the event does not belong to that note, because replay then creates a new event")
+                        && !reason.contains("write_back_failed:")
+                        && reason.contains("google drain"),
+                    "{reason}"
+                );
+            }
+            if matches!(case, "S05" | "S36") {
+                assert!(
+                    reason.contains("link it")
+                        && reason.contains("does not belong")
+                        && reason
+                            .contains("verify the provider has no event created for this note")
+                        && reason.contains(
+                            "clear both the record's ID and the write_back_failed: marker"
+                        )
+                        && reason.contains("remove lastError")
+                        && reason.contains("run google drain again")
+                        && reason.contains("creates a new event"),
+                    "{reason}"
+                );
+            }
+            assert_eq!(final_ids, "same");
+            assert_eq!(snapshot(root), before);
+        }
+        "replaced" => {
+            assert_eq!(final_ids, "keep E");
+            assert!(!root.join(&file).exists());
+            assert_eq!(report["synced"], json!([]));
+        }
+        "local" if final_ids == "discard" => {
+            assert_eq!(report["discarded"], json!([case]));
+            let mut expected = before.clone();
+            expected.remove(&root.join(&file));
+            assert_eq!(snapshot(root), expected);
+        }
+        "local" | "sent" => {
+            assert_eq!(report["synced"], json!([case]), "{report}");
+            let stored = get(root, &file);
+            assert_eq!(stored["status"], "synced");
+            assert_eq!(stored["googleTaskId"], id);
+            let queued_path = if key == "U" && result == "sent" {
+                note
+            } else {
+                ONE
+            };
+            assert_eq!(stored["taskPath"], queued_path);
+            let objects = state[collection].as_object().unwrap();
+            assert_eq!(objects.len(), usize::from(!deleting));
+            let link = if calendar {
+                "calendarEventId"
+            } else {
+                "googleTaskId"
+            };
+            let raw = fs::read_to_string(root.join(note)).unwrap_or_default();
+            let fields = atask_frontmatter::Document::parse(&raw).unwrap();
+            match final_ids {
+                "completed" | "needsAction" => {
+                    assert_eq!(objects[id]["status"], final_ids);
+                    assert_eq!(fields.field(link).unwrap(), id);
+                    assert_eq!(fields.field("googleTaskListId").unwrap(), "list");
+                }
+                "remove E" | "remove U" | "remove T" => {
+                    assert!(!objects.contains_key(id));
+                    assert!(fields.field(link).is_none() && fields.field("calendarId").is_none());
+                    if calendar {
+                        assert_eq!(get(root, LEDGER)["events"], json!({}));
+                    }
+                }
+                "move E" | "move N" | "move U" | "bind T" | "bind N" | "bind U" | "bind E" => {
+                    assert_eq!(
+                        final_ids.split_once(' ').unwrap().1,
+                        if key == "-" { "N" } else { key }
+                    );
+                    assert!(objects.contains_key(id));
+                    assert_eq!(fields.field(link).unwrap(), id);
+                    if calendar {
+                        let ledger = get(root, LEDGER);
+                        assert_eq!(ledger["events"].as_object().unwrap().len(), 1);
+                        let entry = &ledger["events"][id];
+                        assert_eq!(entry["relPath"], note);
+                        assert_eq!(entry["calendarId"], DEFAULT);
+                        assert_eq!(entry["payload"], r["calendar"]);
+                        if final_ids.starts_with("move ") {
+                            assert_eq!(
+                                fs::read(root.join(note)).unwrap(),
+                                before[&root.join(note)]
+                            );
+                            assert!(!root.join(ONE).exists());
+                        } else {
+                            assert_eq!(fields.field("calendarId").unwrap(), DEFAULT);
+                        }
+                    } else {
+                        assert_eq!(fields.field("googleTaskListId").unwrap(), "resolved");
+                    }
+                }
+                _ => panic!("unknown final IDs {final_ids}"),
+            }
+        }
+        _ => panic!("unknown outcome {result}"),
+    }
+    let after = snapshot(root);
+    let again = serde_json::to_value(ws.drain().unwrap()).unwrap();
+    assert_eq!(again["synced"], json!([]));
+    assert_eq!(again["discarded"], json!([]), "{case}");
+    assert_eq!(snapshot(root), after);
+}
+
+fn task_case_note(root: &Path, case: &str, note: &str, location: &str) {
+    let mut raw = String::from("---\ntaskId: task\n");
+    let status = match case {
+        "P01" | "A39" => "DoNe",
+        "P03" => "ACTIVE",
+        "P04" => "dOnE",
+        "P05" => "",
+        "P06" => "[active]",
+        "P07" | "P34" | "P40" | "A10" | "A18" | "A19" | "A38" => "done",
+        "A01" => "DONE",
+        "A02" => "open",
+        _ => "active",
+    };
+    if !status.is_empty() {
+        raw.push_str(&format!("status: {status}\n"));
+    }
+    if case == "P09" {
+        raw.push_str("googleTaskId: different\ngoogleTaskListId: list\n");
+    } else if case == "A09" {
+        put(
+            root,
+            TWO,
+            "---\ngoogleTaskId: T\ngoogleTaskListId: resolved\n---\n",
+        );
+    } else if !location.contains("unlinked") {
+        let list = if location.contains("default list") {
+            "@default"
+        } else if location.contains("linked T") {
+            "resolved"
+        } else {
+            "list"
+        };
+        raw.push_str(&format!("googleTaskId: T\ngoogleTaskListId: '{list}'\n"));
+    }
+    raw.push_str("---\n");
+    put(root, note, &raw);
+    if location.contains("claim") && !location.contains("unclaimed") {
+        let lifecycle = if location.contains("released") {
+            "released"
+        } else {
+            "active"
+        };
+        save(
+            root,
+            ".maru/task-execution/task.json",
+            &json!({"lifecycle":lifecycle,"taskPath":note}),
+        );
+    }
+}
+
+fn calendar_case_note(root: &Path, case: &str, note: &str, location: &str, key: &str, id: &str) {
+    let mut raw = String::from("---\ntitle: Initial\n");
+    if !matches!(case, "P27" | "M67") {
+        let hour = if case == "M08" { "11" } else { "10" };
+        raw.push_str(&format!("calendarStart: '2026-07-21T{hour}:00:00Z'\n"));
+    }
+    if location.starts_with("completed") || location.contains("DoNe") {
+        raw.push_str("status: DoNe\n");
+    } else if case == "P26" {
+        raw.push_str("status: CaNcElLeD\n");
+    } else if location.contains("cancelled") {
+        raw.push_str("status: cancelled\n");
+    }
+    if case == "S24" {
+        raw.push_str("calendarEventId: different\n");
+    } else if key == "E"
+        || location.contains("linked U")
+        || location.contains("linked N")
+        || matches!(case, "M59" | "M61" | "M64")
+    {
+        raw.push_str(&format!("calendarEventId: {id}\n"));
+    }
+    if matches!(case, "M61" | "S36") {
+        raw.push_str("calendar_event_id: different\n");
+    }
+    if matches!(case, "M62" | "S37") {
+        raw.push_str("calendarId: other\n");
+    }
+    if case == "S41" {
+        raw.push_str(&format!("calendarId: {DEFAULT}\n"));
+    }
+    raw.push_str("---\n");
+    put(root, note, &raw);
+    match case {
+        "A32" | "M61" | "M66" | "S36" | "S40" => put(root, ".maruignore", note),
+        "S23" => put(
+            root,
+            MOVED,
+            &TIMED.replace("title:", "calendarEventId: U\ntitle:"),
+        ),
+        "M59" | "S35" => {
+            put(root, ".maruignore", "calendar/second.md");
+            put(root, "calendar/second.md", &raw);
+        }
+        "M60" => put(root, ONE, "---\ntitle: Replacement\n---\n"),
+        "M64" | "S39" => {
+            put(root, ".maruignore", "calendar/broken.md");
+            put(
+                root,
+                "calendar/broken.md",
+                "---\ncalendarEventId: [N]\n---\n",
+            );
+        }
+        _ => {}
+    }
+}
+
+#[test]
+fn missing_note_does_not_mask_conflicting_preparation_evidence() {
+    let tmp = fixture(&json!({"notes":{}}));
+    let root = tmp.path();
+    fs::create_dir_all(root.join("tasks/active")).unwrap();
+    let mut record = insert_record(true, "pending", ONE);
+    record["status"] = json!("prepared");
+    record["attempts"] = json!(1);
+    record["lastError"] = json!("provider_outcome_unknown: interrupted");
+    record["nextRetryAt"] = json!("2000-01-01T00:00:00Z");
+    save(root, &record_path("pending"), &record);
+    let before = snapshot(root);
+    let plan = preview_then_publish(root);
+    let report = held(root, "pending", "prepared");
+    assert_eq!(plan["held"]["pending"], report["held"]["pending"]);
+    let reason = report["held"]["pending"].as_str().unwrap();
+    for cause in [
+        "attempts is nonzero",
+        "lastError is set",
+        "nextRetryAt is set",
+    ] {
+        assert_prepared_hold(reason, cause);
+    }
+    assert_eq!(snapshot(root), before);
+}
+
+#[test]
+fn unlisted_recovery_states_stay_held_without_releasing_new_inserts() {
+    for (status, field, value, cause) in [
+        (
+            "prepared",
+            "nextRetryAt",
+            json!("2000-01-01T00:00:00Z"),
+            "prepared",
+        ),
+        ("prepared", "attempts", json!("0"), "prepared"),
+        (
+            "ready",
+            "lastError",
+            json!({"detail":"interrupted"}),
+            "uncertain",
+        ),
+        (
+            "retryNeeded",
+            "lastError",
+            json!("future_outcome: unknown"),
+            "uncertain",
+        ),
+    ] {
+        let tmp = pair();
+        let root = tmp.path();
+        let mut record = insert_record(true, "pending", ONE);
+        record["status"] = json!(status);
+        if status == "retryNeeded" {
+            record["nextRetryAt"] = json!("2000-01-01T00:00:00Z");
+        }
+        record[field] = value;
+        save(root, &record_path("pending"), &record);
+        save(
+            root,
+            &record_path("second"),
+            &insert_record(true, "second", TWO),
+        );
+        let before = snapshot(root);
+        let plan = preview_then_publish(root);
+        let report = held(root, "pending", cause);
+        for result in [plan, report] {
+            let reason = result["held"]["pending"].as_str().unwrap();
+            match field {
+                "nextRetryAt" => assert_prepared_hold(reason, "nextRetryAt is set"),
+                "attempts" => assert_prepared_hold(reason, "attempts is missing or invalid"),
+                _ => {}
+            }
+            assert!(
+                reason.contains(cause) && reason.contains("google drain"),
+                "{reason}"
+            );
+        }
+        assert_eq!(snapshot(root), before);
+        refused(root, &["google", "retry", "pending"], cause);
+    }
+}
+
+#[test]
+fn receipt_move_survives_interruption_after_ledger_save_in_either_order() {
+    for (first, other) in [("aa", "zz"), ("zz", "aa")] {
+        let tmp = pair();
+        let root = tmp.path();
+        let mut pending = insert_record(true, first, ONE);
+        pending["status"] = json!("prepared");
+        save(root, &record_path(first), &pending);
+        assert_eq!(ok(root, DRAIN)["synced"], json!([first]));
+        let state = get(root, STATE);
+        let id = state["receipts"][first]["result"].as_str().unwrap();
+        let note = format!(
+            "---\ntitle: Edited\ncalendar_event_id: {id}\ncalendarStart: '2026-07-21T10:00:00Z'\n---\nbody\n"
+        );
+        fs::remove_file(root.join(ONE)).unwrap();
+        put(root, MOVED, &note);
+        pending["status"] = json!("ready");
+        let mut ledger = get(root, LEDGER);
+        ledger["events"][id]["relPath"] = json!(MOVED);
+        save(root, LEDGER, &ledger);
+        save(root, &record_path(first), &pending);
+        save(root, &record_path(other), &insert_record(true, other, TWO));
+        let report = ok(root, DRAIN);
+        assert_eq!(report["synced"], json!([first, other]));
+        assert_eq!(fs::read_to_string(root.join(MOVED)).unwrap(), note);
+        let after = get(root, STATE);
+        assert_eq!(after["calls"].as_array().unwrap().len(), 2);
+        assert_eq!(after["calls"][1]["record"], other);
+        assert_eq!(after["events"].as_object().unwrap().len(), 2);
+        assert_eq!(after["events"][id], state["events"][id]);
+        assert_eq!(after["receipts"][first], state["receipts"][first]);
+        assert_eq!(
+            get(root, LEDGER)["events"][id]["payload"],
+            pending["calendar"]
+        );
+        let next = ok(root, PREVIEW);
+        assert_eq!(
+            next["actions"],
+            json!([{"relPath":MOVED,"action":"patch","eventId":id}])
+        );
+        assert_eq!(ok(root, DRAIN)["synced"], json!([]));
+        assert_eq!(get(root, STATE), after);
+    }
+}
+
+#[test]
+fn confirmed_patch_keeps_its_owner_after_a_known_failure() {
+    let tmp = fixture(&json!({"notes":{(ONE):TIMED}}));
+    let root = tmp.path();
+    let record = persisted_insert(root, "retryNeeded");
+    let id = record["id"].as_str().unwrap();
+    let event = "desktop-event";
+    fs::remove_file(root.join(ONE)).unwrap();
+    put(
+        root,
+        MOVED,
+        &TIMED.replace("title:", "calendarEventId: desktop-event\ntitle:"),
+    );
+    let mut state = get(root, STATE);
+    state["failOnce"] = json!([id]);
+    state["events"][event]["summary"] = json!("Before patch");
+    save(root, STATE, &state);
+    assert_eq!(ok(root, DRAIN)["failed"], json!([id]));
+    assert_eq!(get(root, LEDGER)["events"][event]["relPath"], MOVED);
+    assert_eq!(get(root, STATE)["events"], state["events"]);
+    assert_eq!(get(root, &record_path(id))["taskPath"], MOVED);
+    ok(root, &["google", "retry", id]);
+    assert_eq!(ok(root, DRAIN)["synced"], json!([id]));
+    let after = get(root, STATE);
+    assert_eq!(after["events"][event], record["calendar"]);
+    for call in after["calls"].as_array().unwrap() {
+        assert_eq!(call["id"], event);
+        assert_eq!(call["op"], "calendarUpsert");
+    }
+    converged(root, 2, 1);
 }
