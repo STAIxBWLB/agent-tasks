@@ -26,3 +26,7 @@ This project runs agent-hub: other coding agents and the hub console user reach 
 - When your change alters one of those, update the owning spec in the same change. Never edit `verified-against`; a person stamps it.
 - For a move, rename or refactor that preserves those rules, leave the spec as written. For public work with specs review enabled, pass `spec_ack: [{id, reason}]` to `hub_task_done` for each unchanged covering spec at the submitted head, with its id and a public reason such as "moves only, with the same boundaries and contracts", to avoid a roadmap drift report. After filing, add a missed acknowledgement with `hub_spec_ack {id, head, spec_ack}` at the filed head.
 <!-- AGENT_HUB_SPECS:END -->
+
+## Outbox recovery
+
+- When changing replay holds, test the suggested commands in `tests/reconciliation.rs` for a known outcome marker and for an unrecognized `lastError` when nothing was sent. An unsent write has no receipt to restore.

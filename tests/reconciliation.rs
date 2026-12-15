@@ -1590,14 +1590,18 @@ fn interrupted_records_require_receipts_or_explicit_release() {
         (
             "ready",
             Some("provider_outcome_unknown: pending"),
-            "receipt",
+            "restore its receipt",
         ),
         (
             "retryNeeded",
             Some("provider_succeeded_local_commit_failed: interrupted"),
-            "receipt",
+            "restore its receipt",
         ),
-        ("syncing", Some("write_back_failed: interrupted"), "receipt"),
+        (
+            "syncing",
+            Some("write_back_failed: interrupted"),
+            "restore its receipt",
+        ),
     ] {
         let tmp = pair();
         let root = tmp.path();
@@ -1608,7 +1612,7 @@ fn interrupted_records_require_receipts_or_explicit_release() {
         held(root, "a", why);
         assert_eq!(get(root, STATE)["calls"], json!([]));
         if error.is_some() {
-            refused(root, &["google", "retry", "a"], "receipt");
+            refused(root, &["google", "retry", "a"], why);
         } else {
             ok(root, &["google", "retry", "a"]);
             assert_eq!(ok(root, DRAIN)["synced"], json!(["a"]));
@@ -1619,6 +1623,57 @@ fn interrupted_records_require_receipts_or_explicit_release() {
             assert_eq!(ok(root, DRAIN)["synced"], json!(["a"]));
             assert_eq!(get(root, STATE)["calls"].as_array().unwrap().len(), 1);
         }
+    }
+}
+
+#[test]
+fn unrecognized_errors_require_verification_before_manual_retry() {
+    for (status, error) in [
+        ("retryNeeded", "gws_spawn_failed: fixture detail"),
+        (
+            "retryNeeded",
+            "upsert_task_missing_recreating: fixture detail",
+        ),
+        ("retryNeeded", "429 fixture detail"),
+        ("authBlocked", "authentication required: fixture detail"),
+        ("syncing", "future_outcome: fixture detail"),
+        ("ready", "network unreachable: fixture detail"),
+    ] {
+        let tmp = fixture(&json!({"notes":{(ONE):TIMED}}));
+        let root = tmp.path();
+        let mut record = insert_record(true, "pending", ONE);
+        record["status"] = json!(status);
+        record["lastError"] = json!(error);
+        if status == "retryNeeded" {
+            record["nextRetryAt"] = json!("2000-01-01T00:00:00Z");
+        }
+        let file = record_path("pending");
+        save(root, &file, &record);
+        let before = snapshot(root);
+        let report = held(root, "pending", "unrecognized lastError");
+        let reason = report["held"]["pending"].as_str().unwrap();
+        assert!(
+            reason.contains("google status") && !reason.contains("fixture detail"),
+            "{reason}"
+        );
+        let next = if status == "ready" {
+            "Verify nothing was sent for this record, then clear lastError and run google drain"
+        } else {
+            "Verify nothing was sent for this record, then clear lastError and run google retry pending"
+        };
+        assert!(reason.contains(next), "{reason}");
+        refused(root, &["google", "retry", "pending"], next);
+        assert_eq!(snapshot(root), before);
+        assert_eq!(get(root, STATE)["calls"], json!([]));
+
+        // Model manual repair after checking the fixture's empty call log.
+        record.as_object_mut().unwrap().remove("lastError");
+        save(root, &file, &record);
+        if status != "ready" {
+            ok(root, &["google", "retry", "pending"]);
+        }
+        assert_eq!(ok(root, DRAIN)["synced"], json!(["pending"]));
+        converged(root, 1, 1);
     }
 }
 

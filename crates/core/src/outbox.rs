@@ -208,10 +208,26 @@ impl Record {
                 self.link_retry_guidance()
             );
         }
-        ensure!(
-            !self.uncertain(),
-            "uncertain or interrupted record {id} has no matching receipt. Reconcile the original fixture and restore its receipt before running google drain"
-        );
+        if self.uncertain() {
+            if error.starts_with("provider_outcome_unknown:")
+                || error.starts_with("provider_succeeded_local_commit_failed:")
+                || error.starts_with("write_back_failed:")
+            {
+                bail!(
+                    "uncertain or interrupted record {id} has no matching receipt. Reconcile the original fixture and restore its receipt before running google drain"
+                );
+            }
+            // Provider output can contain private details. Point to the field
+            // on the record instead of copying it into other inserts' holds.
+            let next = if status == "ready" {
+                "google drain".to_owned()
+            } else {
+                format!("google retry {id}, then google drain")
+            };
+            bail!(
+                "record {id} has an unrecognized lastError and an uncertain outcome. Inspect it with google status. Verify nothing was sent for this record, then clear lastError and run {next}. If you cannot verify that, keep the record held"
+            );
+        }
         ensure!(
             !ledger.unbound(r),
             "saved event ID on {id} has no matching receipt. Reconcile the event and restore its fixture receipt before running google drain"

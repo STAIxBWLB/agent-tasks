@@ -67,6 +67,25 @@ following checks on **every** path, including retries and replacements.
 - Require a complete deletion scan and the old parent directory, even when empty. Any matching task link or live default event link vetoes deletion, including an ignored note. Missing folders, read errors and invalid links cannot prove absence. No foreign or read-only event is a write target.
 - Keep #4's insert block for unresolved inserts of the same kind in either record order. This includes saved task IDs without a live link, calendar upserts with U in every unsynced state, empty-ID interrupted or uncertain inserts, unsettled insert receipts and missing calendar insert notes. Hold duplicate inserts for one note. Continue independent patches, deletes and the other kind. Recheck evidence before a call.
 
+### Failures with no provider effect
+
+The allowlist in [`Record::uncertain`](../crates/core/src/outbox.rs)
+matches the fake provider's `failOnce` outcome and the three
+legacy fixture strings listed under `failure` above. [`Simulation::call`](../crates/core/src/simulation.rs)
+consumes `failOnce` and returns before changing any task or event
+(`simulation.rs:222-235`). Drain records `FAILED` on that path.
+`RELEASED_DELETE` records an explicit calendar delete retry, a separate
+case that still requires the deletion checks.
+
+Maru `6c66d26` has no equivalent allowlist of persisted errors proving
+that nothing was sent. These branches in `src-tauri/src/today_outbox.rs`
+explain the limits of the offline rule.
+
+- `565-581,1272-1274`. A missing CLI stops drain before dispatch. This error never reaches the record's `lastError` field.
+- `983-987,1174-1181`. `gws_spawn_failed:` covers any error from `Command::output()`. The marker alone cannot distinguish failure to start from failure to collect the result.
+- `807-825,1098-1108,1165-1172`. Auth failures and other nonzero exits store subprocess output. Auth detection uses substring matches (`gmail_gws.rs:495-509`). Free text such as a rate limit does not establish whether a write took effect.
+- `789-794,1108-1164,1825-1860`. Maru can clear a stale ID after a terminal patch failure and record `upsert_task_missing_recreating:`. Other terminal failures can retire the record or require local write-back. These paths establish no general permission to insert again offline.
+
 ## Prepared records
 
 These are clean preparations (zero attempts, no error, no receipt, no retry
@@ -344,7 +363,8 @@ byte in `held`, make **zero** calls and change no IDs. Identify the record,
 the failing evidence and a concrete next step. Never remove a marker or
 turn a hold into a fresh insert during retry.
 
-- For unknown outcomes or a conflicting receipt, verify the fixture result and restore the matching receipt before `google drain`. Never advise resending an uncertain write.
+- For the `unknown`, `commit` and `writeback` markers or a conflicting receipt, verify the fixture result and restore the matching receipt before `google drain`, subject to the reviewed Q1 exception above.
+- For an unrecognized `lastError`, inspect the record with `google status`. Keep it held unless you can verify nothing was sent for that record. After verification, clear `lastError`, run `google retry ID` and then `google drain`. If the record is already `ready`, go directly to `google drain` after clearing the error. All ownership and note checks still apply.
 - For a missing write-back target, restore the original note and links, then run `google drain` before moving it again. For a missing deletion parent, restore the folder or create it empty only after confirming intentional removal.
 - For a live or ambiguous link, name the conflicting path and reconcile its task/list or event link. For an unreadable link, name the note to repair. For a claim, finish in Maru.
 - For a contradictory preparation (P32-P34, P38), `google drain` names each conflicting field or receipt. Reconcile the original note with the outbox and fixture result. Only after verifying the change was never sent may you reset `attempts` to zero and clear an erroneous `lastError`, `nextRetryAt` or receipt. Then run `google drain` again. `google retry` refuses prepared records and directs you to `google drain`.

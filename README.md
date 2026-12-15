@@ -98,6 +98,7 @@ target/debug/atask --workspace "$fixture" calendar sync --dry-run
 - A verified receipt lets drain finish local changes without another call. If the original path is absent, one live timed note linking that event under `tasks/` or `calendar/` (including ignored notes) lets drain move the ledger binding without editing any note. Duplicate, conflicting or unreadable links block recovery. A completed timed note is live unless cancelled.
 - If a `retryNeeded` upsert has a saved event ID outside the ledger, no receipt and either no error or a `write_back_failed:` error, confirm ownership. Link the event on exactly one live note with `calendarEventId` and run `google drain`. Once due, or with no retry time, drain binds the ledger to the current note and updates that same event once.
 - **Clear the record's ID only if the event does not belong to the note.** Replaying an empty ID creates a new event. With `write_back_failed:`, clearing the ID alone leaves the record held. First verify the provider has no event created for this note. Then empty `googleTaskId`, remove `lastError` and run `google drain` again. For uncertain outcomes, restore the matching fixture receipt before draining.
+- For an unrecognized `lastError`, inspect `google status`. Keep the record held until you can verify that nothing was sent. Only then clear `lastError`, run `google retry ID` and run `google drain`. Skip the retry command for a record already in `ready`.
 - To simulate a known failure, put a ready ID in the fixture's `failOnce` array. Inspect `google status`, run `google retry ID`, then `google drain`. For `authBlocked` or unmarked `syncing` records without receipts, first verify that no effect occurred. Retry can release an interrupted insert with no ID. For an interrupted task with an unlinked saved ID, restore the matching receipt and drain, or restore the note link before retrying. Retry refuses prepared records, uncertain outcomes and records with receipts.
 - The [schedule example](examples/calendar-preview.disabled.yaml) is disabled and has no installer. Any future live run needs separate authorization and human review of the initial plan. Scheduling must wait for verification of the first run and its replay.
 
@@ -110,3 +111,11 @@ cargo test --workspace --locked -- --test-threads=2
 ```
 
 See [synthetic fixture sources](tests/README.md). Full-corpus validation requires an authorized isolated copy before migration.
+
+## AGENTS.md background
+
+See [AGENTS.md](AGENTS.md) for the development instructions.
+
+### Change history
+
+- 2026-12-16. A replay refusal asked for a receipt even when no write was sent. The outbox regression test now checks the recovery command for that case alongside receipt-based recovery.
