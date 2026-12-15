@@ -1060,7 +1060,11 @@ fn every_prepared_operation_is_held_even_after_a_move_or_a_local_delete() {
             );
         }
         held(root, "unconfirmed", "prepared");
-        refused(root, &["google", "retry", "unconfirmed"], "prepared");
+        refused(
+            root,
+            &["google", "retry", "unconfirmed"],
+            "run google drain instead",
+        );
         assert_eq!(snapshot(root), before);
         if op == "delete" {
             fs::remove_file(root.join(MOVED)).unwrap();
@@ -2530,6 +2534,18 @@ fn recovery_matrix() {
     assert_eq!(seen.len(), 191);
 }
 
+fn assert_prepared_hold(reason: &str, cause: &str) {
+    assert!(
+        reason.contains(cause)
+            && reason.contains("Reconcile the original note with the outbox")
+            && reason.contains("Reset attempts to 0 and clear")
+            && reason.contains("only after verifying the change was never sent")
+            && reason.contains("run google drain again")
+            && !reason.contains("instead of retry"),
+        "{reason}"
+    );
+}
+
 fn recovery_case(row: [&str; 11]) {
     let [
         case,
@@ -2707,6 +2723,13 @@ fn recovery_case(row: [&str; 11]) {
         "held" => {
             let reason = report["held"][case].as_str().unwrap();
             assert!(reason.contains(". "), "{reason}");
+            match case {
+                "P25" => assert!(reason.contains("saved event ID"), "{reason}"),
+                "P32" | "P38" => assert_prepared_hold(reason, "a receipt exists"),
+                "P33" => assert_prepared_hold(reason, "lastError is set"),
+                "P34" => assert_prepared_hold(reason, "attempts is nonzero"),
+                _ => {}
+            }
             if matches!(case, "S04" | "S05" | "S31") {
                 assert!(
                     reason.contains("Confirm the event")
@@ -2911,6 +2934,32 @@ fn calendar_case_note(root: &Path, case: &str, note: &str, location: &str, key: 
 }
 
 #[test]
+fn missing_note_does_not_mask_conflicting_preparation_evidence() {
+    let tmp = fixture(&json!({"notes":{}}));
+    let root = tmp.path();
+    fs::create_dir_all(root.join("tasks/active")).unwrap();
+    let mut record = insert_record(true, "pending", ONE);
+    record["status"] = json!("prepared");
+    record["attempts"] = json!(1);
+    record["lastError"] = json!("provider_outcome_unknown: interrupted");
+    record["nextRetryAt"] = json!("2000-01-01T00:00:00Z");
+    save(root, &record_path("pending"), &record);
+    let before = snapshot(root);
+    let plan = preview_then_publish(root);
+    let report = held(root, "pending", "prepared");
+    assert_eq!(plan["held"]["pending"], report["held"]["pending"]);
+    let reason = report["held"]["pending"].as_str().unwrap();
+    for cause in [
+        "attempts is nonzero",
+        "lastError is set",
+        "nextRetryAt is set",
+    ] {
+        assert_prepared_hold(reason, cause);
+    }
+    assert_eq!(snapshot(root), before);
+}
+
+#[test]
 fn unlisted_recovery_states_stay_held_without_releasing_new_inserts() {
     for (status, field, value, cause) in [
         (
@@ -2952,6 +3001,11 @@ fn unlisted_recovery_states_stay_held_without_releasing_new_inserts() {
         let report = held(root, "pending", cause);
         for result in [plan, report] {
             let reason = result["held"]["pending"].as_str().unwrap();
+            match field {
+                "nextRetryAt" => assert_prepared_hold(reason, "nextRetryAt is set"),
+                "attempts" => assert_prepared_hold(reason, "attempts is missing or invalid"),
+                _ => {}
+            }
             assert!(
                 reason.contains(cause) && reason.contains("google drain"),
                 "{reason}"

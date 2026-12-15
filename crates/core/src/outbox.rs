@@ -96,7 +96,7 @@ impl Record {
             return r["status"] == "syncing"
                 || self.uncertain()
                 || sim.has_receipt(self.id())
-                || (r["status"] == "prepared" && !self.pristine(sim));
+                || (r["status"] == "prepared" && !self.preparation_conflicts(sim).is_empty());
         }
         ledger.unbound(r)
             || (r["op"] == "upsert" && !ws.task_linked(r["googleTaskId"].as_str().unwrap()))
@@ -116,15 +116,27 @@ impl Record {
 
     pub fn never_sent(&self, sim: &Simulation) -> bool {
         let r = &self.data;
-        r["status"] == "ready" && self.pristine(sim)
+        r["status"] == "ready" && self.preparation_conflicts(sim).is_empty()
     }
 
-    fn pristine(&self, sim: &Simulation) -> bool {
+    fn preparation_conflicts(&self, sim: &Simulation) -> Vec<&'static str> {
         let r = &self.data;
-        r["attempts"] == 0
-            && r["lastError"].is_null()
-            && r["nextRetryAt"].is_null()
-            && !sim.has_receipt(self.id())
+        let mut conflicts = Vec::new();
+        match r["attempts"].as_u64() {
+            Some(0) => {}
+            Some(_) => conflicts.push("attempts is nonzero"),
+            None => conflicts.push("attempts is missing or invalid"),
+        }
+        if !r["lastError"].is_null() {
+            conflicts.push("lastError is set");
+        }
+        if !r["nextRetryAt"].is_null() {
+            conflicts.push("nextRetryAt is set");
+        }
+        if sim.has_receipt(self.id()) {
+            conflicts.push("a receipt exists");
+        }
+        conflicts
     }
 
     // Only Q1 permits a live link to authorize a PATCH without a receipt.
@@ -151,10 +163,18 @@ impl Record {
         let r = &self.data;
         let id = self.id();
         let status = r["status"].as_str().unwrap();
-        ensure!(
-            status != "prepared" || (!retry && self.pristine(sim)),
-            "prepared record {id} requires zero attempts and no error, retry time or receipt. Check the original note and outbox, then run google drain instead of retry"
-        );
+        if status == "prepared" {
+            ensure!(
+                !retry,
+                "prepared record {id} cannot be retried. Check the original note and outbox, then run google drain instead"
+            );
+            let conflicts = self.preparation_conflicts(sim);
+            ensure!(
+                conflicts.is_empty(),
+                "prepared record {id} has conflicting evidence ({}). Reconcile the original note with the outbox. Reset attempts to 0 and clear any error, retry time or receipt only after verifying the change was never sent. Then run google drain again",
+                conflicts.join(", ")
+            );
+        }
         ensure!(
             status != "synced",
             "record {id} already synced. Inspect google status"
@@ -269,12 +289,14 @@ impl Holds {
                 holds.block_kind(record, &reason);
                 continue;
             }
-            let missing = record.missing_calendar_note(ws);
-            if missing.is_some()
-                && r["status"] == "prepared"
-                && matches!(ws.preflight(sim, ledger, record), Ok(Replay::Discard))
-            {
-                continue;
+            let mut missing = record.missing_calendar_note(ws);
+            if missing.is_some() && r["status"] == "prepared" {
+                // A missing path must not hide a contradictory preparation.
+                match ws.preflight(sim, ledger, record) {
+                    Ok(Replay::Discard) => continue,
+                    Err(error) => missing = Some(format!("{error:#}")),
+                    Ok(_) => {}
+                }
             }
             if let Some(reason) = &missing {
                 holds.reasons.insert(id.into(), reason.clone());

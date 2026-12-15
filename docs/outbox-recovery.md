@@ -113,13 +113,13 @@ earlier synced completion. A matching link elsewhere vetoes task deletion.
 | P29 | calendarDelete | prepared | - | - | E | moved, timed DoNe, parent present | held | 0 | same | Scan, live event veto |
 | P30 | calendarDelete | prepared | - | - | E | gone, parent gone | held | 0 | same | Offline, incomplete scan |
 | P31 | calendarDelete | prepared | - | - | U | gone, parent present | held | 0 | same | Offline, no ledger ownership |
-| P32 | delete | prepared | - | yes | T | gone, parent present | held | 0 | same | Prepare, receipt contradicts phase |
-| P33 | calendarUpsert | prepared | unknown | - | - | timed, unlinked | held | 0 | same | Attempt contradicts phase |
-| P34 | complete | prepared | - | - | T | linked, done, attempts 1 | held | 0 | same | Attempt contradicts phase |
+| P32 | delete | prepared | - | yes | T | gone, parent present | held | 0 | same | Receipt exists. Reconcile the deletion with the outbox and receipt |
+| P33 | calendarUpsert | prepared | unknown | - | - | timed, unlinked | held | 0 | same | `lastError` records an unknown outcome. Clear it only after verifying the write was never sent |
+| P34 | complete | prepared | - | - | T | linked, done, attempts 1 | held | 0 | same | Nonzero `attempts`. Reset to zero only after verifying the completion was never sent |
 | P35 | delete | prepared | - | - | T | moved, default list, parent present | held | 0 | same | Offline, lists may alias |
 | P36 | calendarDelete | prepared | - | - | E | moved, timed active, parent gone | held | 0 | same | Offline, live link and incomplete scan |
 | P37 | calendarDelete | prepared | - | - | E | timed, active | held | 0 | same | Scan, live event veto |
-| P38 | calendarUpsert | prepared | - | yes | - | timed, unlinked | held | 0 | same | Prepare, receipt contradicts phase |
+| P38 | calendarUpsert | prepared | - | yes | - | timed, unlinked | held | 0 | same | Receipt exists. Reconcile the original note and outbox with the recorded event |
 | P39 | upsert | prepared | - | - | - | missing, parent gone | held | 0 | same | Offline, missing subtree |
 | P40 | complete | prepared | - | - | T | linked, done, claimed | held | 0 | same | Offline, inspect in Maru |
 
@@ -346,7 +346,8 @@ turn a hold into a fresh insert during retry.
 - For unknown outcomes or a conflicting receipt, verify the fixture result and restore the matching receipt before `google drain`. Never advise resending an uncertain write.
 - For a missing write-back target, restore the original note and links, then run `google drain` before moving it again. For a missing deletion parent, restore the folder or create it empty only after confirming intentional removal.
 - For a live or ambiguous link, name the conflicting path and reconcile its task/list or event link. For an unreadable link, name the note to repair. For a claim, finish in Maru.
-- For a contradictory preparation, inspect the original note and outbox together. For an unrecognized state combination, use `google status` to inspect the record and reconcile it against the original fixture.
+- For a contradictory preparation (P32-P34, P38), `google drain` names each conflicting field or receipt. Reconcile the original note with the outbox and fixture result. Only after verifying the change was never sent may you reset `attempts` to zero and clear an erroneous `lastError`, `nextRetryAt` or receipt. Then run `google drain` again. `google retry` refuses prepared records and directs you to `google drain`.
+- For an unrecognized state combination, use `google status` to inspect the record and reconcile it against the original fixture.
 
 The `recovery_matrix` test in [reconciliation.rs](../tests/reconciliation.rs)
 reads these rows. Run `cargo test --locked --test reconciliation` to check
