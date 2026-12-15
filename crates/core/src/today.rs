@@ -54,7 +54,19 @@ impl Workspace {
         status: Status,
         clock: &Clock,
     ) -> Result<Option<Pending>> {
+        // Same ID rule as google drain. Missing or empty means no link and
+        // stays silent. A list or map is a link nobody can read: like the
+        // desktop, keep the local change, but say why nothing was queued.
         let Some(google) = text(doc, "googleTaskId") else {
+            if doc
+                .field("googleTaskId")
+                .is_some_and(|v| v.is_sequence() || v.is_mapping())
+            {
+                eprintln!(
+                    "warning: googleTaskId is not a single ID, so no Google sync was queued \
+                     for this change. Restore a single ID or remove the field."
+                );
+            }
             return Ok(None);
         };
         let op = if status == Status::Done {
