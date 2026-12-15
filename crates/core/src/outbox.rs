@@ -6,7 +6,7 @@ use crate::{
     storage::atomic,
     text,
 };
-use anyhow::{Context, Result, ensure};
+use anyhow::{Context, Result, bail, ensure};
 use atask_frontmatter::Document;
 use chrono::Utc;
 use serde::Serialize;
@@ -14,6 +14,8 @@ use serde_json::{Value, json};
 use std::{collections::BTreeMap, fs, path::PathBuf};
 
 const OUTBOX: &str = ".maru/today/outbox";
+const FAILED: &str = "simulated failure. Run google retry with this id";
+const RELEASED_DELETE: &str = "previous outcome not recorded. Check the fixture before replay";
 
 // Missing and default list names may refer to the same list.
 fn distinct_task_lists(a: Option<&str>, b: Option<&str>) -> bool {
@@ -28,6 +30,15 @@ pub(crate) struct Record {
     path: PathBuf,
     pub data: Value,
 }
+
+pub(crate) enum Replay {
+    Discard,
+    Apply {
+        receipt: Option<String>,
+        targets: Vec<String>,
+    },
+}
+
 impl Record {
     pub fn id(&self) -> &str {
         self.data["id"].as_str().unwrap()
@@ -57,14 +68,19 @@ impl Record {
     }
 
     fn uncertain(&self) -> bool {
-        let error = self.data["lastError"].as_str().unwrap_or_default();
-        [
-            "provider_outcome_unknown:",
-            "provider_succeeded_local_commit_failed:",
-            "write_back_failed:",
-        ]
-        .iter()
-        .any(|prefix| error.starts_with(prefix))
+        // Only known no-effect fixture failures can authorize another call.
+        // This also fences new inserts on malformed or future outcome markers.
+        let error = &self.data["lastError"];
+        if error.is_null() {
+            return false;
+        }
+        match error.as_str() {
+            Some(
+                FAILED | "simulated failure" | "simulated auth failure" | "previous attempt failed",
+            ) => false,
+            Some(RELEASED_DELETE) => self.data["op"] != "calendarDelete",
+            _ => true,
+        }
     }
 
     // A saved ID without a binding remains unfinished in every unsynced
@@ -75,7 +91,10 @@ impl Record {
             return false;
         }
         if self.new_insert() {
-            return r["status"] == "syncing" || self.uncertain() || sim.has_receipt(self.id());
+            return r["status"] == "syncing"
+                || self.uncertain()
+                || sim.has_receipt(self.id())
+                || (r["status"] == "prepared" && !self.pristine(sim));
         }
         ledger.unbound(r)
             || (r["op"] == "upsert" && !ws.task_linked(r["googleTaskId"].as_str().unwrap()))
@@ -95,9 +114,14 @@ impl Record {
 
     pub fn never_sent(&self, sim: &Simulation) -> bool {
         let r = &self.data;
-        r["status"] == "ready"
-            && r["attempts"] == 0
+        r["status"] == "ready" && self.pristine(sim)
+    }
+
+    fn pristine(&self, sim: &Simulation) -> bool {
+        let r = &self.data;
+        r["attempts"] == 0
             && r["lastError"].is_null()
+            && r["nextRetryAt"].is_null()
             && !sim.has_receipt(self.id())
     }
 
@@ -113,8 +137,8 @@ impl Record {
         let id = self.id();
         let status = r["status"].as_str().unwrap();
         ensure!(
-            status != "prepared",
-            "prepared record {id} has no confirmed local change. Inspect the original note and reconcile the outbox before replay"
+            status != "prepared" || (!retry && self.pristine(sim)),
+            "prepared record {id} requires zero attempts and no error, retry time or receipt. Check the original note and outbox, then run google drain instead of retry"
         );
         ensure!(
             status != "synced",
@@ -128,6 +152,14 @@ impl Record {
             return Ok(Some(result));
         }
         let error = r["lastError"].as_str().unwrap_or_default();
+        if ledger.unbound(r)
+            && status == "retryNeeded"
+            && (r["lastError"].is_null() || error.starts_with("write_back_failed:"))
+        {
+            bail!(
+                "saved event ID on {id} has no ledger entry or verified receipt. Confirm the event belongs to the note, then link it on the note or clear the record's ID and run google drain again"
+            );
+        }
         ensure!(
             !self.uncertain(),
             "uncertain or interrupted record {id} has no matching receipt. Reconcile the original fixture and restore its receipt before running google drain"
@@ -140,6 +172,9 @@ impl Record {
             status != "syncing" || error.is_empty(),
             "interrupted record {id} has an error and no receipt. Reconcile its fixture outcome before replay"
         );
+        if status == "prepared" {
+            return Ok(None);
+        }
         if retry {
             ensure!(
                 matches!(status, "retryNeeded" | "authBlocked" | "syncing"),
@@ -163,6 +198,8 @@ impl Record {
 #[derive(Default, Serialize)]
 pub struct DrainReport {
     synced: Vec<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    discarded: Vec<String>,
     failed: Vec<String>,
     held: BTreeMap<String, String>,
 }
@@ -207,6 +244,12 @@ impl Holds {
             let id = record.id();
             let path = r["taskPath"].as_str().unwrap();
             let missing = record.missing_calendar_note(ws);
+            if missing.is_some()
+                && r["status"] == "prepared"
+                && matches!(ws.preflight(sim, ledger, record), Ok(Replay::Discard))
+            {
+                continue;
+            }
             if let Some(reason) = &missing {
                 holds.reasons.insert(id.into(), reason.clone());
             }
@@ -487,8 +530,7 @@ impl Workspace {
         // An imported interruption may have zero attempts. An explicit retry
         // must not turn it into a delete eligible for automatic removal.
         if r["op"] == "calendarDelete" && r["attempts"] == 0 && r["lastError"].is_null() {
-            r["lastError"] =
-                json!("previous outcome not recorded. Check the fixture before replay");
+            r["lastError"] = json!(RELEASED_DELETE);
         }
         r["status"] = json!("ready");
         r["updatedAt"] = json!(Utc::now().to_rfc3339());
@@ -557,40 +599,115 @@ impl Workspace {
         Ok(())
     }
 
-    fn preflight(
+    // Maru promotes before the bucket move. Only the original note can
+    // confirm a prepared transition. A missing subtree proves nothing.
+    fn prepared_landed(&self, record: &Record) -> Result<bool> {
+        let r = &record.data;
+        let path = r["taskPath"].as_str().unwrap();
+        let file = self.fixture_note(path)?;
+        let exists = file
+            .try_exists()
+            .context("cannot inspect prepared note. Check its permissions")?;
+        let id = r["googleTaskId"].as_str().unwrap();
+        let op = r["op"].as_str().unwrap();
+        ensure!(
+            id.trim() == id && (!id.is_empty() || record.new_insert()),
+            "invalid prepared provider ID. Restore the original outbox record"
+        );
+        if op == "calendarDelete" {
+            return Ok(true); // The ledger, parent and all live links still gate deletion.
+        }
+        if !exists && record.new_insert() {
+            ensure!(
+                file.parent().is_some_and(|p| p.is_dir()),
+                "missing prepared note directory for {path:?}. Restore the directory and check the original note"
+            );
+            return Ok(false);
+        }
+        if record.calendar() || (op == "delete" && !exists) {
+            return Ok(true);
+        }
+
+        let doc = self.task_note(path)?;
+        self.ensure_unclaimed(&doc)?;
+        let list = r["googleTaskListId"].as_str();
+        let current = text(&doc, "googleTaskListId");
+        ensure!(
+            text(&doc, "googleTaskId").as_deref().unwrap_or_default() == id
+                && (current.as_deref() == list || (op == "upsert" && current.is_none())),
+            "prepared task links changed at {path:?}. Restore the original task and list links before replay"
+        );
+        if !id.is_empty() {
+            self.check_other_task_links(path, id, list, current.as_deref())?;
+        }
+        match op {
+            "upsert" => Ok(true),
+            "delete" => Ok(false),
+            _ => {
+                let status = Status::explicit(&doc).context(
+                    "invalid prepared transition status. Restore the explicit task status",
+                )?;
+                Ok((status == Status::Done) == (op == "complete"))
+            }
+        }
+    }
+
+    pub(crate) fn preflight(
         &self,
         sim: &Simulation,
         ledger: &Ledger,
         record: &Record,
-    ) -> Result<(Option<String>, Vec<String>)> {
+    ) -> Result<Replay> {
         let data = &record.data;
         let note = data["taskPath"].as_str().unwrap();
         let receipt = record.check_replay(sim, ledger, false)?;
         self.fixture_note(note)?;
         if record.calendar() {
             ledger.authorize(sim, data, receipt.as_deref())?;
-            if let Some(reason) = record.missing_calendar_note(self) {
-                anyhow::bail!("{reason}");
-            }
-            let targets = ledger.validate_note(self, sim, data, receipt.as_deref())?;
-            return Ok((receipt, targets));
-        }
-        if data["op"] == "upsert" {
-            self.task_upsert(data, receipt.as_deref(), false)?;
+        } else if data["op"] == "upsert" {
             ensure!(
                 data["payload"]["title"].is_string(),
                 "missing task upsert payload. Repair the outbox before replay"
             );
+        }
+        if data["status"] == "prepared" {
+            ensure!(
+                data["googleTaskListId"].is_null()
+                    || data["googleTaskListId"]
+                        .as_str()
+                        .is_some_and(|v| !v.is_empty() && v.trim() == v),
+                "invalid prepared task list. Restore the original list ID"
+            );
+            if !self.prepared_landed(record)? {
+                return Ok(Replay::Discard);
+            }
+        }
+        if record.calendar() {
+            if receipt.is_none()
+                && let Some(reason) = record.missing_calendar_note(self)
+            {
+                bail!("{reason}");
+            }
+            let targets = ledger.validate_note(self, sim, data, receipt.as_deref())?;
+            return Ok(Replay::Apply { receipt, targets });
+        }
+        if data["op"] == "upsert" {
+            self.task_upsert(data, receipt.as_deref(), false)?;
         } else {
             ensure!(
                 data["googleTaskId"] != "",
                 "missing task id. Repair the outbox before replay"
             );
-            if receipt.is_none() {
+            // A prepared transition already verified the unique original
+            // task. Ready transitions can instead follow it across a move.
+            if receipt.is_none() && (data["status"] != "prepared" || data["op"] == "delete") {
                 self.validate_task(data)?;
             }
         }
-        Ok((receipt, Vec::new()))
+        Ok(Replay::Apply {
+            receipt,
+            targets: Vec::new(),
+        })
     }
 
     pub fn drain(&self) -> Result<DrainReport> {
@@ -616,15 +733,18 @@ impl Workspace {
                     continue;
                 }
                 let (receipt, targets) = match self.preflight(&sim, &ledger, record) {
-                    Ok(preflight) => preflight,
+                    Ok(Replay::Discard) => {
+                        record.discard_unsent()?;
+                        report.discarded.push(id);
+                        continue;
+                    }
+                    Ok(Replay::Apply { receipt, targets }) => (receipt, targets),
                     Err(error) => {
                         report.held.insert(id, format!("{error:#}"));
                         continue;
                     }
                 };
                 // The fake effect and receipt are committed together under the lock.
-                // Leave the original outbox bytes untouched until settlement succeeds
-                // or the adapter reports a known retryable failure.
                 let result = if receipt.is_some() {
                     receipt
                 } else {
@@ -635,6 +755,12 @@ impl Workspace {
                             continue;
                         }
                     };
+                    // call only stages the fake effect in memory. Promote before
+                    // publishing it, leaving rejected preparations byte-identical.
+                    if record.data["status"] == "prepared" {
+                        record.data["status"] = json!("ready");
+                        record.save()?;
+                    }
                     sim.save()?;
                     record.data["attempts"] = json!(
                         record.data["attempts"]
@@ -672,8 +798,7 @@ impl Workspace {
                     report.synced.push(id);
                 } else {
                     record.data["status"] = json!("retryNeeded");
-                    record.data["lastError"] =
-                        json!("simulated failure. Run google retry with this id");
+                    record.data["lastError"] = json!(FAILED);
                     record.data.as_object_mut().unwrap().remove("nextRetryAt");
                     report.failed.push(id);
                 }

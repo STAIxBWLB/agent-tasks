@@ -1,12 +1,13 @@
 # Outbox recovery
 
-Review draft for [#10](https://github.com/STAIxBWLB/agent-tasks/issues/10), T1.
+Reviewed table for [#10](https://github.com/STAIxBWLB/agent-tasks/issues/10), T1.
 The table describes automatic replay in an isolated fixture. The comparison is
 Maru `6c66d26823f3139b99a7d4be9be34e6aebd096fa` against agent-tasks
 `aa5479c83e814b1910e1cc524625dbf683a05ecd` and [#4](https://github.com/STAIxBWLB/agent-tasks/issues/4).
 Clean preparations can proceed when the original note proves the change.
-A verified receipt can finish a write locally. Three decisions remain open
-for saved IDs and moved notes. Rows marked **Q** stay held pending review.
+A verified receipt can finish a write locally. The 2026-12-16 review keeps
+unowned IDs and queued missing-note upserts on hold. A verified receipt
+and one live event link can recover a move without modifying a note.
 No row authorizes a live call.
 
 ## How to read the table
@@ -19,7 +20,11 @@ against the original record, including its path, before considering a move.
   - `unknown` = `provider_outcome_unknown:`. This includes an outer unknown prefix around a commit error.
   - `commit` = `provider_succeeded_local_commit_failed:`.
   - `writeback` = `write_back_failed:`.
-  - `failure` is a known failed fake call with no effect. Unrecognized errors give no recovery authority.
+  - `failure` denotes a known fake failure with no effect. The adapter records
+    `simulated failure. Run google retry with this id`. The fixtures also use
+    `simulated failure`, `simulated auth failure` and `previous attempt failed`.
+    A manually released calendar delete keeps its earlier outcome warning
+    and cannot be superseded. Unrecognized errors cannot authorize a send.
 - `Receipt` is absent (-), verified (yes), or present with a mismatched intent or result (bad).
   A verified insert may have the original empty-ID intent if the result matches
   the saved ID. A web action ID, an event in the fixture map and a matching title
@@ -33,10 +38,11 @@ against the original record, including its path, before considering a move.
   changed note content is a separate operation.
 - `Final` describes the record, note, provider and ledger for the target ID.
   - `same` preserves all four, including absence. A **held** row preserves record bytes.
-  - **local** with `discard` removes just the uncommitted prepared record. It creates no synced history.
+  - **local** with `discard` reports the ID in `discarded` and removes just the uncommitted prepared record. It creates no synced history.
   - Other **local** rows finish a verified effect. **Sent** rows first perform the indicated operation. Both end synced with the result ID.
   - `completed` and `needsAction` retain T and its list, changing only provider status on send.
   - `bind X` leaves one provider object X and fills missing note links only. For events the ledger stores X, destination, path and the queued payload. Keep any subsequent edits for the next sync.
+  - `move X` updates the outbox to synced with X and the ledger to the current path with the queued payload. The original receipt intent, recorded path and all note bytes stay intact.
   - `remove X` leaves no provider object X. For events clear only the matching inactive default-calendar links and remove X from the ledger. The synced record retains X.
   - **Replaced** means preview lists the old record in `superseded`. Simulation retires it and plans from the current note. Calls for a successor are counted separately.
 
@@ -48,7 +54,7 @@ Maru line numbers below are relative to `src-tauri/src/` at the pin.
 - **Attempt**. `today_outbox.rs:482-509,833-845,918-931,1054-1096,1187-1237,1258-1268,1309-1339` marks the outcome unknown before dispatch, saves a returned ID before binding, backs off after failed write-back and blocks rejected local commits. A known ID can also have been the input to a patch. Neither zero attempts nor an ID proves success.
 - **Link**. `today_outbox.rs:618-719,747-786` and `calendar_sync.rs:227-298` select insert or patch by ID, refuse conflicting links and write back at the recorded path. The note precedes the ledger. An event ID alone does not locate a moved, unlinked note.
 - **Scan**. `calendar_sync.rs:319-400,477-492,510-606` recognizes a valid timed note unless cancelled. It tracks pending paths and IDs, follows an existing event backref, compares payloads, adopts an imported ID and sweeps only unclaimed events. Completion preserves a timed event. `done` and `cancelled` use trimmed ASCII case-insensitive comparisons in their respective predicates. Serialized operations, outbox states and IDs retain exact case.
-- **Offline**. [Receipt verification](../crates/core/src/simulation.rs#L197), [replay](../crates/core/src/outbox.rs#L596) and [ownership checks](../crates/core/src/calendar.rs#L99) implement #4. Apply these protections even where Maru's predicate alone is weaker.
+- **Offline**. [Receipt verification](https://github.com/STAIxBWLB/agent-tasks/blob/aa5479c83e814b1910e1cc524625dbf683a05ecd/crates/core/src/simulation.rs#L197), [replay](https://github.com/STAIxBWLB/agent-tasks/blob/aa5479c83e814b1910e1cc524625dbf683a05ecd/crates/core/src/outbox.rs#L596) and [ownership checks](https://github.com/STAIxBWLB/agent-tasks/blob/aa5479c83e814b1910e1cc524625dbf683a05ecd/crates/core/src/calendar.rs#L99) implement #4. Apply these protections even where Maru's predicate alone is weaker.
 
 Under the fixture lock, skip terminal `synced` history for every operation
 (local no-op, zero calls, all IDs unchanged). Check contradictory
@@ -172,7 +178,7 @@ step from #4. Never infer an empty-ID insert is safe from its attempt count.
 For A29 use the unchanged payload. Preview and simulation agree on the move,
 the ledger follows E and no new record is due. If edited, the successor is
 a patch of E. Direct drain before publication holds a live delete.
-See [supersession](../crates/core/src/calendar.rs#L610). Pristine here means
+See [supersession](https://github.com/STAIxBWLB/agent-tasks/blob/aa5479c83e814b1910e1cc524625dbf683a05ecd/crates/core/src/calendar.rs#L610). Pristine here means
 ready, zero attempts, no error, no retry time and no receipt. An operator
 release must preserve evidence of any prior attempt.
 
@@ -262,10 +268,10 @@ has changed. A cancelled note can be swept on the next sync after settlement.
 | M24 | calendarUpsert | ready | - | - | E | completed, linked E, parent gone, pristine | held | 0 | same | **Q2**, pending patch reserves E |
 | M25 | calendarUpsert | ready | - | - | E | deleted, parent present, pristine | held | 0 | same | **Q2**, pending patch reserves E |
 | M26 | calendarUpsert | ready | - | - | E | deleted, parent gone, pristine | held | 0 | same | Offline, incomplete scan |
-| M27 | calendarUpsert | ready | - | yes | E | moved, linked E, parent present | held | 0 | same | **Q3**, receipt covers original path |
-| M28 | calendarUpsert | ready | - | yes | E | moved, linked E, parent gone | held | 0 | same | **Q3**, receipt covers original path |
-| M29 | calendarUpsert | ready | - | yes | E | completed, linked E, parent present | held | 0 | same | **Q3**, receipt covers original path |
-| M30 | calendarUpsert | ready | - | yes | E | completed, linked E, parent gone | held | 0 | same | **Q3**, receipt covers original path |
+| M27 | calendarUpsert | ready | - | yes | E | moved, linked E, parent present | local | 0 | move E | **Q3**, verified receipt and unique live E link |
+| M28 | calendarUpsert | ready | - | yes | E | moved, linked E, parent gone | local | 0 | move E | **Q3**, verified receipt and unique live E link |
+| M29 | calendarUpsert | ready | - | yes | E | completed, linked E, parent present | local | 0 | move E | **Q3**, verified receipt and unique live E link |
+| M30 | calendarUpsert | ready | - | yes | E | completed, linked E, parent gone | local | 0 | move E | **Q3**, verified receipt and unique live E link |
 | M31 | calendarUpsert | ready | - | yes | E | deleted, parent present | held | 0 | same | Link, no note for write-back |
 | M32 | calendarUpsert | ready | - | yes | E | deleted, parent gone | held | 0 | same | Offline, incomplete scan |
 | M33 | calendarUpsert | authBlocked | unknown | - | U | moved, unlinked, parent present | held | 0 | same | Attempt, no verified outcome |
@@ -288,18 +294,27 @@ has changed. A cancelled note can be swept on the next sync after settlement.
 | M50 | calendarUpsert | syncing | unknown | yes | U | deleted, parent gone | held | 0 | same | Link, no proven binding target |
 | M51 | calendarUpsert | ready | - | - | - | moved, unlinked, parent present, attempts 1 | held | 0 | same | Attempt, cannot prove unsent |
 | M52 | calendarUpsert | syncing | unknown | - | - | completed, unlinked, parent present | held | 0 | same | Attempt, possible insert |
-| M53 | calendarUpsert | syncing | unknown | yes | - | moved, linked N, parent present | held | 0 | same | **Q3**, original receipt path missing |
-| M54 | calendarUpsert | retryNeeded | writeback | yes | U | completed, linked U, parent present | held | 0 | same | **Q3**, note moved before ledger commit |
+| M53 | calendarUpsert | syncing | unknown | yes | - | moved, linked N, parent present | local | 0 | move N | **Q3**, verified receipt and unique live N link |
+| M54 | calendarUpsert | retryNeeded | writeback | yes | U | completed, linked U, parent present | local | 0 | move U | **Q3**, verified receipt and unique live U link |
 | M55 | calendarUpsert | ready | - | - | - | moved, unlinked, parent gone, attempts 1 | held | 0 | same | Attempt, cannot prove unsent |
 | M56 | calendarUpsert | syncing | unknown | - | - | completed, unlinked, parent gone | held | 0 | same | Attempt, possible insert |
-| M57 | calendarUpsert | syncing | unknown | yes | - | moved, linked N, parent gone | held | 0 | same | **Q3**, original receipt path missing |
-| M58 | calendarUpsert | retryNeeded | writeback | yes | U | completed, linked U, parent gone | held | 0 | same | **Q3**, note moved before ledger commit |
+| M57 | calendarUpsert | syncing | unknown | yes | - | moved, linked N, parent gone | local | 0 | move N | **Q3**, verified receipt and unique live N link |
+| M58 | calendarUpsert | retryNeeded | writeback | yes | U | completed, linked U, parent gone | local | 0 | move U | **Q3**, verified receipt and unique live U link |
+| M59 | calendarUpsert | syncing | unknown | yes | - | moved, two live N links, one ignored | held | 0 | same | Q3, duplicate owner |
+| M60 | calendarUpsert | syncing | unknown | yes | - | moved, linked N, replacement at old path | held | 0 | same | Q3, original path occupied |
+| M61 | calendarUpsert | syncing | unknown | yes | - | moved, conflicting event aliases | held | 0 | same | Q3, conflicting link |
+| M62 | calendarUpsert | syncing | unknown | yes | - | moved, linked N on another calendar | held | 0 | same | Q3, foreign owner |
+| M63 | calendarUpsert | syncing | unknown | yes | - | moved, linked N, cancelled | held | 0 | same | Q3, inactive owner |
+| M64 | calendarUpsert | syncing | unknown | yes | - | moved, unreadable ignored link | held | 0 | same | Q3, incomplete scan |
+| M65 | calendarUpsert | syncing | unknown | bad | - | moved, linked N, invalid receipt intent | held | 0 | same | Q3, verify original intent |
+| M66 | calendarUpsert | syncing | unknown | yes | - | moved, linked N, ignored live owner only | local | 0 | move N | Q3, unique owner in ignored notes |
+| M67 | calendarUpsert | syncing | unknown | yes | - | moved, linked N, no time | held | 0 | same | Q3, inactive owner |
 
-## Decisions the pin leaves open for offline replay
+## Reviewed decisions
 
-- **Q1. Patching an unbound saved ID (S04, S05, S31).** In `calendar_sync.rs:1237-1269` the test starts from a known successful insert, restores `retryNeeded` without a marker or retry time, removes both bindings and expects **one patch of U**. The following sync makes zero calls. `today_outbox.rs:833-845,1070-1084` also allows a due write-back retry to patch. Offline replay cannot prove the history from those fields. [#4's saved-ID control](../tests/reconciliation.rs#L1153) requires a verified receipt for U. The pin supplies no substitute proof of ownership for this exception. In particular, the crash test does not exercise an unknown or commit marker. Maru's rejected-commit test (`today_outbox.rs:2538-2587`) needs explicit retry for a known ID.
-- **Q2. Retiring an apparently unsent upsert (M09-M13, M21-M25).** A fresh scan could plan one insert for a currently unlinked timed note, follow E without a call, patch a changed E, or sweep a deleted note's E after a complete scan. The pin has no rule for retiring the old queued upsert first. Pending paths and IDs protect different things. A new path with no ID can escape both. The existing [replacement rule](../crates/core/src/calendar.rs#L610) applies to an unsent delete only. Also, [explicit retry](../crates/core/src/outbox.rs#L486) can return an old upsert to ready with zero attempts and no error. Approving replacement requires a way to distinguish that history or an explicit policy covering both. Never send the old insert alongside a new one.
-- **Q3. Moving a receipt's binding (M27-M30, M53-M54, M57-M58).** `calendar_sync.rs:536-555` can follow an event ID on a subsequent scan. `write_back_event_id` at lines 227-273 still reads the recorded path. The receipt verifies the original intent at that path. There is no rule authorizing a different write-back target even with one matching backref. A moved note without a backref supplies even less identity evidence. Matching payload, file name, archive bucket or absence of the old folder cannot identify it. Keep both the receipt and its original intent intact.
+- **Q1. Unbound saved ID (S04, S05, S31).** Maru's crash test (`calendar_sync.rs:1237-1269`) starts with a known successful insert, restores `retryNeeded` without a marker or retry time, removes both bindings and expects one patch of U. Offline replay intentionally holds these records. Neither a saved ID nor a matching event map proves ownership. Patching could change a foreign event. Confirm that the event belongs to the note, then link it on the note or clear the record's ID and run `google drain` again. The hold remains while both ledger entry and verified receipt are absent. An unknown outcome still requires reconciliation.
+- **Q2. Missing original note (M09-M13, M21-M25).** Keep queued upserts held. Explicit retry can return an old upsert to ready with zero attempts and no error. Replacing it could create a second event. Only a proven unsent calendar delete can be superseded. P23 discards an uncommitted preparation before it enters ready.
+- **Q3. Moved owner (M27-M30, M53-M54, M57-M58).** Verify the original receipt before resolving the owner. Require an absent original path and one unambiguous live backref to the result ID across both note roots, including ignored files. Reject unreadable links, conflicting destinations and conflicting ledger owners. Preserve the original intent on restart, even if the ledger move already landed. The ledger follows the current path without any note edit or provider call. A matching title, payload or archive location alone cannot establish ownership.
 
 ## Fallback and fixture checks
 
@@ -321,7 +336,9 @@ turn a hold into a fresh insert during retry.
 - For a live or ambiguous link, name the conflicting path and reconcile its task/list or event link. For an unreadable link, name the note to repair. For a claim, finish in Maru.
 - For a contradictory preparation, inspect the original note and outbox together. For an unrecognized state combination, use `google status` to inspect the record and reconcile it against the original fixture.
 
-For each confirmed row, assert the result, call delta and exact record,
+The `recovery_matrix` test in [reconciliation.rs](../tests/reconciliation.rs)
+reads these rows. Run `cargo test --locked --test reconciliation` to check
+the result of each case, its call delta and exact record,
 provider, note and ledger IDs. Repeat the drain and check that the call log
 and IDs stay fixed. Compare a read-only preview with simulation before
 drain. Run insert blockers with reversed record IDs, an independent

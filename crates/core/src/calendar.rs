@@ -114,7 +114,12 @@ impl Ledger {
                 !self.unbound(r) || receipt.is_some(),
                 "saved calendar ID has no ledger binding or matching receipt. Reconcile the original fixture event before replay"
             );
-            if id.is_empty() || self.unbound(r) {
+            if receipt.is_some() {
+                // validate_note checks the receipt ID against both the recorded
+                // path and the current owner, including a partially saved move.
+                return Ok(());
+            }
+            if id.is_empty() {
                 return self.check_insert_path(r["taskPath"].as_str().unwrap(), dest, receipt);
             }
         }
@@ -144,9 +149,30 @@ impl Ledger {
             require_parent(ws, path)?;
             return delete_targets(ws, sim, r["googleTaskId"].as_str().unwrap());
         }
+        let (_, dest) = sim.destination(None)?;
+        if let Some(id) = receipt {
+            let target = if ws.fixture_note(path)?.try_exists().with_context(|| {
+                format!("cannot inspect {path:?}. Restore read access before running google drain")
+            })? {
+                path.to_owned()
+            } else {
+                moved_owner(ws, sim, id, dest)
+                    .with_context(|| format!("calendar upsert {} has no note at {path:?}. Restore the original note or reconcile its move, then run google drain", r["id"]))?
+            };
+            let entry = &self.0["events"][id];
+            ensure!(
+                entry.is_null()
+                    || (entry["calendarId"] == dest
+                        && (entry["relPath"] == path || entry["relPath"] == target)),
+                "receipt event {id} has a conflicting ledger owner. Reconcile its destination and note path before replay"
+            );
+            self.check_insert_path(&target, dest, Some(id))?;
+            if target != path {
+                return Ok(vec![target]);
+            }
+        }
         let doc = read_replay_note(ws, path)?;
         ws.ensure_unclaimed(&doc)?;
-        let (_, dest) = sim.destination(None)?;
         ensure!(
             calendar(&doc).is_none_or(|v| sim.matches_calendar(&v, dest)),
             "note now targets a foreign calendar. Reconcile before replay"
@@ -154,7 +180,15 @@ impl Ledger {
         let linked = backref(&doc);
         let original = r["googleTaskId"].as_str().unwrap();
         let expected = receipt.unwrap_or(original);
-        if linked.is_none() && !expected.is_empty() {
+        if r["status"] == "prepared" {
+            ensure!(
+                !cancelled(&doc) && payload(&doc, path, sim)?.is_some(),
+                "prepared event has no live timed note at {path:?}. Reconcile the note before replay"
+            );
+        }
+        if !expected.is_empty()
+            && (linked.is_none() || receipt.is_some() || r["status"] == "prepared")
+        {
             check_other_backrefs(ws, path, expected)?;
         }
         ensure!(
@@ -165,7 +199,7 @@ impl Ledger {
                     && (original.is_empty() || (self.unbound(r) && receipt == Some(original)))),
             "note now points at another event. Reconcile before replay"
         );
-        // An upsert sends the queued snapshot; only its original note may bind.
+        // An upsert may fill missing links only on its original note.
         Ok(vec![path.to_owned()])
     }
 
@@ -179,6 +213,10 @@ impl Ledger {
     ) -> Result<()> {
         let deleting = r["op"] == "calendarDelete";
         for path in paths {
+            if !deleting && r["taskPath"] != *path {
+                // The moved note already owns the event. Only the ledger moves.
+                continue;
+            }
             let file = ws.checked(path)?;
             let mut doc = read_replay_note(ws, path)?;
             let raw = doc.raw().to_owned();
@@ -212,7 +250,12 @@ impl Ledger {
         if deleting {
             next.0["events"].as_object_mut().unwrap().remove(id);
         } else {
-            next.bind(id, r["taskPath"].as_str().unwrap(), dest, &r["calendar"]);
+            let [owner] = paths else {
+                anyhow::bail!(
+                    "missing or ambiguous event owner. Reconcile the note links before replay"
+                );
+            };
+            next.bind(id, owner, dest, &r["calendar"]);
         }
         next.save(ws)?;
         *self = next;
@@ -498,6 +541,34 @@ fn delete_targets(ws: &Workspace, sim: &Simulation, id: &str) -> Result<Vec<Stri
     Ok(targets)
 }
 
+// A receipt proves the effect at the old path. Only a unique, live backref
+// identifies its current owner. Ignored files participate in this check too.
+fn moved_owner(ws: &Workspace, sim: &Simulation, id: &str, dest: &str) -> Result<String> {
+    let mut owner = None;
+    for path in all_note_paths(ws)? {
+        let doc = read_replay_note(ws, &path)?;
+        if backref(&doc).as_deref() != Some(id) {
+            continue;
+        }
+        ensure!(
+            owner.is_none(),
+            "duplicate backref for {id} at {path:?}. Reconcile both event links before replay"
+        );
+        ensure!(
+            calendar(&doc).is_none_or(|c| sim.matches_calendar(&c, dest)),
+            "event {id} at {path:?} targets another calendar. Check the destination before replay"
+        );
+        ensure!(
+            !cancelled(&doc) && payload(&doc, &path, sim)?.is_some(),
+            "event {id} at {path:?} is inactive. Reconcile the timed note before replay"
+        );
+        owner = Some(path);
+    }
+    owner.with_context(|| {
+        format!("no live backref for {id}. Restore the original event link before replay")
+    })
+}
+
 fn check_other_backrefs(ws: &Workspace, path: &str, id: &str) -> Result<()> {
     for current in all_note_paths(ws)? {
         if current != path {
@@ -525,8 +596,29 @@ fn plan_sync(
         .iter()
         .filter(|r| r.calendar() && r.data["status"] != "synced")
         .collect();
+    let mut receipt_ids = BTreeSet::new();
     for record in &pending {
-        if let Err(error) = record.check_replay(sim, ledger, false) {
+        if record.data["op"] == "calendarUpsert"
+            && record.data["googleTaskId"] == ""
+            && sim.has_receipt(record.id())
+        {
+            // Reserve the fake insert ID even for a damaged receipt. An
+            // independent adoption must not publish an unverified binding.
+            receipt_ids.insert(format!("fake-{}", crate::revision(record.id().as_bytes())));
+        }
+        if record.data["status"] == "prepared" || sim.has_receipt(record.id()) {
+            match ws.preflight(sim, ledger, record) {
+                Ok(_) if sim.has_receipt(record.id()) => {
+                    holds.reasons.remove(record.id());
+                }
+                Ok(_) => {}
+                Err(error) => {
+                    holds
+                        .reasons
+                        .insert(record.id().into(), format!("{error:#}"));
+                }
+            }
+        } else if let Err(error) = record.check_replay(sim, ledger, false) {
             holds
                 .reasons
                 .entry(record.id().into())
@@ -534,10 +626,12 @@ fn plan_sync(
         }
     }
     let busy = |path: &str, id: Option<&str>, superseded: &BTreeSet<String>| {
-        pending.iter().any(|r| {
-            !superseded.contains(r.id())
-                && (r.data["taskPath"] == path || id.is_some_and(|id| r.data["googleTaskId"] == id))
-        })
+        id.is_some_and(|id| receipt_ids.contains(id))
+            || pending.iter().any(|r| {
+                !superseded.contains(r.id())
+                    && (r.data["taskPath"] == path
+                        || id.is_some_and(|id| r.data["googleTaskId"] == id))
+            })
     };
     let mut actions = vec![];
     let mut moved = Vec::new();
