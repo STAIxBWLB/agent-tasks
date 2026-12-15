@@ -16,6 +16,7 @@ use std::{collections::BTreeMap, fs, path::PathBuf};
 const OUTBOX: &str = ".maru/today/outbox";
 const FAILED: &str = "simulated failure. Run google retry with this id";
 const RELEASED_DELETE: &str = "previous outcome not recorded. Check the fixture before replay";
+const CONFIRM_EVENT: &str = "Confirm the event belongs to the note, then link it on exactly one live note with calendarEventId and run google drain again. Only clear the record's ID if the event does not belong to that note, because replay then creates a new event";
 
 // Missing and default list names may refer to the same list.
 fn distinct_task_lists(a: Option<&str>, b: Option<&str>) -> bool {
@@ -33,6 +34,7 @@ pub(crate) struct Record {
 
 pub(crate) enum Replay {
     Discard,
+    LinkedPatch(String),
     Apply {
         receipt: Option<String>,
         targets: Vec<String>,
@@ -125,6 +127,19 @@ impl Record {
             && !sim.has_receipt(self.id())
     }
 
+    // Only Q1 permits a live link to authorize a PATCH without a receipt.
+    // A damaged receipt must go through the ordinary verification failure.
+    pub(crate) fn link_retry(&self, sim: &Simulation, ledger: &Ledger) -> bool {
+        let r = &self.data;
+        ledger.unbound(r)
+            && r["status"] == "retryNeeded"
+            && !sim.has_receipt(self.id())
+            && (r["lastError"].is_null()
+                || r["lastError"]
+                    .as_str()
+                    .is_some_and(|e| e.starts_with("write_back_failed:")))
+    }
+
     // A verified receipt allows local settlement only. Explicit retry releases
     // an unmarked interruption after the operator has checked the fixture.
     pub fn check_replay(
@@ -152,12 +167,9 @@ impl Record {
             return Ok(Some(result));
         }
         let error = r["lastError"].as_str().unwrap_or_default();
-        if ledger.unbound(r)
-            && status == "retryNeeded"
-            && (r["lastError"].is_null() || error.starts_with("write_back_failed:"))
-        {
+        if self.link_retry(sim, ledger) {
             bail!(
-                "saved event ID on {id} has no ledger entry or verified receipt. Confirm the event belongs to the note, then link it on the note or clear the record's ID and run google drain again"
+                "saved event ID on {id} has no ledger entry or verified receipt. {CONFIRM_EVENT}"
             );
         }
         ensure!(
@@ -243,6 +255,20 @@ impl Holds {
             let r = &record.data;
             let id = record.id();
             let path = r["taskPath"].as_str().unwrap();
+            if record.link_retry(sim, ledger) {
+                // The confirmed update itself may run. Keep other inserts
+                // blocked until the binding is durable, in either ID order.
+                let reason = match ws.preflight(sim, ledger, record) {
+                    Ok(_) => format!("Run google drain again after the event on {id} is bound"),
+                    Err(error) => {
+                        let reason = format!("{error:#}");
+                        holds.reasons.insert(id.into(), reason.clone());
+                        reason
+                    }
+                };
+                holds.block_kind(record, &reason);
+                continue;
+            }
             let missing = record.missing_calendar_note(ws);
             if missing.is_some()
                 && r["status"] == "prepared"
@@ -660,6 +686,20 @@ impl Workspace {
     ) -> Result<Replay> {
         let data = &record.data;
         let note = data["taskPath"].as_str().unwrap();
+        if record.link_retry(sim, ledger) {
+            self.fixture_note(note)?;
+            let owner = ledger.confirmed_owner(self, sim, data)
+                .with_context(|| format!("saved event ID on {} at {note:?} has no ledger entry or verified receipt. {CONFIRM_EVENT}", record.id()))?;
+            ensure!(
+                data["nextRetryAt"].is_null()
+                    || data["nextRetryAt"]
+                        .as_str()
+                        .and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok())
+                        .is_some_and(|t| t <= Utc::now()),
+                "confirmed update is not due or has an invalid retry time. Check nextRetryAt and run google drain when due"
+            );
+            return Ok(Replay::LinkedPatch(owner));
+        }
         let receipt = record.check_replay(sim, ledger, false)?;
         self.fixture_note(note)?;
         if record.calendar() {
@@ -737,6 +777,17 @@ impl Workspace {
                         record.discard_unsent()?;
                         report.discarded.push(id);
                         continue;
+                    }
+                    Ok(Replay::LinkedPatch(owner)) => {
+                        // No receipt exists yet. A due retry can resume on
+                        // either side of the ledger save: confirmed link
+                        // before adoption, ordinary owned PATCH afterwards.
+                        record.data["taskPath"] = json!(owner);
+                        record.data["nextRetryAt"] = json!(Utc::now().to_rfc3339());
+                        record.data.as_object_mut().unwrap().remove("lastError");
+                        record.save()?;
+                        ledger.adopt_confirmed(self, &sim, &record.data, &owner)?;
+                        (None, vec![owner])
                     }
                     Ok(Replay::Apply { receipt, targets }) => (receipt, targets),
                     Err(error) => {

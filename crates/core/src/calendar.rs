@@ -96,13 +96,11 @@ impl Ledger {
         Ok(())
     }
 
-    // Some(id) means the effect already happened: local settlement only.
-    pub fn authorize(&self, sim: &Simulation, r: &Value, receipt: Option<&str>) -> Result<()> {
+    fn destination<'a>(sim: &'a Simulation, r: &Value) -> Result<&'a str> {
         let target = r["calendarId"]
             .as_str()
             .context("missing calendarId. Restore the outbox destination")?;
         let (_, dest) = sim.destination(Some(target))?;
-        let id = r["googleTaskId"].as_str().unwrap();
         if r["op"] == "calendarUpsert" {
             ensure!(
                 ["summary", "startIso", "endIso", "timeZone"]
@@ -110,6 +108,44 @@ impl Ledger {
                     .all(|k| r["calendar"][k].is_string()),
                 "invalid calendar payload. Restore the timed note and outbox record"
             );
+        }
+        Ok(dest)
+    }
+
+    // Resolve without writing. Only drain can adopt a pending event.
+    pub fn confirmed_owner(&self, ws: &Workspace, sim: &Simulation, r: &Value) -> Result<String> {
+        let dest = Self::destination(sim, r)?;
+        let id = r["googleTaskId"].as_str().unwrap();
+        let owner = live_owner(ws, sim, id, dest)?;
+        self.check_insert_path(&owner, dest, Some(id))?;
+        ws.ensure_unclaimed(&read_replay_note(ws, &owner)?)?;
+        Ok(owner)
+    }
+
+    // The operator confirmed the existing insert by linking it. Preserve
+    // that binding even if the subsequent PATCH needs another retry.
+    pub fn adopt_confirmed(
+        &mut self,
+        ws: &Workspace,
+        sim: &Simulation,
+        r: &Value,
+        owner: &str,
+    ) -> Result<()> {
+        let (_, dest) = sim.destination(None)?;
+        self.bind(
+            r["googleTaskId"].as_str().unwrap(),
+            owner,
+            dest,
+            &r["calendar"],
+        );
+        self.save(ws)
+    }
+
+    // Some(id) means the effect already happened: local settlement only.
+    pub fn authorize(&self, sim: &Simulation, r: &Value, receipt: Option<&str>) -> Result<()> {
+        let dest = Self::destination(sim, r)?;
+        let id = r["googleTaskId"].as_str().unwrap();
+        if r["op"] == "calendarUpsert" {
             ensure!(
                 !self.unbound(r) || receipt.is_some(),
                 "saved calendar ID has no ledger binding or matching receipt. Reconcile the original fixture event before replay"
@@ -156,7 +192,7 @@ impl Ledger {
             })? {
                 path.to_owned()
             } else {
-                moved_owner(ws, sim, id, dest)
+                live_owner(ws, sim, id, dest)
                     .with_context(|| format!("calendar upsert {} has no note at {path:?}. Restore the original note or reconcile its move, then run google drain", r["id"]))?
             };
             let entry = &self.0["events"][id];
@@ -541,9 +577,9 @@ fn delete_targets(ws: &Workspace, sim: &Simulation, id: &str) -> Result<Vec<Stri
     Ok(targets)
 }
 
-// A receipt proves the effect at the old path. Only a unique, live backref
-// identifies its current owner. Ignored files participate in this check too.
-fn moved_owner(ws: &Workspace, sim: &Simulation, id: &str, dest: &str) -> Result<String> {
+// Both a linked retry and a moved receipt need a unique, live backref.
+// Ignored files participate in this check too.
+fn live_owner(ws: &Workspace, sim: &Simulation, id: &str, dest: &str) -> Result<String> {
     let mut owner = None;
     for path in all_note_paths(ws)? {
         let doc = read_replay_note(ws, &path)?;
@@ -598,6 +634,11 @@ fn plan_sync(
         .collect();
     let mut receipt_ids = BTreeSet::new();
     for record in &pending {
+        if record.link_retry(sim, ledger) {
+            // Holds::inspect already projected the linked retry and reserved
+            // the original path and event ID through pending.
+            continue;
+        }
         if record.data["op"] == "calendarUpsert"
             && record.data["googleTaskId"] == ""
             && sim.has_receipt(record.id())
