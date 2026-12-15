@@ -2874,6 +2874,7 @@ fn recovery_case(row: [&str; 11]) {
     let after = snapshot(root);
     let again = serde_json::to_value(ws.drain().unwrap()).unwrap();
     assert_eq!(again["synced"], json!([]));
+    assert_eq!(again["discarded"], json!([]), "{case}");
     assert_eq!(snapshot(root), after);
 }
 

@@ -46,9 +46,14 @@ impl Record {
     }
 
     pub fn discard_unsent(&self) -> Result<()> {
-        fs::remove_file(&self.path).with_context(|| format!(
-            "cannot remove superseded record {}. Check outbox permissions and run calendar sync --dry-run", self.id()
-        ))
+        fs::remove_file(&self.path).with_context(|| {
+            let id = self.id();
+            if self.data["status"] == "prepared" {
+                format!("cannot remove unsent prepared record {id}. Check outbox permissions and run google drain again")
+            } else {
+                format!("cannot remove superseded record {id}. Check outbox permissions and run calendar sync --dry-run")
+            }
+        })
     }
 
     fn save(&self) -> Result<()> {
@@ -241,7 +246,6 @@ impl Record {
 #[derive(Default, Serialize)]
 pub struct DrainReport {
     synced: Vec<String>,
-    #[serde(skip_serializing_if = "Vec::is_empty")]
     discarded: Vec<String>,
     failed: Vec<String>,
     held: BTreeMap<String, String>,
@@ -896,5 +900,23 @@ impl Workspace {
             }
         }
         Ok(report)
+    }
+}
+
+#[test]
+fn discard_failure_names_the_recovery_command_for_each_status() {
+    let dir = tempfile::tempdir().unwrap();
+    let prepared = "cannot remove unsent prepared record pending. Check outbox permissions and run google drain again";
+    let superseded = "cannot remove superseded record pending. Check outbox permissions and run calendar sync --dry-run";
+    for (status, op, message) in [
+        ("prepared", "upsert", prepared),
+        ("prepared", "calendarDelete", prepared),
+        ("ready", "calendarDelete", superseded),
+    ] {
+        let record = Record {
+            path: dir.path().join("missing.json"),
+            data: json!({"id":"pending","status":status,"op":op}),
+        };
+        assert_eq!(record.discard_unsent().unwrap_err().to_string(), message);
     }
 }

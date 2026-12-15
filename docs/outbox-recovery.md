@@ -38,7 +38,7 @@ against the original record, including its path, before considering a move.
   changed note content is a separate operation.
 - `Final` describes the record, note, provider and ledger for the target ID.
   - `same` preserves all four, including absence. A **held** row preserves record bytes.
-  - **local** with `discard` reports the ID in `discarded` and removes just the uncommitted prepared record. It creates no synced history.
+  - **local** with `discard` reports the ID in `discarded` and removes just the uncommitted prepared record. It creates no synced history. The report includes `"discarded": []` when drain discards nothing.
   - Other **local** rows finish a verified effect. **Sent** rows first perform the indicated operation. Both end synced with the result ID.
   - `completed` and `needsAction` retain T and its list, changing only provider status on send.
   - `bind X` leaves one provider object X and fills missing note links only. For events the ledger stores X, destination, path and the queued payload. Keep any subsequent edits for the next sync.
