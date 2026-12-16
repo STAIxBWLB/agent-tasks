@@ -1143,7 +1143,8 @@ fn settings_home(timezone: Option<&str>, day_start: Option<&str>) -> TempDir {
 }
 
 fn logical(root: &Path, home: &Path, now: &str) -> String {
-    Clock::logical(root, Some(home), now.parse().unwrap())
+    let ws = Workspace::open(root).unwrap();
+    Clock::logical(&ws, Some(home), now.parse().unwrap())
         .unwrap()
         .day
         .to_string()
@@ -1151,8 +1152,8 @@ fn logical(root: &Path, home: &Path, now: &str) -> String {
 
 #[test]
 fn default_day_matches_the_desktop_logical_day() {
-    let ws = tempfile::tempdir().unwrap();
-    let root = ws.path();
+    let tmp = fixture(NOTE);
+    let root = tmp.path();
     let seoul = settings_home(Some("Asia/Seoul"), Some("03:30"));
     for (now, day) in [
         // One minute before and exactly at the day start.
@@ -1167,11 +1168,21 @@ fn default_day_matches_the_desktop_logical_day() {
         assert_eq!(logical(root, seoul.path(), now), day, "{now}");
     }
 
-    // The workspace override wins over the user setting, as on the desktop.
+    // A config the desktop cannot load (no version or paths) is ignored.
     put(
         root,
         "workspace.config.yaml",
         "task_management:\n  timezone: America/New_York\n",
+    );
+    assert_eq!(
+        logical(root, seoul.path(), "2026-03-08T07:29:00Z"),
+        "2026-03-08"
+    );
+    // A loadable workspace override wins over the user setting.
+    put(
+        root,
+        "workspace.config.yaml",
+        "version: 1\npaths:\n  tasks: tasks\ntask_management:\n  timezone: America/New_York\n",
     );
     for (now, day) in [
         // Spring forward on 2026-03-08: 02:00 EST jumps to 03:00 EDT.
@@ -1215,16 +1226,19 @@ fn unreadable_day_settings_refuse_before_writing_and_name_day() {
         settings_home(Some("Mars/Olympus"), Some("03:30")),
         settings_home(Some("Asia/Seoul"), Some("3:30")),
         settings_home(Some("Asia/Seoul"), Some("24:00")),
+        settings_home(Some("Asia/Seoul"), Some("+1:30")),
+        settings_home(Some("Asia/Seoul"), Some("03:+5")),
     ];
     for home in &homes {
         let tmp = fixture(NOTE);
         let root = tmp.path();
-        let before = records(root);
-        let out = complete_with_home(root, home.path(), None);
-        let error = String::from_utf8_lossy(&out.stderr);
-        assert!(!out.status.success() && error.contains("--day"), "{error}");
-        assert_eq!(records(root), before, "{error}");
+        refuses_untouched(root, home.path());
     }
+
+    // A workspace config that exists but cannot be read refuses as well.
+    let tmp = fixture(NOTE);
+    fs::create_dir(tmp.path().join("workspace.config.yaml")).unwrap();
+    refuses_untouched(tmp.path(), home());
 
     // An invalid workspace override refuses too, even with valid user settings.
     let tmp = fixture(NOTE);
@@ -1232,13 +1246,9 @@ fn unreadable_day_settings_refuse_before_writing_and_name_day() {
     put(
         root,
         "workspace.config.yaml",
-        "task_management:\n  timezone: Nowhere/Else\n",
+        "version: 1\npaths:\n  tasks: tasks\ntask_management:\n  timezone: Nowhere/Else\n",
     );
-    let before = records(root);
-    let out = complete_with_home(root, home(), None);
-    let error = String::from_utf8_lossy(&out.stderr);
-    assert!(!out.status.success() && error.contains("--day"), "{error}");
-    assert_eq!(records(root), before);
+    refuses_untouched(root, home());
 
     // An explicit --day still wins and needs no settings at all.
     let empty = tempfile::tempdir().unwrap();
@@ -1253,4 +1263,53 @@ fn unreadable_day_settings_refuse_before_writing_and_name_day() {
         );
         assert!(get(root, ARCHIVE).contains("\ndone: 2026-07-21\n"));
     }
+}
+
+fn refuses_untouched(root: &Path, home: &Path) {
+    let lock = root.join(".maru/atask.lock");
+    let locked = lock.exists();
+    let before = records(root);
+    let out = complete_with_home(root, home, None);
+    let error = String::from_utf8_lossy(&out.stderr);
+    assert!(!out.status.success() && error.contains("--day"), "{error}");
+    assert_eq!(records(root), before, "{error}");
+    assert_eq!(lock.exists(), locked, "{error}");
+}
+
+// Only Today transitions read the desktop settings. Title and bucket edits
+// work in a home without them.
+#[test]
+fn update_and_move_need_no_day_settings() {
+    let tmp = fixture(NOTE);
+    let root = tmp.path();
+    let empty = tempfile::tempdir().unwrap();
+    let run = |args: &[&str]| {
+        let out = cli(root, args)
+            .env("HOME", empty.path())
+            .env("USERPROFILE", empty.path())
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        serde_json::from_slice::<Value>(&out.stdout).unwrap()
+    };
+    let row = run(&[
+        "update",
+        ACTIVE,
+        "--expected-revision",
+        &hash(NOTE),
+        "--title",
+        "Edited",
+    ]);
+    let row = run(&[
+        "move",
+        row["path"].as_str().unwrap(),
+        "--expected-revision",
+        row["revision"].as_str().unwrap(),
+        "backlog",
+    ]);
+    assert_eq!(row["path"], "tasks/backlog/task.md");
 }

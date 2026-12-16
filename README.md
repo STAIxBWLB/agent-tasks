@@ -38,7 +38,7 @@ target/debug/atask --workspace "$demo" create "Check the draft" --status backlog
 - On read, missing, unknown and non-string statuses default to active in active and calendar, backlog in backlog, and done in archive. An explicit status edit can repair an unknown scalar. `list` reports unreadable notes on stderr and keeps the other rows. Repair malformed YAML before editing.
 - As in desktop task details, `update --status cancelled` edits the note and moves it to archive when the status changes. Updates into or out of cancelled leave Today events, snapshots and the outbox untouched. The separate desktop cancel action records a Today transition.
 - `move PATH BUCKET` moves the file with its contents intact. An occupied name receives a numeric suffix. Protected tasks require desktop acceptance before archival unless cancelled.
-- `complete PATH` sets done and archives the note. `reopen PATH` restores active and removes the two completion dates. Both accept `--day YYYY-MM-DD` for the Today logical day, defaulting to the UTC date. Use the desktop app to review and accept protected completions.
+- `complete PATH` sets done and archives the note. `reopen PATH` restores active and removes the two completion dates. Both accept `--day YYYY-MM-DD` for the Today logical day. Without it the day follows the desktop: the civil date of the current time minus `tasks.today.dayStart`, in `tasks.timezone`, both from `~/.maru/settings.json`. A `task_management.timezone` in a loadable `workspace.config.yaml` overrides the time zone. When a setting is missing or unreadable, the command stops before writing and asks for `--day`. `update` and `move` never read these settings. Use the desktop app to review and accept protected completions.
 
 ## Storage boundaries
 

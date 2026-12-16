@@ -108,21 +108,25 @@ fn main() -> Result<()> {
         }
         _ => Workspace::open(&cli.workspace)?,
     };
-    // Explicit --day wins. Otherwise use the desktop's logical day, and
-    // refuse before any write when its settings cannot be read.
-    let change = |edit: Edit, action, day| {
-        let clock = match day {
-            Some(day) => Clock {
+    // Only Today transitions need a logical day. Explicit --day wins;
+    // otherwise use the desktop's, refusing before any write when its
+    // settings cannot be read. Other edits never consult the settings.
+    let today = |day: Option<NaiveDate>| -> Result<Clock> {
+        match day {
+            Some(day) => Ok(Clock {
                 day,
                 ..Clock::default()
-            },
+            }),
             None => {
                 let home = std::env::var_os("HOME")
-                    .or_else(|| std::env::var_os("USERPROFILE"))
-                    .map(std::path::PathBuf::from);
-                Clock::logical(&cli.workspace, home.as_deref(), Utc::now().fixed_offset())?
+                    .filter(|h| !h.is_empty())
+                    .or_else(|| std::env::var_os("USERPROFILE").filter(|h| !h.is_empty()))
+                    .map(PathBuf::from);
+                Clock::logical(&workspace, home.as_deref(), Utc::now().fixed_offset())
             }
-        };
+        }
+    };
+    let change = |edit: Edit, action, clock: Clock| {
         workspace.change(&edit.path, &edit.expected_revision, action, &clock)
     };
     let result = match cli.command {
@@ -170,11 +174,11 @@ fn main() -> Result<()> {
                 title: title.as_deref(),
                 status,
             },
-            None,
+            Clock::default(),
         ),
-        Command::Move { edit, bucket } => change(edit, Change::Move(&bucket), None),
-        Command::Complete { edit, day } => change(edit, Change::Complete, day),
-        Command::Reopen { edit, day } => change(edit, Change::Reopen, day),
+        Command::Move { edit, bucket } => change(edit, Change::Move(&bucket), Clock::default()),
+        Command::Complete { edit, day } => change(edit, Change::Complete, today(day)?),
+        Command::Reopen { edit, day } => change(edit, Change::Reopen, today(day)?),
     }?;
     println!("{}", serde_json::to_string(&result)?);
     Ok(())
