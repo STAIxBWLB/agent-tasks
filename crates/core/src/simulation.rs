@@ -1,5 +1,12 @@
 //! A fixture is the complete provider. No executable, credentials or network.
-use crate::{Workspace, revision, storage::atomic};
+//! The only other backend is the gws client in provider.rs, chosen solely by
+//! an explicit `task_management.provider: gws`.
+use crate::{
+    Workspace,
+    provider::{self, Called, Gws},
+    revision,
+    storage::atomic,
+};
 use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -17,6 +24,8 @@ pub(crate) struct Config {
 pub(crate) struct Settings {
     pub timezone: Option<String>,
     pub gws_binary: Option<String>,
+    pub provider: Option<String>,
+    pub gws_timeout_seconds: Option<u64>,
     pub google: Option<Google>,
 }
 #[derive(Deserialize)]
@@ -56,9 +65,13 @@ struct Fixture {
 
 pub(crate) struct Simulation {
     _lock: File,
-    file: PathBuf,
-    fixture: Fixture,
+    backend: Backend,
     pub settings: Settings,
+}
+
+enum Backend {
+    Fixture { file: PathBuf, fixture: Fixture },
+    Gws(Gws),
 }
 
 impl Workspace {
@@ -76,8 +89,26 @@ impl Workspace {
     }
 }
 
+/// The provider named in workspace.config.yaml, if any. A file that does not
+/// parse yields none, so the fixture checks report it as before.
+pub(crate) fn explicit_provider(ws: &Workspace) -> Result<Option<String>> {
+    Ok(fs::read(ws.checked("workspace.config.yaml")?)
+        .ok()
+        .and_then(|raw| serde_yaml::from_slice::<Config>(&raw).ok())
+        .and_then(|c| c.task_management.provider))
+}
+
 impl Simulation {
     pub fn open(ws: &Workspace, write: bool) -> Result<Self> {
+        // Only an explicit provider key leaves the fixture path. Anything the
+        // peek cannot read falls through to the fixture checks unchanged.
+        if let Some(name) = explicit_provider(ws)? {
+            ensure!(
+                name == "gws",
+                "unknown task_management.provider. Use gws, or remove the key for the offline fixture"
+            );
+            return Self::open_gws(ws);
+        }
         let file = ws.checked("atask-fixture.json")?;
         ensure!(
             file.is_file(),
@@ -113,14 +144,48 @@ impl Simulation {
         }
         Ok(Self {
             _lock: lock,
-            file,
-            fixture,
+            backend: Backend::Fixture { file, fixture },
             settings,
         })
     }
 
+    fn open_gws(ws: &Workspace) -> Result<Self> {
+        #[cfg(not(unix))]
+        ensure!(
+            ws.checked(".maru/atask.lock")?.is_file(),
+            "create an empty .maru/atask.lock in the workspace before using the gws provider"
+        );
+        let lock = ws.lock()?;
+        let config: Config = serde_yaml::from_slice(
+            &fs::read(ws.checked("workspace.config.yaml")?)
+                .context("cannot read configuration. Restore workspace.config.yaml")?,
+        )
+        .context("check task_management in workspace.config.yaml")?;
+        let settings = config.task_management;
+        let gws = Gws::open(
+            settings.gws_binary.as_deref().unwrap_or_default(),
+            settings.gws_timeout_seconds,
+            ws.checked(provider::RECEIPTS)?,
+        )?;
+        Ok(Self {
+            _lock: lock,
+            backend: Backend::Gws(gws),
+            settings,
+        })
+    }
+
+    /// True when calls reach a real client and need a durable marker first.
+    pub fn live(&self) -> bool {
+        matches!(self.backend, Backend::Gws(_))
+    }
+
     pub fn bridge_input(&self) -> Result<&Value> {
-        self.fixture
+        let Backend::Fixture { fixture, .. } = &self.backend else {
+            anyhow::bail!(
+                "calendar bridge reads fixture pages only. Live bridge sources are out of scope; run it in an isolated fixture"
+            );
+        };
+        fixture
             .other
             .get("bridge")
             .context("missing bridge input. Supply complete fixture pages")
@@ -182,25 +247,44 @@ impl Simulation {
     }
 
     pub fn has_receipt(&self, id: &str) -> bool {
-        self.fixture.receipts.contains_key(id)
+        match &self.backend {
+            Backend::Fixture { fixture, .. } => fixture.receipts.contains_key(id),
+            Backend::Gws(gws) => gws.receipt(id).is_some(),
+        }
     }
 
     pub fn save(&self) -> Result<()> {
-        atomic(
-            &self.file,
-            &serde_json::to_vec_pretty(&self.fixture)?,
-            false,
-        )
-        .context("cannot persist fake provider state. Check fixture permissions before retrying")
+        match &self.backend {
+            Backend::Fixture { file, fixture } => {
+                atomic(file, &serde_json::to_vec_pretty(fixture)?, false).context(
+                    "cannot persist fake provider state. Check fixture permissions before retrying",
+                )
+            }
+            Backend::Gws(gws) => gws.save(),
+        }
     }
 
     // A receipt and its effect share one atomic file. A crash before the local
     // record is marked synced will resume settlement without another call.
     pub fn receipt(&self, record: &Value) -> Result<Option<String>> {
-        let Some(r) = self.fixture.receipts.get(record["id"].as_str().unwrap()) else {
-            return Ok(None);
+        let key = record["id"].as_str().unwrap();
+        let (r, expected) = match &self.backend {
+            Backend::Fixture { fixture, .. } => match fixture.receipts.get(key) {
+                Some(r) => (r, result_id(record)),
+                None => return Ok(None),
+            },
+            // A real insert returns the provider's ID. A saved ID must match it.
+            Backend::Gws(gws) => match gws.receipt(key) {
+                Some(r) => (
+                    r,
+                    match record["googleTaskId"].as_str().unwrap() {
+                        "" => r["result"].as_str().unwrap_or_default().to_owned(),
+                        id => id.to_owned(),
+                    },
+                ),
+                None => return Ok(None),
+            },
         };
-        let expected = result_id(record);
         if r["intent"] != intent(record) {
             // The desktop can persist the returned ID before binding the note.
             // Only that one field may differ from the original insert intent.
@@ -219,19 +303,25 @@ impl Simulation {
         Ok(Some(expected))
     }
 
-    pub fn call(&mut self, record: &Value) -> Result<Option<String>> {
+    pub fn call(&mut self, record: &Value) -> Result<Called> {
+        let f = match &mut self.backend {
+            Backend::Fixture { fixture, .. } => fixture,
+            Backend::Gws(gws) => return Ok(gws.call(record, intent(record))),
+        };
         let key = record["id"].as_str().unwrap();
         let op = record["op"].as_str().unwrap();
         let original = record["googleTaskId"].as_str().unwrap();
         let id = result_id(record);
-        let f = &mut self.fixture;
         let failed = f.fail_once.iter().any(|s| s == key);
         let call =
             json!({"shim":self.settings.gws_binary,"record":key,"op":op,"id":id,"failed":failed});
         if failed {
             f.fail_once.retain(|s| s != key);
             f.calls.push(call);
-            return Ok(None);
+            return Ok(Called::Failed {
+                status: "retryNeeded",
+                error: crate::outbox::FAILED.into(),
+            });
         }
         let collection = if op.starts_with("calendar") {
             &mut f.events
@@ -271,7 +361,7 @@ impl Simulation {
         f.calls.push(call);
         f.receipts
             .insert(key.into(), json!({"intent":intent(record),"result":id}));
-        Ok(Some(id))
+        Ok(Called::Done(id))
     }
 }
 
