@@ -2,6 +2,7 @@
 use crate::{
     Status, Workspace,
     calendar::{Ledger, all_note_paths},
+    provider::Called,
     simulation::Simulation,
     storage::atomic,
     text,
@@ -14,7 +15,7 @@ use serde_json::{Value, json};
 use std::{collections::BTreeMap, fs, path::PathBuf};
 
 const OUTBOX: &str = ".maru/today/outbox";
-const FAILED: &str = "simulated failure. Run google retry with this id";
+pub(crate) const FAILED: &str = "simulated failure. Run google retry with this id";
 const RELEASED_DELETE: &str = "previous outcome not recorded. Check the fixture before replay";
 
 // Missing and default list names may refer to the same list.
@@ -873,13 +874,48 @@ impl Workspace {
                 let result = if receipt.is_some() {
                     receipt
                 } else {
+                    // A real client has no atomic receipt. Leave durable
+                    // evidence of the attempt first, so a crash during the
+                    // call is held as an unknown outcome, never resent.
+                    if sim.live() {
+                        record.data["status"] = json!("syncing");
+                        record.data["lastError"] = json!(
+                            "provider_outcome_unknown: gws call started and no result was recorded. Check the provider for this record before replay"
+                        );
+                        record.data["updatedAt"] = json!(Utc::now().to_rfc3339());
+                        record.save()?;
+                    }
                     let result = match sim.call(&record.data) {
-                        Ok(result) => result,
+                        Ok(Called::Done(id)) => Some(id),
+                        Ok(Called::Failed { status, error }) => {
+                            record.data["status"] = json!(status);
+                            record.data["lastError"] = json!(error);
+                            record.data.as_object_mut().unwrap().remove("nextRetryAt");
+                            if status == "retryNeeded" || error == FAILED {
+                                report.failed.push(id.clone());
+                            } else {
+                                report.held.insert(id.clone(), error);
+                            }
+                            None
+                        }
                         Err(error) => {
                             report.held.insert(id, format!("{error:#}"));
                             continue;
                         }
                     };
+                    let Some(result) = result else {
+                        sim.save()?;
+                        record.data["attempts"] = json!(
+                            record.data["attempts"]
+                                .as_u64()
+                                .unwrap_or(0)
+                                .saturating_add(1)
+                        );
+                        record.data["updatedAt"] = json!(Utc::now().to_rfc3339());
+                        record.save()?;
+                        continue;
+                    };
+                    let result = Some(result);
                     // call only stages the fake effect in memory. Promote before
                     // publishing it, leaving rejected preparations byte-identical.
                     if record.data["status"] == "prepared" {
