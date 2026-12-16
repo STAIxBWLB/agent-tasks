@@ -1,0 +1,43 @@
+name: Validate confirmed tags for task 21
+
+on:
+  push:
+    branches: [t21-image-release-list]
+    paths: ['.github/workflows/t21-release-list.yml']
+
+permissions:
+  contents: read
+
+concurrency:
+  group: t21-release-list
+  cancel-in-progress: false
+
+jobs:
+  compare:
+    if: github.repository == 'STAIxBWLB/agent-tasks'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 3
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          ref: b6831a60e5389b27c82d84e55d3969ad9c69cb57
+          persist-credentials: false
+      - run: python3 -B .github/scripts/test_image.py
+      - name: Check the release ordering without registry access
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          gh --version
+          python3 -B - <<'PY'
+          import sys
+          sys.path.insert(0, ".github/scripts")
+          import image
+          print("RESULT candidates", sorted(image.version_tags()))
+          for tag in ("v0.1.0", "v0.2.0"):
+              result = image.highest(tag)
+              print("RESULT", tag, "highest", result)
+              assert result == (tag == "v0.2.0")
+          assert image.api("releases/tags/v99999.9876.5432", missing_ok=True) is None
+          print("RESULT missing release skipped")
+          PY
