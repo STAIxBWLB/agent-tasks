@@ -98,14 +98,14 @@ jobs:
           set -euo pipefail
           stem="atask-$TAG-$TARGET"
           mkdir dist unpacked
-          install -m 644 LICENSE release/manifest.json stage/
+          install -m 644 LICENSE stage/
           export COPYFILE_DISABLE=1
           if [[ "$RUNNER_OS" == macOS ]]; then
             flags=(--uid 0 --gid 0 --uname root --gname root --no-xattrs --no-mac-metadata)
           else
             flags=(--owner=0 --group=0 --numeric-owner)
           fi
-          tar "${flags[@]}" -czf "dist/$stem.tar.gz" -C stage atask LICENSE manifest.json
+          tar "${flags[@]}" -czf "dist/$stem.tar.gz" -C stage atask LICENSE
           (cd dist && shasum -a 256 "$stem.tar.gz" > "$stem.sha256")
           tar -xzf "dist/$stem.tar.gz" -C unpacked
           (cd unpacked && ./atask manifest --json) > extracted.json
@@ -144,10 +144,10 @@ jobs:
             stem="atask-$TAG-$target"
             sha256sum "$stem.tar.gz" | cmp - "$stem.sha256" ||
               { echo "::error::Invalid checksum for $stem. Rebuild the archive and sidecar together."; exit 1; }
-            tar -tzf "$stem.tar.gz" | diff -u <(printf '%s\n' atask LICENSE manifest.json) - ||
-              { echo "::error::Unexpected contents in $stem. Check the staging directory and archive paths."; exit 1; }
-            tar -xOzf "$stem.tar.gz" manifest.json | cmp - ../release/manifest.json ||
-              { echo "::error::Wrong manifest in $stem. Rebuild from the same commit as release/manifest.json."; exit 1; }
+            tar -tzf "$stem.tar.gz" | diff -u <(printf '%s\n' atask LICENSE) - ||
+              { echo "::error::Unexpected contents in $stem. Pack only atask and LICENSE at the archive root."; exit 1; }
+            tar -xOzf "$stem.tar.gz" LICENSE | cmp - ../LICENSE ||
+              { echo "::error::Wrong license in $stem. Rebuild with LICENSE from this commit."; exit 1; }
           done
           cp ../release/manifest.json .
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
@@ -163,6 +163,8 @@ jobs:
     timeout-minutes: 10
     permissions:
       contents: write
+      id-token: write
+      attestations: write
     env:
       GH_REPO: ${{ github.repository }}
       GH_TOKEN: ${{ github.token }}
@@ -172,6 +174,9 @@ jobs:
         with:
           name: atask-${{ needs.version.outputs.tag }}
           path: dist
+      - uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-path: dist/*.tar.gz
       - name: Check the tag and draft before publication
         shell: bash
         run: |
