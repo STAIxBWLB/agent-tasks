@@ -7,17 +7,15 @@ Keep the workspace version in `Cargo.toml`, `Cargo.lock` and the version in
 `cargo test --locked --test manifest` to compare the CLI response with the
 file from an empty staging directory.
 
-Once [Release](../.github/workflows/release.yml) is on the default branch,
-start a dry run from the repository checkout. Replace `main` with the
-candidate branch to test it.
+Start a [Release](../.github/workflows/release.yml) dry run from the
+repository checkout. Replace `main` with the candidate branch to test it.
 
 ```sh
 gh workflow run release.yml --ref main
 ```
 
-While introducing the workflow, a push to a `release-preview/**` branch
-runs the same checks. Both paths have read-only repository access and skip
-`publish`. Check the run's commit, five native builds and `package` result.
+Manual runs have read-only repository access and skip `publish` even when
+started on a tag. Check the run's commit, five native builds and `package` result.
 Windows builds and probes `atask.exe` on `x86_64-pc-windows-msvc`. Each Unix
 job also unpacks its archive and runs the staged binary again.
 

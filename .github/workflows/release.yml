@@ -4,8 +4,6 @@ on:
   workflow_dispatch:
   push:
     tags: ['v*']
-    # Exercise the same read-only jobs before this workflow reaches main.
-    branches: ['release-preview/**']
 
 permissions:
   contents: read
