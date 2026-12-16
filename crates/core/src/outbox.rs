@@ -826,7 +826,21 @@ impl Workspace {
     }
 
     pub fn drain(&self) -> Result<DrainReport> {
-        let mut sim = Simulation::open(self, true)?;
+        self.drain_locked(Simulation::open(self, true)?)
+    }
+
+    /// Restrict MCP replay to the selected fixture. Check the same locked
+    /// backend used for the entire drain, before changing any records.
+    pub fn drain_fixture(&self) -> Result<DrainReport> {
+        let sim = Simulation::open(self, true)?;
+        ensure!(
+            !sim.live(),
+            "MCP drain requires an offline fixture. Use an isolated workspace with fake-gws"
+        );
+        self.drain_locked(sim)
+    }
+
+    fn drain_locked(&self, mut sim: Simulation) -> Result<DrainReport> {
         let mut ledger = Ledger::load(self)?;
         let mut records = self.records()?;
         let mut report = DrainReport::default();

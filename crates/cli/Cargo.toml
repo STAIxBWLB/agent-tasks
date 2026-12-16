@@ -9,6 +9,7 @@ license.workspace = true
 anyhow.workspace = true
 serde_json.workspace = true
 atask-core = { path = "../core" }
+atask-mcp = { path = "../mcp" }
 chrono.workspace = true
 clap = { version = "4", features = ["derive"] }
 
@@ -28,3 +29,7 @@ path = "../../tests/reconciliation.rs"
 [[test]]
 name = "manifest"
 path = "../../tests/manifest.rs"
+
+[[test]]
+name = "mcp"
+path = "../../tests/mcp.rs"

@@ -205,6 +205,23 @@ pub fn logical_day(now: DateTime<Tz>, day_start: NaiveTime) -> NaiveDate {
 const PASS_DAY: &str = "Pass --day YYYY-MM-DD to choose the logical day explicitly";
 
 impl Clock {
+    /// CLI and MCP transitions resolve the day before any write. An explicit
+    /// day bypasses settings, including on platforms without an implicit day.
+    pub fn for_day(ws: &Workspace, day: Option<NaiveDate>) -> Result<Self> {
+        if let Some(day) = day {
+            return Ok(Self {
+                day,
+                ..Self::default()
+            });
+        }
+        let home = std::env::var_os("HOME");
+        Self::logical(
+            ws,
+            home.as_deref().map(Path::new),
+            Utc::now().fixed_offset(),
+        )
+    }
+
     /// Resolve an implicit day only for the supported desktop settings subset.
     /// The caller supplies HOME directly so an empty value cannot trigger a
     /// fallback to another profile. Explicit days bypass this path entirely.
