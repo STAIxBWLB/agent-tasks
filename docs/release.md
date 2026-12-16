@@ -43,7 +43,10 @@ archive basename including `.tar.gz`.
 | System | arm64 | x86_64 |
 | --- | --- | --- |
 | macOS | `aarch64-apple-darwin` | `x86_64-apple-darwin` |
-| Linux (glibc) | `aarch64-unknown-linux-gnu` | `x86_64-unknown-linux-gnu` |
+| Linux (glibc 2.34 or later) | `aarch64-unknown-linux-gnu` | `x86_64-unknown-linux-gnu` |
+
+Both Linux jobs also run the extracted binary's manifest command in a
+network-isolated glibc 2.34 container and compare it with the native output.
 
 The asset names follow the `alean` entry in Suite's `catalog/v1.toml` and
 the installer in `crates/suite-catalog/src/release.rs`. Each archive contains
@@ -69,8 +72,14 @@ only the tool name and version. Suite owns catalog registration and activation.
    Only a new matching tag push can attest the four archives, upload a draft
    and publish it after a byte comparison and tag check. Prerelease versions
    are marked as such.
-   If publication fails, inspect the tag, draft and published assets before
-   retrying. The workflow refuses to replace an existing release or draft.
+   After the publish request, the workflow checks the same release ID, tag,
+   draft flag and publication timestamp even if the response was lost.
+   It does not repeat an uncertain write.
+   If the tag now points to another commit, the workflow attempts to return
+   that release to draft and verifies the result. A failed tag lookup leaves
+   the confirmed public release unchanged. If the run fails, inspect the
+   release ID and compare the tag with the approved commit before taking
+   action. A rerun refuses to replace an existing release or draft.
 4. Download the assets from the release into a fresh directory and rerun
    the checks against the approved checkout. Verify each archive's build
    provenance against this repository's Release workflow.

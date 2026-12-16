@@ -111,6 +111,18 @@ jobs:
           (cd unpacked && ./atask manifest --json) > extracted.json
           cmp actual.json extracted.json ||
             { echo "::error::The archived binary returned a different manifest. Check the staged files and rebuild."; exit 1; }
+      - name: Probe the Linux archive on glibc 2.34
+        if: runner.os == 'Linux'
+        run: |
+          set -euo pipefail
+          # AlmaLinux 9 multi-architecture index for both native Linux runners.
+          docker run --rm --network none --read-only \
+            --volume "$PWD/unpacked/atask:/opt/atask:ro" \
+            quay.io/almalinuxorg/almalinux@sha256:b47d8370be0b2981b257c5ecbb02ead92be6c9a248502e84de149ee51c1eaf2f \
+            /bin/sh -ec 'test "$(getconf GNU_LIBC_VERSION)" = "glibc 2.34" && /opt/atask manifest --json' > baseline.json ||
+            { echo "::error::The glibc 2.34 probe failed. Check the image pull and the binary's shared library requirements."; exit 1; }
+          cmp actual.json baseline.json ||
+            { echo "::error::Manifest differs on glibc 2.34. Check the Linux binary and its runtime requirements."; exit 1; }
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: runner.os != 'Windows'
         with:
@@ -177,13 +189,20 @@ jobs:
       - uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
         with:
           subject-path: dist/*.tar.gz
-      - name: Check the tag and draft before publication
+      - name: Verify the draft, publish and confirm the release
         shell: bash
         run: |
           set -euo pipefail
+          read_tag_head() {
+            local sha
+            sha=$(gh api "repos/$GH_REPO/commits/refs/tags/$TAG" --jq .sha) || return 1
+            [[ "$sha" =~ ^[0-9a-f]{40}$ ]] || return 1
+            echo "$sha"
+          }
           check_tag() {
             local sha
-            sha=$(gh api "repos/$GH_REPO/commits/refs/tags/$TAG" --jq .sha)
+            sha=$(read_tag_head) ||
+              { echo "::error::Cannot verify $TAG. Check the tag and repository access before retrying."; exit 1; }
             [[ "$sha" == "$GITHUB_SHA" ]] ||
               { echo "::error::The tag moved. Inspect the tag and release before retrying."; exit 1; }
           }
@@ -200,6 +219,26 @@ jobs:
           gh release download "$TAG" --dir uploaded
           diff -qr dist uploaded ||
             { echo "::error::Draft assets differ from the verified files. Inspect the upload before retrying."; exit 1; }
+
+          # A lost response can hide a successful write. Read the same ID
+          # after either outcome and never repeat an uncertain PATCH.
+          set_draft() {
+            local expected=$1 release="repos/$GH_REPO/releases/$draft"
+            gh api --silent -X PATCH "$release" -F "draft=$expected" ||
+              echo "::warning::No successful update response for release $draft. Checking its state on GitHub."
+            gh api "$release" | jq -se --argjson id "$draft" --arg tag "$TAG" --argjson expected "$expected" '
+              length == 1 and (.[0] |
+                .id == $id and .tag_name == $tag and .draft == $expected and
+                ($expected or (.published_at | type == "string" and length > 0)))' >/dev/null
+          }
           check_tag
-          gh api --silent -X PATCH "repos/$GH_REPO/releases/$draft" -F draft=false
-          check_tag
+          set_draft false ||
+            { echo "::error::Publication of release $draft is unconfirmed. Inspect its tag and draft state before retrying."; exit 1; }
+          actual=$(read_tag_head) ||
+            { echo "::error::Release $draft is public but $TAG could not be verified. Check the tag against $GITHUB_SHA before taking action."; exit 1; }
+          if [[ "$actual" != "$GITHUB_SHA" ]]; then
+            set_draft true ||
+              { echo "::error::$TAG moved. Release $draft may still be public. Inspect it and withdraw the mismatched release."; exit 1; }
+            echo "::error::$TAG moved after publication. Release $draft is back in draft. Review the tag and assets before retrying."
+            exit 1
+          fi
