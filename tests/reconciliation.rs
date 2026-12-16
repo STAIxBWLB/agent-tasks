@@ -3303,6 +3303,7 @@ case "$mode" in
   userrate) printf '{{"error":{{"code":403,"errors":[{{"reason":"userRateLimitExceeded"}}]}}}}\n' >&2; exit 1 ;;
   quota) printf '{{"error":{{"code":403,"errors":[{{"reason":"quotaExceeded"}}]}}}}\n' >&2; exit 1 ;;
   organizer) printf '{{"error":{{"code":403,"errors":[{{"reason":"forbiddenForNonOrganizer"}}]}}}}\n' >&2; exit 1 ;;
+  mixed) printf 'warning: rateLimitExceeded earlier\n'; printf '{{"error":{{"code":500,"errors":[{{"reason":"backendError"}}]}}}}\n' >&2; exit 1 ;;
   denied) printf '{{"error":{{"code":403,"message":"The caller does not have permission"}}}}\n' >&2; exit 1 ;;
   tree) sh -c 'sleep 30 & echo $! > "$0/grandchild"; wait' "$here" ;;
   serveronce)
@@ -3444,6 +3445,8 @@ fn gws_failures_map_to_recognized_states_without_leaking_output() {
             false,
         ),
         ("server", "authBlocked", "provider_outcome_unknown:", false),
+        // A server error wins over a stray rate-limit warning in the output.
+        ("mixed", "authBlocked", "provider_outcome_unknown:", false),
         (
             "slow",
             "authBlocked",
@@ -3624,13 +3627,49 @@ fn gws_timeout_kills_the_whole_process_tree() {
     let out = cli(root, &["google", "retry", &id]).output().unwrap();
     let error = String::from_utf8_lossy(&out.stderr);
     assert!(!out.status.success());
+    let file = root.canonicalize().unwrap().join(record_path(&id));
     for expected in [
-        "atask google status",
-        "check that calendar",
-        ".maru/today/gws-receipts.json",
-        &format!("atask google retry {id}"),
+        "the calendar named by calendarId",
+        &file.display().to_string(),
+        &format!("google retry {id}"),
     ] {
         assert!(error.contains(expected), "{expected}: {error}");
     }
-    assert!(!error.contains("fixture"), "{error}");
+    assert!(
+        !error.contains("fixture") && !error.contains("receipt in"),
+        "{error}"
+    );
+
+    // Status shows the destination and record file the recovery names.
+    let status = ok(root, STATUS);
+    let row = status
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|r| r["id"] == json!(id))
+        .unwrap();
+    assert!(
+        row["calendarId"].is_string() && row["taskPath"].is_string(),
+        "{row}"
+    );
+    assert_eq!(row["recordFile"], json!(file.display().to_string()));
+
+    // Follow it: the stub created nothing, so remove lastError, retry,
+    // drain. Exactly one insert follows the timed-out call.
+    let mut record = get(root, &record_path(&id));
+    assert!(
+        record["lastError"]
+            .as_str()
+            .unwrap()
+            .contains("it and its child processes were stopped"),
+        "{record}"
+    );
+    record.as_object_mut().unwrap().remove("lastError");
+    save(root, &record_path(&id), &record);
+    stub.mode("ok");
+    ok(root, &["google", "retry", &id]);
+    assert_eq!(ok(root, DRAIN)["synced"], json!([id]));
+    let calls = stub.calls();
+    assert_eq!(calls.len(), 2, "{calls:?}");
+    assert!(calls[1].contains(" insert "), "{calls:?}");
 }

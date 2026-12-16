@@ -97,6 +97,7 @@ dependencies = [
  "tempfile",
  "uuid",
  "walkdir",
+ "windows-sys",
 ]
 
 [[package]]

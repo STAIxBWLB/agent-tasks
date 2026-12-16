@@ -60,6 +60,9 @@ const UNKNOWN: &str = "provider_outcome_unknown:";
 /// so the record stays held for a person instead of retrying.
 /// Not recognized on purpose: retrying cannot fix a missing permission.
 const PERMISSION_DENIED: &str = "provider_permission_denied: the signed-in account may not change this event or calendar. Ask the calendar owner for edit access (\"Make changes to events\"), or for an event you do not organize, change it from the organizer's account. Then reconcile the record";
+/// Tasks has no shared owner to ask: a denial means the gws login lacks the
+/// Tasks write scope or the list is not the account's own.
+const TASKS_PERMISSION_DENIED: &str = "provider_permission_denied: the signed-in account may not change this task list. Sign in to gws again granting the Google Tasks scope (https://www.googleapis.com/auth/tasks), and check googleTaskListId names one of the account's own lists. Then reconcile the record";
 const NOT_FOUND: &str = "provider_rejected_not_found: the remote object or list does not exist. Inspect it with google status and reconcile the note";
 
 pub(crate) struct Gws {
@@ -134,8 +137,12 @@ impl Gws {
                 status: "retryNeeded",
                 error: NO_EFFECT.into(),
             },
-            Run::Timeout => unknown(format!(
-                "gws did not finish within {}s and was stopped",
+            Run::Timeout { stopped: true } => unknown(format!(
+                "gws did not finish within {}s and it and its child processes were stopped",
+                self.timeout.as_secs()
+            )),
+            Run::Timeout { stopped: false } => unknown(format!(
+                "gws did not finish within {}s and stopping its child processes could not be confirmed, so a client may still be running. Check for gws or node processes before any recovery",
                 self.timeout.as_secs()
             )),
             Run::Exit {
@@ -156,7 +163,14 @@ impl Gws {
                 code,
                 stdout,
                 stderr,
-            } => classify(code, &[stdout.as_slice(), stderr.as_slice()].concat()),
+            } => classify(
+                code,
+                &[stdout.as_slice(), stderr.as_slice()].concat(),
+                record["op"]
+                    .as_str()
+                    .unwrap_or_default()
+                    .starts_with("calendar"),
+            ),
         };
         if let Called::Done(id) = &called {
             self.receipts
@@ -179,6 +193,11 @@ impl Gws {
         let Ok(mut child) = command.spawn() else {
             return Run::Spawn;
         };
+        // Windows has no process groups to signal. A job object created
+        // before the launcher can start its client tracks every descendant,
+        // including ones that outlive the launcher.
+        #[cfg(windows)]
+        let job = job::Job::attach(&child);
         // Drain both pipes so a chatty client cannot block on a full pipe.
         let mut readers = [
             child.stdout.take().map(drain),
@@ -189,23 +208,31 @@ impl Gws {
             match child.try_wait() {
                 Ok(Some(status)) => break Some(status),
                 Ok(None) if Instant::now() < deadline => thread::sleep(Duration::from_millis(20)),
-                _ => {
-                    kill_tree(&mut child);
-                    break None;
-                }
+                _ => break None,
             }
         };
         // A killed client can leave grandchildren holding the pipes. Do not
         // wait for them: the timeout bounds the whole call.
         let Some(status) = status else {
-            return Run::Timeout;
+            return Run::Timeout {
+                stopped: kill_tree(
+                    &mut child,
+                    #[cfg(windows)]
+                    &job,
+                ),
+            };
         };
         // A descendant can keep a pipe open after gws exits. The same
         // deadline bounds collecting its output.
         while readers.iter().flatten().any(|h| !h.is_finished()) {
             if Instant::now() >= deadline {
-                kill_tree(&mut child);
-                return Run::Timeout;
+                return Run::Timeout {
+                    stopped: kill_tree(
+                        &mut child,
+                        #[cfg(windows)]
+                        &job,
+                    ),
+                };
             }
             thread::sleep(Duration::from_millis(20));
         }
@@ -223,30 +250,131 @@ impl Gws {
     }
 }
 
-/// Stop the client and everything it started. Unix signals the process
-/// group created at spawn; Windows uses taskkill /T for the process tree.
-/// Both are system tools, so no crate is added.
-fn kill_tree(child: &mut std::process::Child) {
-    let pid = child.id().to_string();
+/// Stop the client and everything it started, and report whether that is
+/// confirmed. Unix signals the process group created at spawn through the
+/// absolute `/bin/kill` (no PATH lookup), waits a bounded time for it and
+/// checks that the group is gone. Windows terminates the job object.
+fn kill_tree(child: &mut std::process::Child, #[cfg(windows)] job: &Option<job::Job>) -> bool {
     #[cfg(unix)]
-    let _ = Command::new("kill")
-        .args(["-KILL", "--", &format!("-{pid}")])
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status();
+    let stopped = {
+        let group = format!("-{}", child.id());
+        let signal = |args: &[&str]| {
+            let Ok(mut helper) = Command::new("/bin/kill")
+                .args(args)
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn()
+            else {
+                return None;
+            };
+            let deadline = Instant::now() + Duration::from_secs(2);
+            loop {
+                match helper.try_wait() {
+                    Ok(Some(status)) => return Some(status.success()),
+                    Ok(None) if Instant::now() < deadline => {
+                        thread::sleep(Duration::from_millis(10))
+                    }
+                    _ => {
+                        let _ = helper.kill();
+                        let _ = helper.wait();
+                        return None;
+                    }
+                }
+            }
+        };
+        let sent = signal(&["-KILL", "--", &group]) == Some(true);
+        let _ = child.kill();
+        let _ = child.wait();
+        // `kill -0` on the group fails once no member is left.
+        let deadline = Instant::now() + Duration::from_secs(2);
+        sent && loop {
+            match signal(&["-0", "--", &group]) {
+                Some(false) => break true,
+                Some(true) if Instant::now() < deadline => thread::sleep(Duration::from_millis(20)),
+                _ => break false,
+            }
+        }
+    };
     #[cfg(windows)]
-    let _ = Command::new("taskkill")
-        .args(["/PID", &pid, "/T", "/F"])
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status();
-    let _ = child.kill();
-    let _ = child.wait();
+    let stopped = {
+        let stopped = job.as_ref().is_some_and(job::Job::terminate);
+        let _ = child.kill();
+        let _ = child.wait();
+        stopped
+    };
+    #[cfg(not(any(unix, windows)))]
+    let stopped = {
+        let _ = child.kill();
+        let _ = child.wait();
+        false
+    };
+    stopped
+}
+
+#[cfg(windows)]
+mod job {
+    //! A kill-on-close job object around one gws call. windows-sys is
+    //! already in the build through tempfile; this only names it directly.
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::{
+        Foundation::{CloseHandle, HANDLE},
+        System::JobObjects::{
+            AssignProcessToJobObject, CreateJobObjectW, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
+            JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JobObjectExtendedLimitInformation,
+            SetInformationJobObject, TerminateJobObject,
+        },
+    };
+
+    pub(super) struct Job(HANDLE);
+
+    impl Job {
+        /// None when the job cannot be set up; the timeout then reports the
+        /// cleanup as unconfirmed.
+        pub(super) fn attach(child: &std::process::Child) -> Option<Self> {
+            // SAFETY: plain Win32 calls on handles this function owns or
+            // borrows from a live Child; the job handle is closed on drop.
+            unsafe {
+                let handle = CreateJobObjectW(std::ptr::null(), std::ptr::null());
+                if handle.is_null() {
+                    return None;
+                }
+                let job = Self(handle);
+                let mut info: JOBOBJECT_EXTENDED_LIMIT_INFORMATION = std::mem::zeroed();
+                info.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+                let set = SetInformationJobObject(
+                    job.0,
+                    JobObjectExtendedLimitInformation,
+                    (&raw const info).cast(),
+                    std::mem::size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32,
+                );
+                let assigned = AssignProcessToJobObject(job.0, child.as_raw_handle() as HANDLE);
+                (set != 0 && assigned != 0).then_some(job)
+            }
+        }
+
+        pub(super) fn terminate(&self) -> bool {
+            // SAFETY: self.0 is a valid job handle until drop.
+            unsafe { TerminateJobObject(self.0, 1) != 0 }
+        }
+    }
+
+    impl Drop for Job {
+        fn drop(&mut self) {
+            // SAFETY: closing the handle this Job owns; kill-on-close stops
+            // anything still in the job.
+            unsafe {
+                CloseHandle(self.0);
+            }
+        }
+    }
 }
 
 enum Run {
     Spawn,
-    Timeout,
+    Timeout {
+        stopped: bool,
+    },
     Exit {
         code: Option<i32>,
         stdout: Vec<u8>,
@@ -271,12 +399,19 @@ fn unknown(detail: String) -> Called {
 
 // Only definite rejections count as no effect. Anything else, including a
 // signal or a server error, may have been applied and stays held.
-fn classify(code: Option<i32>, out: &[u8]) -> Called {
+fn classify(code: Option<i32>, out: &[u8], calendar: bool) -> Called {
     let text = String::from_utf8_lossy(out).to_lowercase();
     let has = |needle: &str| text.contains(needle);
     let Some(code) = code else {
         return unknown("gws was terminated by a signal".into());
     };
+    // A structured server error may have been applied. It wins over any
+    // other text in the output, so a stray warning cannot release it.
+    if has("\"code\": 5") || has("\"code\":5") {
+        return unknown(format!(
+            "gws reported a server error and exited with status {code}"
+        ));
+    }
     // Classify a 403 by its reason first: only credential failures mean
     // re-authenticate. A disabled API is a 403 that signing in cannot fix.
     if has("accessnotconfigured") {
@@ -315,7 +450,11 @@ fn classify(code: Option<i32>, out: &[u8]) -> Called {
     if has("\"code\": 403") || has("\"code\":403") || has("forbidden") {
         return Called::Failed {
             status: "retryNeeded",
-            error: PERMISSION_DENIED.into(),
+            error: if calendar {
+                PERMISSION_DENIED.into()
+            } else {
+                TASKS_PERMISSION_DENIED.into()
+            },
         };
     }
     // Same terms as the desktop's is_terminal_error.

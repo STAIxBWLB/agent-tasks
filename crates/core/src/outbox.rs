@@ -170,6 +170,47 @@ impl Record {
 
     // Clearing the ID leaves an ordinary retryNeeded insert, so name the
     // retry step when drain alone would hold it again.
+    // Recovery for an unknown live outcome. It never asks for a hand-written
+    // receipt: the next step is always a fresh, idempotent call, after the
+    // person removed any effect a repeat could duplicate.
+    fn live_recovery(&self) -> String {
+        let id = self.id();
+        let file = self.path.display();
+        // .maru/today/outbox/<id>.json -> workspace root
+        let root = self
+            .path
+            .ancestors()
+            .nth(4)
+            .map(|p| p.display().to_string())
+            .unwrap_or_else(|| ".".into());
+        let ws = format!("atask --workspace '{root}'");
+        let r = &self.data;
+        let op = r["op"].as_str().unwrap_or_default();
+        let calendar = op.starts_with("calendar");
+        let place = if calendar {
+            "the calendar named by calendarId"
+        } else {
+            "the task list named by googleTaskListId (@default when absent)"
+        };
+        let release = format!(
+            "remove lastError from {file} and run `{ws} google retry {id}`, then `{ws} google drain`"
+        );
+        let step = match (op, self.new_insert()) {
+            (_, true) => format!(
+                "Look in {place} for an item created for this record (its fields are in {file}). If one exists, delete it so the replay cannot duplicate it. Then {release}. Replay inserts it once"
+            ),
+            ("calendarDelete" | "delete", _) => format!(
+                "Look in {place} for the item with this record's googleTaskId. If it still exists, {release}. If it is already gone, keep the record held: no offline settlement exists for a delete without a receipt"
+            ),
+            _ => format!(
+                "Replaying this record sends the same fields again to the item with its googleTaskId, so it is safe whether or not the first call was applied. To release it, {release}"
+            ),
+        };
+        format!(
+            "uncertain or interrupted record {id} has no matching receipt, so the gws call may or may not have changed {place}. {step}"
+        )
+    }
+
     fn link_retry_guidance(&self) -> String {
         let next = if self.due() {
             "google drain again".to_owned()
@@ -237,9 +278,7 @@ impl Record {
                 || error.starts_with("write_back_failed:")
             {
                 if sim.live() {
-                    bail!(
-                        "uncertain or interrupted record {id} has no matching receipt. The gws call may have changed the destination. Run `atask google status` to see this record's calendarId (or task list) and taskPath, then check that calendar for the event. If it exists, record its ID as this record's receipt in .maru/today/gws-receipts.json and run `atask google drain`. If it does not, remove lastError from the record and run `atask google retry {id}`, then `atask google drain`"
-                    );
+                    bail!("{}", self.live_recovery());
                 }
                 bail!(
                     "uncertain or interrupted record {id} has no matching receipt. Reconcile the original fixture and restore its receipt before running google drain"
@@ -496,11 +535,16 @@ impl Workspace {
             .records()?
             .into_iter()
             .map(|r| {
+                let file = r.path.display().to_string();
                 let v = r.data;
+                // The destination and record file are what a held live
+                // record's recovery tells the operator to inspect.
                 json!({
                     "id": v["id"], "op": v["op"], "status": v["status"],
                     "googleTaskId": v["googleTaskId"], "attempts": v["attempts"],
-                    "lastError": v["lastError"], "nextRetryAt": v["nextRetryAt"]
+                    "lastError": v["lastError"], "nextRetryAt": v["nextRetryAt"],
+                    "calendarId": v["calendarId"], "googleTaskListId": v["googleTaskListId"],
+                    "taskPath": v["taskPath"], "recordFile": file
                 })
             })
             .collect())
