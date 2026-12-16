@@ -173,7 +173,7 @@ impl Record {
     // Recovery for an unknown live outcome. It never asks for a hand-written
     // receipt: the next step is always a fresh, idempotent call, after the
     // person removed any effect a repeat could duplicate.
-    fn live_recovery(&self) -> String {
+    fn live_recovery(&self, ledger: &Ledger) -> String {
         let id = self.id();
         let file = self.path.display();
         // .maru/today/outbox/<id>.json -> workspace root
@@ -183,7 +183,8 @@ impl Record {
             .nth(4)
             .map(|p| p.display().to_string())
             .unwrap_or_else(|| ".".into());
-        let ws = format!("atask --workspace '{root}'");
+        // POSIX single quoting: a ' in the path becomes '\''.
+        let ws = format!("atask --workspace '{}'", root.replace('\'', "'\\''"));
         let r = &self.data;
         let op = r["op"].as_str().unwrap_or_default();
         let calendar = op.starts_with("calendar");
@@ -196,6 +197,10 @@ impl Record {
             "remove lastError from {file} and run `{ws} google retry {id}`, then `{ws} google drain`"
         );
         let step = match (op, self.new_insert()) {
+            _ if !self.new_insert() && ledger.unbound(r) => format!(
+                "Its saved ID has no ledger binding, so retry cannot release it. Keep lastError in {file}. Confirm the item with that ID belongs to {} and reconcile ownership as docs/outbox-recovery.md Q1 describes before any replay",
+                r["taskPath"].as_str().unwrap_or("its note")
+            ),
             (_, true) => format!(
                 "Look in {place} for an item created for this record (its fields are in {file}). If one exists, delete it so the replay cannot duplicate it. Then {release}. Replay inserts it once"
             ),
@@ -278,7 +283,7 @@ impl Record {
                 || error.starts_with("write_back_failed:")
             {
                 if sim.live() {
-                    bail!("{}", self.live_recovery());
+                    bail!("{}", self.live_recovery(ledger));
                 }
                 bail!(
                     "uncertain or interrupted record {id} has no matching receipt. Reconcile the original fixture and restore its receipt before running google drain"
