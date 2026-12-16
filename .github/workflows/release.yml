@@ -84,7 +84,23 @@ jobs:
         run: |
           set -euo pipefail
           rustup toolchain install 1.93.0 --profile minimal --target "$TARGET"
-          cargo +1.93.0 build --release --locked --target "$TARGET" --bin atask
+          if [[ "$RUNNER_OS" == Linux ]]; then
+            # Pin both native wheels (x86_64 and aarch64) for each build tool.
+            python3 -m venv "$RUNNER_TEMP/zig"
+            export PATH="$RUNNER_TEMP/zig/bin:$PATH"
+            python -m pip install --only-binary=:all: --require-hashes -r /dev/stdin <<'WHEELS'
+          cargo-zigbuild==0.23.4 \
+              --hash=sha256:0a149a2a07b9513d422efa9cc23e1add9741f08abe86845fa418eaeb4cca7931 \
+              --hash=sha256:9f848addf9ca16e8df52b4a86eb41f7555bb4205aea117ad521f501a307129f5
+          ziglang==0.16.0 \
+              --hash=sha256:9fcda73f62b851dd72a54b710ad40a209896db14cfb13649e62191243556342b \
+              --hash=sha256:e27d409812b11e0fb89ed0200cf2e55b6464d43f9461553104e4a4f9a94a1fd5
+          WHEELS
+            cargo +1.93.0 fetch --locked
+            cargo +1.93.0 zigbuild --locked --offline --release --target "$TARGET.2.34" --bin atask
+          else
+            cargo +1.93.0 build --release --locked --target "$TARGET" --bin atask
+          fi
           binary=atask
           if [[ "$RUNNER_OS" == Windows ]]; then binary=atask.exe; fi
           mkdir stage
@@ -92,6 +108,26 @@ jobs:
           (cd stage && "./$binary" manifest --json) > actual.json
           jq -es 'length == 2 and .[0] == .[1]' release/manifest.json actual.json ||
             { echo "::error::Binary manifest mismatch. Align release/manifest.json with the atask crate."; exit 1; }
+      - name: Reject Linux symbols newer than glibc 2.34
+        if: runner.os == 'Linux'
+        run: |
+          set -euo pipefail
+          LC_ALL=C objdump -T stage/atask | awk '
+            match($0, /GLIBC_[0-9]+(\.[0-9]+)+/) {
+              seen = 1
+              n = split(substr($0, RSTART + 6, RLENGTH - 6), v, /[.]/)
+              newer = v[1] > 2 || (v[1] == 2 && v[2] > 34)
+              if (v[1] == 2 && v[2] == 34)
+                for (i = 3; i <= n; i++) if (v[i] > 0) newer = 1
+              if (newer) {
+                print "::error::Symbol above the glibc 2.34 floor: " $0
+                failed = 1
+              }
+            }
+            END {
+              if (!seen) print "::error::No GLIBC versions found. Check the Linux binary and objdump."
+              exit (!seen || failed)
+            }'
       - name: Create and test the Suite archive
         if: runner.os != 'Windows'
         run: |
