@@ -22,6 +22,7 @@ jobs:
       actions: read
     outputs:
       tag: ${{ steps.validate.outputs.tag }}
+      stable: ${{ steps.validate.outputs.stable }}
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
@@ -41,6 +42,9 @@ jobs:
             exit 1
           fi
           echo "tag=v$version" >> "$GITHUB_OUTPUT"
+          if [[ "$version" =~ ^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]]; then
+            echo "stable=true" >> "$GITHUB_OUTPUT"
+          fi
       - name: Require successful main CI for the tagged commit
         if: github.event_name == 'push' && github.ref_type == 'tag'
         env:
@@ -171,89 +175,11 @@ jobs:
   container:
     if: github.event_name == 'workflow_dispatch'
     needs: [version, package]
-    runs-on: ubuntu-24.04
-    timeout-minutes: 15
-    env:
-      TAG: ${{ needs.version.outputs.tag }}
-    steps:
-      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
-        with:
-          persist-credentials: false
-      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
-        with:
-          name: atask-${{ needs.version.outputs.tag }}
-          path: dist
-      - name: Stage only the verified Linux release files
-        working-directory: dist
-        run: |
-          set -euo pipefail
-          for arch in amd64 arm64; do
-            case "$arch" in
-              amd64) cpu=x86_64 ;;
-              arm64) cpu=aarch64 ;;
-            esac
-            stem="atask-$TAG-$cpu-unknown-linux-gnu"
-            sha256sum "$stem.tar.gz" | cmp - "$stem.sha256" ||
-              { echo "::error::Invalid checksum for $stem. Rebuild the matching archive and sidecar."; exit 1; }
-            mkdir -p "../assets/$arch"
-            tar -xzf "$stem.tar.gz" -C "../assets/$arch" atask LICENSE
-          done
-      - name: Build both platforms into one local OCI archive
-        run: |
-          set -euo pipefail
-          docker buildx create --driver docker-container --use
-          docker buildx build -f Containerfile --platform linux/amd64,linux/arm64 \
-            --network none --provenance=false --sbom=false \
-            --label "org.opencontainers.image.source=https://github.com/$GITHUB_REPOSITORY" \
-            --label "org.opencontainers.image.revision=$GITHUB_SHA" \
-            --label "org.opencontainers.image.version=${TAG#v}" \
-            --output type=oci,dest=atask.oci.tar assets
-          sha256sum atask.oci.tar > atask.oci.tar.sha256
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: atask-${{ needs.version.outputs.tag }}-oci
-          path: atask.oci.tar*
-          if-no-files-found: error
-
-  container-smoke:
-    if: github.event_name == 'workflow_dispatch'
-    needs: [version, container]
-    runs-on: ${{ matrix.os }}
-    timeout-minutes: 10
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - {os: ubuntu-24.04, arch: amd64}
-          - {os: ubuntu-24.04-arm, arch: arm64}
-    env:
-      ARCH: ${{ matrix.arch }}
-      TAG: ${{ needs.version.outputs.tag }}
-    steps:
-      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
-        with:
-          name: atask-${{ needs.version.outputs.tag }}-oci
-      - name: Load the native image and read an isolated task
-        run: |
-          set -euo pipefail
-          sha256sum -c atask.oci.tar.sha256
-          if ! command -v skopeo >/dev/null; then
-            sudo apt-get update
-            sudo apt-get install -y --no-install-recommends skopeo
-          fi
-          skopeo --override-os linux --override-arch "$ARCH" copy --format v2s2 \
-            oci-archive:atask.oci.tar docker-daemon:atask:smoke
-          docker image inspect atask:smoke |
-            jq -e --arg arch "$ARCH" '.[0] | .Os == "linux" and .Architecture == $arch and .Config.User == "65532:65532"'
-          args=(--rm --pull never --network none --read-only --cap-drop ALL)
-          docker run "${args[@]}" atask:smoke --version | tee version.txt
-          grep -Fxq "atask ${TAG#v}" version.txt
-          mkdir -p fixture/{.maru,tasks/active}
-          printf '%s\n' '---' 'taskId: smoke-1' 'title: Pack' 'status: active' '---' > fixture/tasks/active/demo.md
-          chmod -R a+rX fixture
-          docker run "${args[@]}" --volume "$PWD/fixture:/workspace:ro" \
-            atask:smoke show tasks/active/demo.md | tee result.json
-          jq -e '.taskId == "smoke-1" and .path == "tasks/active/demo.md" and .title == "Pack" and .status == "active"' result.json
+    uses: ./.github/workflows/container.yml
+    with:
+      tag: ${{ needs.version.outputs.tag }}
+      revision: ${{ github.sha }}
+      artifact: atask-${{ needs.version.outputs.tag }}
 
   publish:
     if: github.event_name == 'push' && github.ref_type == 'tag' && startsWith(github.ref, 'refs/tags/v') && github.event.created && !github.event.deleted
@@ -329,3 +255,16 @@ jobs:
             echo "::error::$TAG moved after publication. Release $draft is back in draft. Review the tag and assets before retrying."
             exit 1
           fi
+
+  # Releases created with GITHUB_TOKEN do not trigger a release workflow.
+  image:
+    needs: [version, publish]
+    if: github.event_name == 'push' && github.ref_type == 'tag' && needs.publish.result == 'success' && needs.version.outputs.stable == 'true'
+    permissions:
+      contents: read
+      packages: write
+      id-token: write
+      attestations: write
+    uses: ./.github/workflows/image.yml
+    with:
+      tag: ${{ needs.version.outputs.tag }}
