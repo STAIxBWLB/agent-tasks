@@ -94,6 +94,7 @@ class ImageTest(unittest.TestCase):
                 image.verify(tag)
         self.api.assert_not_called()
         for changes in [dict(draft=True), dict(prerelease=True), dict(published_at=None),
+                        dict(published_at=[1]), dict(published_at="not a timestamp"),
                         dict(tag_name="v9.0.0"), dict(assets=[])]:
             self.release = published(**changes)
             with self.assertRaises(SystemExit):
@@ -203,7 +204,8 @@ class ImageTest(unittest.TestCase):
         self.assertNotIn("releases?per_page=100", [call.args[0] for call in self.api.call_args_list])
 
     def test_only_stable_tag_names_with_published_releases_count(self):
-        self.pages.append([published("v1.0.0", draft=True), published("v2.0.0", prerelease=True),
+        self.pages.append([published("v1.0.0", draft=True, published_at=None),
+                           published("v2.0.0", prerelease=True),
                            published("v3.0.0-rc.1"), published("v04.0.0"), published("v5.0.0/path")])
         self.assertTrue(image.highest(TAG))
         lookups = [call.args[0] for call in self.api.call_args_list]
@@ -219,6 +221,21 @@ class ImageTest(unittest.TestCase):
         self.assertNotIn("v3.0.0", str(result.exception))
         self.assertNotIn("private details", str(result.exception))
         self.assertFalse(self.puts)
+
+    def test_invalid_higher_publication_time_prevents_tagging(self):
+        self.stage()
+        for timestamp in ([], {}, False, 0, None, [1], True, "", " ", "private details",
+                          "2026-02-30T00:00:00Z", "2026-12-16T00:00:00"):
+            with self.subTest(timestamp=timestamp):
+                self.refs = {os.environ["DIGEST"]: INDEX, "latest": b"higher"}
+                self.puts.clear()
+                self.pages = [[self.release, published("v0.3.0", published_at=timestamp)]]
+                with self.assertRaisesRegex(SystemExit, "Confirmed stable tags: v0.2.0") as result:
+                    image.publish(TAG)
+                self.assertIn("published_at", str(result.exception))
+                self.assertNotIn("private details", str(result.exception))
+                self.assertFalse(self.puts)
+                self.assertEqual(self.refs["latest"], b"higher")
 
     def test_uncertain_higher_release_blocks_all_writes(self):
         self.stage()

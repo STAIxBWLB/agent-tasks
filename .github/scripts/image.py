@@ -1,6 +1,7 @@
 """Release and registry checks for the atask image workflow (stdlib only)."""
 
 import base64
+from datetime import datetime
 import hashlib
 import http.client
 import json
@@ -53,14 +54,23 @@ def api(path, *options, missing_ok=False):
 
 
 def stable(release):
-    return (release["draft"] is False and release["prerelease"] is False
-            and release["published_at"] and STABLE.fullmatch(release["tag_name"]))
+    if release["draft"] is not False or release["prerelease"] is not False:
+        return False
+    # Skipping an uncertain publication could promote an older release.
+    timestamp = release.get("published_at")
+    if not isinstance(timestamp, str) or len(timestamp) != 20:
+        raise ValueError("Invalid published_at")
+    datetime.strptime(timestamp, "%Y-%m-%dT%H:%M:%SZ")
+    return bool(STABLE.fullmatch(release["tag_name"]))
 
 
 def release(tag):
     require(STABLE.fullmatch(tag) and len(tag) <= 129, "Expected a stable vX.Y.Z tag")
     data = api(f"releases/tags/{tag}")
-    require(data["tag_name"] == tag and stable(data), "Expected a published stable release")
+    try:
+        require(data["tag_name"] == tag and stable(data), "Expected a published stable release")
+    except ValueError:
+        raise SystemExit("Invalid published_at. Check the release's UTC publication time on GitHub") from None
     if os.getenv("EVENT_ID"):
         require(str(data["id"]) == os.environ["EVENT_ID"], "Release ID changed")
     revision = api(f"commits/refs/tags/{tag}")["sha"]
@@ -123,7 +133,7 @@ def highest(tag):
             if stable(data):
                 tags.append(candidate)
     except (subprocess.CalledProcessError, OSError, ValueError, TypeError, KeyError):
-        raise SystemExit("Cannot confirm release versions. Check tag refs and release access. "
+        raise SystemExit("Cannot confirm release versions. Check tag refs, release access and published_at. "
                          f"Confirmed stable tags: {', '.join(tags) or '(none)'}") from None
     require(tag in tags, "Release disappeared from the published versions. Check the tag and release. "
             f"Confirmed stable tags: {', '.join(tags) or '(none)'}")
