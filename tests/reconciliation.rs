@@ -18,6 +18,7 @@ const DENIED: &str = include_str!("fixtures/calendar/read-only.json");
 const STATE: &str = "atask-fixture.json";
 const LEDGER: &str = ".maru/today/calendar-sync.json";
 const OUTBOX: &str = ".maru/today/outbox";
+const FIXED_DAY: &str = "--day=2026-07-21";
 const PREVIEW: &[&str] = &["calendar", "sync", "--dry-run"];
 const PUBLISH: &[&str] = &["calendar", "sync", "--simulate"];
 const DRAIN: &[&str] = &["google", "drain"];
@@ -78,7 +79,10 @@ fn snapshot(root: &Path) -> BTreeMap<PathBuf, Vec<u8>> {
 }
 fn cli(root: &Path, args: &[&str]) -> Command {
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_atask"));
-    cmd.arg("--workspace")
+    // Each test owns the temporary root and drops it after the child exits.
+    cmd.env("HOME", root)
+        .env("USERPROFILE", root)
+        .arg("--workspace")
         .arg(root)
         .args(args)
         .stdout(Stdio::piped())
@@ -384,7 +388,13 @@ fn t1_records_round_trip_through_the_fake_shim() {
     put(root, path, note);
     let done = ok(
         root,
-        &["complete", path, "--expected-revision", &hash(note)],
+        &[
+            "complete",
+            path,
+            "--expected-revision",
+            &hash(note),
+            FIXED_DAY,
+        ],
     );
     let status = ok(root, STATUS);
     let file = record_path(status[0]["id"].as_str().unwrap());
@@ -401,6 +411,7 @@ fn t1_records_round_trip_through_the_fake_shim() {
             done["path"].as_str().unwrap(),
             "--expected-revision",
             done["revision"].as_str().unwrap(),
+            FIXED_DAY,
         ],
     );
     ok(root, DRAIN);
@@ -1080,7 +1091,16 @@ fn reopening_before_drain_holds_stale_completions_without_a_call() {
     let root = tmp.path();
     let note = include_str!("fixtures/active.md");
     put(root, ONE, note);
-    let done = ok(root, &["complete", ONE, "--expected-revision", &hash(note)]);
+    let done = ok(
+        root,
+        &[
+            "complete",
+            ONE,
+            "--expected-revision",
+            &hash(note),
+            FIXED_DAY,
+        ],
+    );
     let mut record = pending_for(root, ONE);
     let id = record["id"].as_str().unwrap().to_owned();
     ok(
@@ -1090,6 +1110,7 @@ fn reopening_before_drain_holds_stale_completions_without_a_call() {
             done["path"].as_str().unwrap(),
             "--expected-revision",
             done["revision"].as_str().unwrap(),
+            FIXED_DAY,
         ],
     );
     held(root, &id, "stale task transition");

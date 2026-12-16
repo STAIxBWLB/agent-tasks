@@ -18,6 +18,7 @@ const TODAY: &str = ".maru/today/2026-07-21.json";
 const LOG: &str = ".maru/tasks-log.md";
 const OUTBOX: &str = ".maru/today/outbox";
 const EVENTS: &str = ".maru/today/events/2026-07.jsonl";
+const FIXED_DAY: &str = "--day=2026-07-21";
 
 fn hash(input: &str) -> String {
     format!("{:x}", Sha256::digest(input))
@@ -48,7 +49,10 @@ fn fixture(note: &str) -> TempDir {
 }
 fn cli(root: &Path, args: &[&str]) -> Command {
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_atask"));
-    cmd.arg("--workspace")
+    // Each test owns the temporary root and drops it after the child exits.
+    cmd.env("HOME", root)
+        .env("USERPROFILE", root)
+        .arg("--workspace")
         .arg(root)
         .args(args)
         .stdout(Stdio::piped())
@@ -177,7 +181,13 @@ fn desktop_lock_holder_wins_and_cli_reports_conflict() {
     peer.lock().unwrap();
     let mut cli_edit = cli(
         root,
-        &["complete", ACTIVE, "--expected-revision", &revision],
+        &[
+            "complete",
+            ACTIVE,
+            "--expected-revision",
+            &revision,
+            FIXED_DAY,
+        ],
     )
     .spawn()
     .unwrap();
@@ -280,7 +290,7 @@ fn protected_and_stale_writes_change_no_records() {
         let rev = hash(&note);
         refused(
             root,
-            &["complete", ACTIVE, "--expected-revision", &rev],
+            &["complete", ACTIVE, "--expected-revision", &rev, FIXED_DAY],
             "Maru desktop",
         );
         refused(
@@ -302,7 +312,13 @@ fn protected_and_stale_writes_change_no_records() {
         );
         refused(
             root,
-            &["complete", ACTIVE, "--expected-revision", "stale"],
+            &[
+                "complete",
+                ACTIVE,
+                "--expected-revision",
+                "stale",
+                FIXED_DAY,
+            ],
             "task conflict",
         );
         assert_eq!(records(root), before);
@@ -405,8 +421,8 @@ fn every_command_preserves_existing_or_absent_task_log() {
         for (command, options) in [
             ("update", &["--title", "Edited"][..]),
             ("move", &["backlog"][..]),
-            ("complete", &[][..]),
-            ("reopen", &[][..]),
+            ("complete", &[FIXED_DAY][..]),
+            ("reopen", &[FIXED_DAY][..]),
         ] {
             let mut args = vec![
                 command,
@@ -437,7 +453,13 @@ fn pending_completion_is_not_synced() {
     );
     refused(
         root,
-        &["complete", ACTIVE, "--expected-revision", &hash(NOTE)],
+        &[
+            "complete",
+            ACTIVE,
+            "--expected-revision",
+            &hash(NOTE),
+            FIXED_DAY,
+        ],
         "task conflict",
     );
     ok(
@@ -580,7 +602,13 @@ fn publication_errors_explain_partial_writes_and_lock_failures() {
         };
         let output = cli(
             root,
-            &["complete", ACTIVE, "--expected-revision", &hash(NOTE)],
+            &[
+                "complete",
+                ACTIVE,
+                "--expected-revision",
+                &hash(NOTE),
+                FIXED_DAY,
+            ],
         )
         .output();
         fs::set_permissions(&blocked, original).unwrap();
@@ -620,7 +648,13 @@ fn prepare_failure_precedes_note_and_event_failure_follows_ready() {
     put(root, OUTBOX, "blocked");
     let output = cli(
         root,
-        &["complete", ACTIVE, "--expected-revision", &hash(NOTE)],
+        &[
+            "complete",
+            ACTIVE,
+            "--expected-revision",
+            &hash(NOTE),
+            FIXED_DAY,
+        ],
     )
     .output()
     .unwrap();
@@ -1014,13 +1048,19 @@ fn existing_execution_claim_blocks_all_edits_without_writes() {
                 &rev,
             ],
             vec!["move", ACTIVE, "backlog", "--expected-revision", &rev],
-            vec!["complete", ACTIVE, "--expected-revision", &rev],
+            vec!["complete", ACTIVE, "--expected-revision", &rev, FIXED_DAY],
         ] {
             refused(root, &args, "execution claim");
         }
         refused(
             root,
-            &["reopen", ARCHIVE, "--expected-revision", &hash(DONE)],
+            &[
+                "reopen",
+                ARCHIVE,
+                "--expected-revision",
+                &hash(DONE),
+                FIXED_DAY,
+            ],
             "execution claim",
         );
         assert_eq!(records(root), before);
@@ -1076,7 +1116,13 @@ fn failures_identify_bad_values_and_recovery_steps() {
     );
     refused(
         root,
-        &["complete", ACTIVE, "--expected-revision", "stale"],
+        &[
+            "complete",
+            ACTIVE,
+            "--expected-revision",
+            "stale",
+            FIXED_DAY,
+        ],
         "show",
     );
     refused(root, &["create", "  "], "non-empty");
@@ -1097,7 +1143,13 @@ fn failures_identify_bad_values_and_recovery_steps() {
         put(root, ACTIVE, &raw);
         let output = cli(
             root,
-            &["complete", ACTIVE, "--expected-revision", &hash(&raw)],
+            &[
+                "complete",
+                ACTIVE,
+                "--expected-revision",
+                &hash(&raw),
+                FIXED_DAY,
+            ],
         )
         .output()
         .unwrap();
@@ -1189,4 +1241,361 @@ fn unreadable_google_task_id_warns_and_other_ids_keep_outbox_behavior() {
         run("complete", ACTIVE, ARCHIVE, "done");
         run("reopen", ARCHIVE, ACTIVE, "active");
     }
+}
+
+// Issue #18: without --day, the logical day is the desktop's: the civil date
+// of `now - dayStart` in the configured time zone.
+fn settings_home(timezone: Option<&str>, day_start: Option<&str>) -> TempDir {
+    let tmp = tempfile::tempdir().unwrap();
+    let mut today = serde_json::Map::new();
+    if let Some(start) = day_start {
+        today.insert("dayStart".into(), start.into());
+    }
+    let mut tasks = serde_json::Map::new();
+    tasks.insert("today".into(), today.into());
+    if let Some(tz) = timezone {
+        tasks.insert("timezone".into(), tz.into());
+    }
+    put(
+        tmp.path(),
+        ".maru/settings.json",
+        &serde_json::json!({ "tasks": tasks }).to_string(),
+    );
+    tmp
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn logical(root: &Path, home: &Path, now: &str) -> String {
+    let ws = Workspace::open(root).unwrap();
+    Clock::logical(&ws, Some(home), now.parse().unwrap())
+        .unwrap()
+        .day
+        .to_string()
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[test]
+fn default_day_matches_the_desktop_logical_day() {
+    let tmp = fixture(NOTE);
+    let root = tmp.path();
+    let seoul = settings_home(Some("Asia/Seoul"), Some("03:30"));
+    for (now, day) in [
+        // One minute before and exactly at the day start.
+        ("2026-07-21T03:29:00+09:00", "2026-07-20"),
+        ("2026-07-21T03:30:00+09:00", "2026-07-21"),
+        // Late on July 21 UTC, Seoul crosses its logical day boundary.
+        ("2026-07-21T15:30:00Z", "2026-07-21"),
+        ("2026-07-21T18:29:00Z", "2026-07-21"),
+        ("2026-07-21T18:30:00Z", "2026-07-22"),
+        ("2026-07-21T23:00:00Z", "2026-07-22"),
+        // Both sides of UTC midnight are the same Seoul logical day.
+        ("2026-07-21T23:59:59Z", "2026-07-22"),
+        ("2026-07-22T00:00:00Z", "2026-07-22"),
+        ("2026-08-01T04:00:00Z", "2026-08-01"),
+    ] {
+        assert_eq!(logical(root, seoul.path(), now), day, "{now}");
+    }
+
+    // An empty `paths:` loads with default paths on the desktop, so the
+    // override applies.
+    put(
+        root,
+        "workspace.config.yaml",
+        "version: 1\npaths:\ntask_management:\n  timezone: America/New_York\n",
+    );
+    assert_eq!(
+        logical(root, seoul.path(), "2026-03-08T07:29:00Z"),
+        "2026-03-07"
+    );
+    // A loadable workspace override wins over the user setting.
+    put(
+        root,
+        "workspace.config.yaml",
+        "version: 1\npaths:\n  tasks: tasks\ntask_management:\n  timezone: America/New_York\n",
+    );
+    for (now, day) in [
+        // Spring forward on 2026-03-08: 02:00 EST jumps to 03:00 EDT.
+        ("2026-03-08T07:29:00Z", "2026-03-07"),
+        ("2026-03-08T07:30:00Z", "2026-03-08"),
+        // At the same instant as in Seoul above, the month still differs.
+        ("2026-08-01T04:00:00Z", "2026-07-31"),
+    ] {
+        assert_eq!(logical(root, seoul.path(), now), day, "{now}");
+    }
+    // Fall back on 2026-11-01: 01:30 happens twice and both are the new day.
+    let early = settings_home(Some("Asia/Seoul"), Some("01:30"));
+    for (now, day) in [
+        ("2026-11-01T05:29:00Z", "2026-10-31"),
+        ("2026-11-01T05:30:00Z", "2026-11-01"),
+        ("2026-11-01T06:30:00Z", "2026-11-01"),
+    ] {
+        assert_eq!(logical(root, early.path(), now), day, "{now}");
+    }
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[test]
+fn day_settings_drive_both_transition_events() {
+    let tmp = fixture(NOTE);
+    let root = tmp.path();
+    let home = settings_home(Some("America/New_York"), Some("03:30"));
+    put(
+        root,
+        ".maru/workspace-state.json",
+        r#"{"tasks":{"defaultView":"list"}}"#,
+    );
+    // mso takes precedence over the unused outlook entry, as on the desktop.
+    put(
+        root,
+        "workspace.config.yaml",
+        "version: 1\npaths: {}\nio: {providers: {mso: {}, outlook: null}}\ntask_management: {timezone: Asia/Seoul}\n",
+    );
+    for (op, path) in [("complete", ACTIVE), ("reopen", ARCHIVE)] {
+        let result = cli(
+            root,
+            &[op, path, "--expected-revision", &hash(&get(root, path))],
+        )
+        .env("HOME", home.path())
+        .output()
+        .unwrap();
+        assert!(result.status.success(), "{result:?}");
+    }
+    let mut kinds = Vec::new();
+    for entry in fs::read_dir(root.join(".maru/today/events")).unwrap() {
+        let path = entry.unwrap().path();
+        for line in fs::read_to_string(&path).unwrap().lines() {
+            let event: Value = serde_json::from_str(line).unwrap();
+            let ts = chrono::DateTime::parse_from_rfc3339(event["ts"].as_str().unwrap()).unwrap();
+            // Seoul is UTC+09:00, with a logical day starting at 03:30.
+            let day = ts.naive_utc() + chrono::Duration::minutes(330);
+            assert_eq!(event["day"], day.date().to_string());
+            assert_eq!(
+                path.file_name().unwrap().to_str().unwrap(),
+                day.format("%Y-%m.jsonl").to_string()
+            );
+            kinds.push(event["kind"].as_str().unwrap().to_owned());
+        }
+    }
+    kinds.sort();
+    assert_eq!(kinds, ["task_completed", "task_reopened"]);
+}
+
+// Exercise both CLI transitions against the same refusal. Check the files
+// before retrying with an explicit day on that very workspace.
+fn day_refusal(home: &Path, cause: &str, setup: impl Fn(&Path)) {
+    for (op, source, dest, note, kind) in [
+        ("complete", ACTIVE, ARCHIVE, NOTE, "task_completed"),
+        ("reopen", ARCHIVE, ACTIVE, DONE, "task_reopened"),
+    ] {
+        let tmp = fixture(note);
+        let root = tmp.path();
+        if source != ACTIVE {
+            fs::create_dir_all(root.join("tasks/archive")).unwrap();
+            fs::rename(root.join(ACTIVE), root.join(source)).unwrap();
+        }
+        setup(root);
+        let before = records(root);
+        let command = || {
+            let mut cmd = cli(root, &[op, source, "--expected-revision", &hash(note)]);
+            cmd.env("HOME", home);
+            cmd
+        };
+        let output = command().output().unwrap();
+        let error = String::from_utf8_lossy(&output.stderr);
+        assert!(!output.status.success(), "{op} accepted {cause}");
+        assert!(
+            error.contains(cause) && error.contains("--day"),
+            "{op}: {error}"
+        );
+        assert_eq!(records(root), before);
+        assert!(!root.join(".maru/atask.lock").exists());
+
+        let output = command().args(["--day", "2026-07-21"]).output().unwrap();
+        assert!(output.status.success(), "{op}: {output:?}");
+        assert_eq!(
+            serde_json::from_slice::<Value>(&output.stdout).unwrap()["path"],
+            dest
+        );
+        assert!(!root.join(source).exists());
+        assert!(root.join(dest).is_file());
+        let event: Value = serde_json::from_str(&get(root, EVENTS)).unwrap();
+        assert_eq!(event["day"], "2026-07-21");
+        assert_eq!(event["kind"], kind);
+    }
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[test]
+fn day_settings_require_readable_regular_files_and_a_valid_home() {
+    let missing = tempfile::tempdir().unwrap();
+    day_refusal(missing.path(), "settings.json", |_| {});
+    day_refusal(Path::new(""), "HOME", |_| {});
+    day_refusal(Path::new("relative"), "HOME", |_| {});
+    for (zone, start, cause) in [
+        (None, Some("03:30"), "tasks.timezone"),
+        (Some("Asia/Seoul"), None, "tasks.today.dayStart"),
+        (Some("Mars/Olympus"), Some("03:30"), "time zone"),
+    ] {
+        let home = settings_home(zone, start);
+        day_refusal(home.path(), cause, |_| {});
+    }
+    for start in ["3:30", "24:00", "+1:30", "03:+5"] {
+        let home = settings_home(Some("Asia/Seoul"), Some(start));
+        day_refusal(home.path(), "HH:MM", |_| {});
+    }
+    let home = tempfile::tempdir().unwrap();
+    let path = home.path().join(".maru/settings.json");
+    fs::create_dir_all(&path).unwrap();
+    day_refusal(home.path(), "regular file", |_| {});
+    fs::remove_dir(&path).unwrap();
+    fs::write(&path, "{").unwrap();
+    day_refusal(home.path(), "JSON", |_| {});
+
+    // Keep the path below the Unix socket name limit even on macOS.
+    let socket_home = tempfile::tempdir_in("/tmp").unwrap();
+    fs::create_dir(socket_home.path().join(".maru")).unwrap();
+    let _socket =
+        std::os::unix::net::UnixDatagram::bind(socket_home.path().join(".maru/settings.json"))
+            .unwrap();
+    day_refusal(socket_home.path(), "regular file", |_| {});
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[test]
+fn day_settings_preserve_metadata_and_read_errors() {
+    use std::os::unix::fs::PermissionsExt;
+
+    // ENOTDIR is deterministic even for a privileged test process.
+    let bad = tempfile::tempdir().unwrap();
+    fs::write(bad.path().join(".maru"), "not a directory").unwrap();
+    let error = fs::metadata(bad.path().join(".maru/settings.json")).unwrap_err();
+    day_refusal(bad.path(), &error.to_string(), |_| {});
+
+    let parent = tempfile::tempdir().unwrap();
+    let home = tempfile::tempdir_in(parent.path()).unwrap();
+    put(
+        home.path(),
+        ".maru/settings.json",
+        r#"{"tasks":{"timezone":"Asia/Seoul","today":{"dayStart":"03:30"}}}"#,
+    );
+    let file = home.path().join(".maru/settings.json");
+    for target in [
+        parent.path().to_owned(),
+        home.path().to_owned(),
+        home.path().join(".maru"),
+        file.clone(),
+    ] {
+        let original = fs::metadata(&target).unwrap().permissions();
+        fs::set_permissions(&target, fs::Permissions::from_mode(0o000)).unwrap();
+        // Privileged runners can still read through mode 000.
+        if let Err(error) = fs::read(&file) {
+            day_refusal(home.path(), &error.to_string(), |_| {});
+        }
+        if target != file {
+            fs::set_permissions(&target, fs::Permissions::from_mode(0o100)).unwrap();
+            if let Err(error) = fs::read_dir(&target) {
+                day_refusal(home.path(), &error.to_string(), |_| {});
+            }
+        }
+        fs::set_permissions(&target, original).unwrap();
+    }
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[test]
+fn day_settings_refuse_ambiguous_workspace_inputs() {
+    let home = settings_home(Some("Asia/Seoul"), Some("03:30"));
+    for raw in [
+        r#"{"tasks":{"today":{"dayStart":"01:30"}}}"#,
+        r#"{"tasks":{"timezone":"America/New_York"}}"#,
+        r#"{"tasks":null}"#,
+        r#"{"tasks":{"today":null}}"#,
+        "{",
+    ] {
+        day_refusal(home.path(), "workspace-state.json", |root| {
+            put(root, ".maru/workspace-state.json", raw);
+        });
+    }
+    for (yaml, cause) in [
+        (
+            "task_management: {timezone: Asia/Seoul}",
+            "workspace.config.yaml",
+        ),
+        ("version: -1\npaths: {}", "workspace.config.yaml"),
+        ("version: 1\npaths: [", "workspace.config.yaml"),
+        (
+            "version: 1\npaths: {}\nskills: {nested: {[a, b]: 1}}\ntask_management: {timezone: America/New_York}",
+            "desktop JSON",
+        ),
+        (
+            "version: 1\npaths: {}\nio: {providers: {mso: null, outlook: {}}}\ntask_management: {timezone: America/New_York}",
+            "io.providers.mso",
+        ),
+        (
+            "version: 1\npaths: {}\nio: {providers: {outlook: false}}",
+            "io.providers.outlook",
+        ),
+        (
+            "version: 1\npaths: {}\ntask_management: {timezone: Nowhere/Else}",
+            "time zone",
+        ),
+        (
+            "version: 1\npaths: {}\ntasks: {tz: Nowhere/Else}",
+            "tasks.tz",
+        ),
+    ] {
+        day_refusal(home.path(), cause, |root| {
+            put(root, "workspace.config.yaml", yaml)
+        });
+    }
+    for name in ["workspace.config.yaml", ".maru/workspace-state.json"] {
+        day_refusal(home.path(), name, |root| {
+            fs::create_dir(root.join(name)).unwrap()
+        });
+    }
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+#[test]
+fn day_settings_require_explicit_day_on_other_platforms() {
+    let home = settings_home(Some("Asia/Seoul"), Some("03:30"));
+    day_refusal(home.path(), "macOS and Linux", |_| {});
+}
+
+// Only Today transitions read the desktop settings. Title and bucket edits
+// work in a home without them.
+#[test]
+fn update_and_move_need_no_day_settings() {
+    let tmp = fixture(NOTE);
+    let root = tmp.path();
+    let empty = tempfile::tempdir().unwrap();
+    let run = |args: &[&str]| {
+        let out = cli(root, args)
+            .env("HOME", empty.path())
+            .env("USERPROFILE", empty.path())
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        serde_json::from_slice::<Value>(&out.stdout).unwrap()
+    };
+    let row = run(&[
+        "update",
+        ACTIVE,
+        "--expected-revision",
+        &hash(NOTE),
+        "--title",
+        "Edited",
+    ]);
+    let row = run(&[
+        "move",
+        row["path"].as_str().unwrap(),
+        "--expected-revision",
+        row["revision"].as_str().unwrap(),
+        "backlog",
+    ]);
+    assert_eq!(row["path"], "tasks/backlog/task.md");
 }

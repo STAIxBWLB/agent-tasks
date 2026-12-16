@@ -1,6 +1,6 @@
 use anyhow::Result;
 use atask_core::{Change, Clock, Status, Workspace};
-use chrono::NaiveDate;
+use chrono::{NaiveDate, Utc};
 use clap::{Args, Parser, Subcommand};
 use std::path::PathBuf;
 
@@ -122,11 +122,22 @@ fn main() -> Result<()> {
         }
         _ => Workspace::open(&cli.workspace)?,
     };
-    let change = |edit: Edit, action, day| {
-        let mut clock = Clock::default();
-        if let Some(day) = day {
-            clock.day = day;
+    // Only Today transitions need a logical day. Explicit --day wins;
+    // otherwise use the desktop's, refusing before any write when its
+    // settings cannot be read. Other edits never consult the settings.
+    let today = |day: Option<NaiveDate>| -> Result<Clock> {
+        match day {
+            Some(day) => Ok(Clock {
+                day,
+                ..Clock::default()
+            }),
+            None => {
+                let home = std::env::var_os("HOME").map(PathBuf::from);
+                Clock::logical(&workspace, home.as_deref(), Utc::now().fixed_offset())
+            }
         }
+    };
+    let change = |edit: Edit, action, clock: Clock| {
         workspace.change(&edit.path, &edit.expected_revision, action, &clock)
     };
     let result = match cli.command {
@@ -175,11 +186,11 @@ fn main() -> Result<()> {
                 title: title.as_deref(),
                 status,
             },
-            None,
+            Clock::default(),
         ),
-        Command::Move { edit, bucket } => change(edit, Change::Move(&bucket), None),
-        Command::Complete { edit, day } => change(edit, Change::Complete, day),
-        Command::Reopen { edit, day } => change(edit, Change::Reopen, day),
+        Command::Move { edit, bucket } => change(edit, Change::Move(&bucket), Clock::default()),
+        Command::Complete { edit, day } => change(edit, Change::Complete, today(day)?),
+        Command::Reopen { edit, day } => change(edit, Change::Reopen, today(day)?),
     }?;
     println!("{}", serde_json::to_string(&result)?);
     Ok(())

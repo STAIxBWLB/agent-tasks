@@ -8,7 +8,8 @@ mod today;
 
 use anyhow::{Context, Result, ensure};
 use atask_frontmatter::Document;
-use chrono::{DateTime, FixedOffset, NaiveDate, Utc};
+use chrono::{DateTime, Duration, FixedOffset, NaiveDate, NaiveTime, Timelike, Utc};
+use chrono_tz::Tz;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{fs, path::Path};
@@ -192,6 +193,234 @@ impl Default for Clock {
             now,
         }
     }
+}
+
+/// The desktop's Today logical day: the civil date of `now - day_start` in
+/// the configured time zone (Maru `logical_day`, src-tauri/src/today.rs).
+pub fn logical_day(now: DateTime<Tz>, day_start: NaiveTime) -> NaiveDate {
+    (now.naive_local() - Duration::seconds(day_start.num_seconds_from_midnight() as i64)).date()
+}
+
+const PASS_DAY: &str = "Pass --day YYYY-MM-DD to choose the logical day explicitly";
+
+impl Clock {
+    /// Resolve an implicit day only for the supported desktop settings subset.
+    /// The caller supplies HOME directly so an empty value cannot trigger a
+    /// fallback to another profile. Explicit days bypass this path entirely.
+    pub fn logical(
+        ws: &Workspace,
+        home: Option<&Path>,
+        now: DateTime<FixedOffset>,
+    ) -> Result<Self> {
+        let (tz, day_start) = today_settings(ws, home)?;
+        Ok(Self {
+            day: logical_day(now.with_timezone(&tz), day_start),
+            now,
+        })
+    }
+}
+
+fn read_setting(path: &Path, name: &str) -> Result<String> {
+    let metadata = fs::metadata(path)
+        .map_err(|e| anyhow::anyhow!("cannot inspect {name}: {e}. {PASS_DAY}"))?;
+    // Opening a special file such as a FIFO could block the transition.
+    ensure!(
+        metadata.is_file(),
+        "{name} is not a regular file. {PASS_DAY}"
+    );
+    fs::read_to_string(path).map_err(|e| anyhow::anyhow!("cannot read {name}: {e}. {PASS_DAY}"))
+}
+
+fn workspace_setting(ws: &Workspace, name: &str) -> Result<Option<String>> {
+    let path = ws
+        .checked(name)
+        .with_context(|| format!("cannot inspect {name}. {PASS_DAY}"))?;
+    if !path
+        .try_exists()
+        .with_context(|| format!("cannot inspect {name}. {PASS_DAY}"))?
+    {
+        return Ok(None);
+    }
+    read_setting(&path, name).map(Some)
+}
+
+// Maru 6c66d26 maru_dir.rs:801-817,968-979 merges this overlay last.
+// A non-object can also replace a whole subtree and erase a global setting.
+fn check_workspace_state(ws: &Workspace) -> Result<()> {
+    const STATE: &str = ".maru/workspace-state.json";
+    let Some(raw) = workspace_setting(ws, STATE)? else {
+        return Ok(());
+    };
+    let state: serde_json::Value = serde_json::from_str(&raw)
+        .with_context(|| format!("{STATE} is not valid JSON. {PASS_DAY}"))?;
+    ensure!(state.is_object(), "{STATE} must be an object. {PASS_DAY}");
+    if let Some(tasks) = state.get("tasks") {
+        ensure!(
+            tasks.is_object() && tasks.get("timezone").is_none() && tasks.get("today").is_none(),
+            "{STATE} may override desktop Today settings. {PASS_DAY}"
+        );
+    }
+    Ok(())
+}
+
+fn today_settings(ws: &Workspace, home: Option<&Path>) -> Result<(Tz, NaiveTime)> {
+    ensure!(
+        cfg!(any(target_os = "macos", target_os = "linux")),
+        "automatic Today settings are supported only on macOS and Linux. {PASS_DAY}"
+    );
+    let home = home.filter(|h| h.is_absolute()).with_context(|| {
+        format!("HOME must be a nonempty absolute path to locate ~/.maru/settings.json. {PASS_DAY}")
+    })?;
+    let dir = home.join(".maru");
+    let raw = read_setting(&dir.join("settings.json"), "~/.maru/settings.json")?;
+    // Search permission can allow a known file to be read even if its
+    // directory is unreadable. Probe each ancestor without listing entries.
+    for parent in dir.ancestors() {
+        fs::read_dir(parent).map_err(|e| {
+            anyhow::anyhow!(
+                "cannot read directory {} for ~/.maru/settings.json: {e}. {PASS_DAY}",
+                parent.display()
+            )
+        })?;
+    }
+    check_workspace_state(ws)?;
+    let settings: serde_json::Value = serde_json::from_str(&raw)
+        .with_context(|| format!("~/.maru/settings.json is not valid JSON. {PASS_DAY}"))?;
+    let tasks = &settings["tasks"];
+    let day_start = tasks["today"]["dayStart"]
+        .as_str()
+        .and_then(parse_hhmm)
+        .with_context(|| {
+            format!(
+                "tasks.today.dayStart in ~/.maru/settings.json is missing or not HH:MM. {PASS_DAY}"
+            )
+        })?;
+    let name = match workspace_timezone(ws)? {
+        Some(name) => name,
+        None => tasks["timezone"]
+            .as_str()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
+            .with_context(|| {
+                format!("tasks.timezone in ~/.maru/settings.json is missing. {PASS_DAY}")
+            })?,
+    };
+    let tz = name.parse::<Tz>().map_err(|_| {
+        anyhow::anyhow!("the configured Today time zone is not an IANA time zone. {PASS_DAY}")
+    })?;
+    Ok((tz, day_start))
+}
+
+// The shape Maru 6c66d26 requires to load workspace.config.yaml
+// (src-tauri/src/workspace.rs WorkspaceConfig). Reject a present file if
+// any required field fails, even when the timezone alone looks usable.
+#[derive(Deserialize, Serialize)]
+struct DesktopConfig {
+    version: u32,
+    #[serde(default)]
+    owner: Option<DesktopOwner>,
+    paths: DesktopPaths,
+    #[serde(default)]
+    ssot: std::collections::BTreeMap<String, String>,
+    #[serde(default)]
+    skills: std::collections::BTreeMap<String, serde_yaml::Value>,
+    #[serde(default)]
+    inbox: std::collections::BTreeMap<String, serde_yaml::Value>,
+    #[serde(flatten)]
+    extra: std::collections::BTreeMap<String, serde_yaml::Value>,
+}
+
+#[derive(Deserialize, Serialize)]
+struct DesktopPaths {
+    #[serde(default)]
+    primary: Option<String>,
+    #[serde(default)]
+    vault: Option<String>,
+    #[serde(default)]
+    mirror: Option<String>,
+    #[serde(default)]
+    private: Option<serde_yaml::Value>,
+    #[serde(default)]
+    public: Option<serde_yaml::Value>,
+}
+
+#[derive(Deserialize, Serialize)]
+struct DesktopOwner {
+    #[serde(default)]
+    name: Option<String>,
+    #[serde(default)]
+    affiliation: Option<String>,
+    #[serde(default)]
+    roles: Vec<String>,
+    #[serde(default)]
+    emails: std::collections::BTreeMap<String, String>,
+    #[serde(default)]
+    github: Option<String>,
+}
+
+fn workspace_timezone(ws: &Workspace) -> Result<Option<String>> {
+    let Some(raw) = workspace_setting(ws, "workspace.config.yaml")? else {
+        return Ok(None);
+    };
+    let config = serde_yaml::from_str::<DesktopConfig>(&raw).map_err(|_| {
+        anyhow::anyhow!("workspace.config.yaml does not match the desktop schema. {PASS_DAY}")
+    })?;
+    // The desktop sends the whole config to the frontend as JSON. A YAML
+    // mapping with a complex key anywhere can prevent that handoff.
+    let config = serde_json::to_value(config).with_context(|| {
+        format!("workspace.config.yaml cannot be represented as desktop JSON. {PASS_DAY}")
+    })?;
+    // settings.ts:879-892 validates the preferred provider before *any*
+    // workspace override applies. A present mso key wins even when null.
+    if let Some(providers) = config.get("io").and_then(|io| io.get("providers")) {
+        for key in ["mso", "outlook"] {
+            if let Some(provider) = providers.get(key) {
+                ensure!(
+                    provider.is_object(),
+                    "io.providers.{key} in workspace.config.yaml must be a mapping. {PASS_DAY}"
+                );
+                break;
+            }
+        }
+    }
+    // Detect the desktop's aliases in precedence order (settings.ts:1085-1107).
+    // Only the canonical override is in the CLI's supported settings subset.
+    let Some((section, table)) = ["task_management", "tasks"]
+        .iter()
+        .find_map(|key| config.get(*key).filter(|v| v.is_object()).map(|v| (key, v)))
+    else {
+        return Ok(None);
+    };
+    let Some((key, value)) = ["timezone", "time_zone", "tz"]
+        .iter()
+        .find_map(|key| table.get(key).map(|v| (key, v)))
+    else {
+        return Ok(None);
+    };
+    ensure!(
+        *section == "task_management" && *key == "timezone",
+        "{section}.{key} in workspace.config.yaml is an unsupported time zone alias. {PASS_DAY}"
+    );
+    value
+        .as_str()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| Some(s.to_owned()))
+        .with_context(|| {
+            format!("{section}.{key} in workspace.config.yaml is empty or not text. {PASS_DAY}")
+        })
+}
+
+// Strict HH:MM with two ASCII digits each, as the desktop's
+// TODAY_HHMM_PATTERN and parse_day_start.
+fn parse_hhmm(value: &str) -> Option<NaiveTime> {
+    let (hour, minute) = value.trim().split_once(':')?;
+    let digits = |s: &str| s.len() == 2 && s.bytes().all(|b| b.is_ascii_digit());
+    if !digits(hour) || !digits(minute) {
+        return None;
+    }
+    NaiveTime::from_hms_opt(hour.parse().ok()?, minute.parse().ok()?, 0)
 }
 
 #[derive(Deserialize)]

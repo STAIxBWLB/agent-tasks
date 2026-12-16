@@ -38,7 +38,24 @@ target/debug/atask --workspace "$demo" create "Check the draft" --status backlog
 - On read, missing, unknown and non-string statuses default to active in active and calendar, backlog in backlog, and done in archive. An explicit status edit can repair an unknown scalar. `list` reports unreadable notes on stderr and keeps the other rows. Repair malformed YAML before editing.
 - As in desktop task details, `update --status cancelled` edits the note and moves it to archive when the status changes. Updates into or out of cancelled leave Today events, snapshots and the outbox untouched. The separate desktop cancel action records a Today transition.
 - `move PATH BUCKET` moves the file with its contents intact. An occupied name receives a numeric suffix. Protected tasks require desktop acceptance before archival unless cancelled.
-- `complete PATH` sets done and archives the note. `reopen PATH` restores active and removes the two completion dates. Both accept `--day YYYY-MM-DD` for the Today logical day, defaulting to the UTC date. Use the desktop app to review and accept protected completions.
+- `complete PATH` sets done and archives the note. `reopen PATH` restores active and removes the two completion dates. Both accept `--day YYYY-MM-DD` to choose the Today logical day explicitly. Use the desktop app to review and accept protected completions.
+
+### Choosing the Today logical day
+
+On macOS and Linux, `complete` and `reopen` without `--day` read
+`tasks.timezone` and `tasks.today.dayStart` from `~/.maru/settings.json`.
+A valid `workspace.config.yaml` can override the zone with
+`task_management.timezone`. The day starts at the configured local wall
+time. For example, with a 03:30 start in Seoul, 03:29 belongs to the
+previous day and 03:30 belongs to the new day. Saved snapshots do not set
+the clock.
+
+Pass `--day` on other platforms, with an unset, empty or relative `HOME`,
+or if the settings cannot be read or validated. A Today override in
+`.maru/workspace-state.json`, a workspace config the desktop would reject
+or an unsupported time zone alias also requires an explicit day. In these
+cases the command stops before writing. An explicit day bypasses settings
+entirely. `update` and `move` do not read these settings either.
 
 ## Storage boundaries
 
