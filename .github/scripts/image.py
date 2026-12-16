@@ -31,8 +31,25 @@ def output(name, value):
         print(f"{name}={value}", file=stream)
 
 
-def api(path, *options):
-    return json.loads(subprocess.check_output(["gh", "api", f"repos/{REPO}/{path}", *options]))
+def api(path, *options, missing_ok=False):
+    command = ["gh", "api", f"repos/{REPO}/{path}", *options]
+    if missing_ok:
+        command.append("--include")
+    try:
+        raw = subprocess.check_output(command, stderr=subprocess.PIPE)
+    except subprocess.CalledProcessError as error:
+        # Only the HTTP status line can establish absence, never an error message.
+        if missing_ok and re.match(rb"HTTP/\S+ 404\b", error.output or b""):
+            return None
+        raise
+    if missing_ok:
+        headers, raw = re.split(rb"\r?\n\r?\n", raw, maxsplit=1)
+        if not re.match(rb"HTTP/\S+ 200\b", headers):
+            raise ValueError("Unexpected release response")
+    data = json.loads(raw)
+    if missing_ok and not isinstance(data, dict):
+        raise ValueError("Expected a release object")
+    return data
 
 
 def stable(release):
@@ -79,10 +96,37 @@ def verify(tag):
     output("stamp", stamp)
 
 
+def version_tags():
+    for page in api("git/matching-refs/tags/v", "--paginate", "--slurp"):
+        if not isinstance(page, list):
+            raise ValueError("Expected tag references")
+        for item in page:
+            ref = item["ref"]
+            if not isinstance(ref, str) or not ref.startswith("refs/tags/"):
+                raise ValueError("Invalid tag reference")
+            candidate = ref.removeprefix("refs/tags/")
+            if STABLE.fullmatch(candidate):
+                yield candidate
+
+
 def highest(tag):
-    pages = api("releases?per_page=100", "--paginate", "--slurp")
-    tags = [r["tag_name"] for page in pages for r in page if stable(r)]
-    require(tag in tags, "Release disappeared from the published versions")
+    # The release list can omit a published release visible by its tag.
+    tags = []
+    try:
+        for candidate in version_tags():
+            data = api(f"releases/tags/{candidate}", missing_ok=True)
+            if data is None:
+                continue
+            if (data["tag_name"] != candidate or not isinstance(data["draft"], bool)
+                    or not isinstance(data["prerelease"], bool)):
+                raise ValueError("Invalid release identity or state")
+            if stable(data):
+                tags.append(candidate)
+    except (subprocess.CalledProcessError, OSError, ValueError, TypeError, KeyError):
+        raise SystemExit("Cannot confirm release versions. Check tag refs and release access. "
+                         f"Confirmed stable tags: {', '.join(tags) or '(none)'}") from None
+    require(tag in tags, "Release disappeared from the published versions. Check the tag and release. "
+            f"Confirmed stable tags: {', '.join(tags) or '(none)'}")
     return tag == max(tags, key=lambda t: tuple(map(int, t[1:].split("."))))
 
 

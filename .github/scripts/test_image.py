@@ -56,13 +56,21 @@ class ImageTest(unittest.TestCase):
         self.addCleanup(context.stop)
         return context.start()
 
-    def github(self, path, *flags):
+    def github(self, path, *flags, missing_ok=False):
+        if path == "git/matching-refs/tags/v":
+            self.assertEqual(flags, ("--paginate", "--slurp"))
+            return [[{"ref": "refs/tags/" + r["tag_name"]} for r in page] for page in self.pages]
+        if missing_ok:
+            for page in self.pages:
+                for item in page:
+                    if path == "releases/tags/" + item["tag_name"]:
+                        return item
+            self.fail("Unexpected release lookup")
         if path == f"releases/tags/{TAG}":
             return self.release
         if path == f"commits/refs/tags/{TAG}":
             return {"sha": SHA}
-        self.assertEqual((path, flags), ("releases?per_page=100", ("--paginate", "--slurp")))
-        return self.pages
+        self.fail("Unexpected API request")
 
     def ghcr(self, method, path, auth, body=None, headers=None):
         if path.startswith("/token?"):
@@ -177,6 +185,58 @@ class ImageTest(unittest.TestCase):
         self.assertEqual(self.puts, ["0.2.0"])
         self.assertEqual(self.refs["latest"], b"higher")
 
+    def test_release_listing_omits_a_published_tag(self):
+        # The hosted runner saw only v0.1.0 in the list, but the v0.2.0
+        # endpoint confirmed a stable release in the same job.
+        self.pages = [[published("v0.1.0")], [self.release]]
+
+        def stale_list(path, *flags, **kwargs):
+            if path == "releases?per_page=100":
+                return self.pages[:1]
+            return self.github(path, *flags, **kwargs)
+
+        self.api.side_effect = stale_list
+        self.stage()
+        image.publish(TAG)
+        self.assertEqual(self.puts, ["0.2.0", "latest"])
+        self.assertFalse(image.highest("v0.1.0"))
+        self.assertNotIn("releases?per_page=100", [call.args[0] for call in self.api.call_args_list])
+
+    def test_only_stable_tag_names_with_published_releases_count(self):
+        self.pages.append([published("v1.0.0", draft=True), published("v2.0.0", prerelease=True),
+                           published("v3.0.0-rc.1"), published("v04.0.0"), published("v5.0.0/path")])
+        self.assertTrue(image.highest(TAG))
+        lookups = [call.args[0] for call in self.api.call_args_list]
+        self.assertEqual(lookups, ["git/matching-refs/tags/v", "releases/tags/v0.2.0",
+                                   "releases/tags/v1.0.0", "releases/tags/v2.0.0"])
+
+    def test_missing_target_reports_only_confirmed_names(self):
+        self.stage()
+        self.pages = [[published("v0.1.0", body="private details"), published("v3.0.0", draft=True)]]
+        with self.assertRaises(SystemExit) as result:
+            image.publish(TAG)
+        self.assertIn("Confirmed stable tags: v0.1.0", str(result.exception))
+        self.assertNotIn("v3.0.0", str(result.exception))
+        self.assertNotIn("private details", str(result.exception))
+        self.assertFalse(self.puts)
+
+    def test_uncertain_higher_release_blocks_all_writes(self):
+        self.stage()
+        self.pages.append([published("v0.3.0", draft=None)])
+        with self.assertRaisesRegex(SystemExit, "Confirmed stable tags: v0.2.0"):
+            image.publish(TAG)
+        self.assertFalse(self.puts)
+
+        def unavailable(path, *flags, **kwargs):
+            if path == "releases/tags/v0.3.0":
+                raise subprocess.CalledProcessError(1, "gh")
+            return self.github(path, *flags, **kwargs)
+
+        self.api.side_effect = unavailable
+        with self.assertRaisesRegex(SystemExit, "Confirmed stable tags: v0.2.0"):
+            image.publish(TAG)
+        self.assertFalse(self.puts)
+
     def test_missing_latest_never_overwrites_existing_version(self):
         os.environ["RELEASE_STAMP"] = image.release(TAG)[1]
         self.refs["0.2.0"] = b"existing"
@@ -229,6 +289,26 @@ class ImageTest(unittest.TestCase):
         with self.assertRaisesRegex(SystemExit, "two smoke-tested"):
             image.stage(TAG)
         self.client.assert_not_called()
+
+
+class ReleaseLookupTest(unittest.TestCase):
+    @patch("subprocess.check_output")
+    def test_only_http_404_skips_a_candidate(self, request):
+        refs = [[{"ref": "refs/tags/v0.2.0"}, {"ref": "refs/tags/v1.0.0"}]]
+        confirmed = b"HTTP/2.0 200 OK\r\n\r\n" + json.dumps(published()).encode()
+        for status in [404, 403, 429, 500, None]:
+            with self.subTest(status=status):
+                response = f"HTTP/2.0 {status} Error\r\n\r\n".encode() if status else b""
+                failure = subprocess.CalledProcessError(1, "gh", output=response + b"private 404 details")
+                request.side_effect = [json.dumps(refs).encode(), confirmed, failure]
+                if status == 404:
+                    self.assertTrue(image.highest(TAG))
+                else:
+                    with self.assertRaises(SystemExit) as result:
+                        image.highest(TAG)
+                    self.assertIn("Confirmed stable tags: v0.2.0", str(result.exception))
+                    self.assertNotIn("private", str(result.exception))
+                self.assertIn("--include", request.call_args.args[0])
 
 
 if __name__ == "__main__":
