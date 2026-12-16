@@ -86,8 +86,13 @@ archive basename including `.tar.gz`.
 | macOS | `aarch64-apple-darwin` | `x86_64-apple-darwin` |
 | Linux (glibc 2.34 or later) | `aarch64-unknown-linux-gnu` | `x86_64-unknown-linux-gnu` |
 
-Both Linux jobs also run the extracted binary's manifest command in a
-network-isolated glibc 2.34 container and compare it with the native output.
+Both native Linux jobs use checksum-pinned cargo-zigbuild 0.23.4 and Zig
+0.16.0 in a temporary environment. The target suffix `.2.34` selects the
+glibc baseline independently of the runner's system libraries. Before
+packaging, `objdump -T` checks the staged binary and reports every symbol
+that requires a newer glibc, including weak references. The jobs then run
+the extracted binary's manifest command in a network-isolated glibc 2.34
+container and compare it with the native output.
 
 The asset names follow the `alean` entry in Suite's `catalog/v1.toml` and
 the installer in `crates/suite-catalog/src/release.rs`. Each archive contains
