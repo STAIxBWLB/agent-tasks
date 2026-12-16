@@ -1,7 +1,7 @@
 //! Synchronous stdio MCP for one workspace. Only JSON-RPC goes to stdout.
 mod tools;
 
-use anyhow::Result;
+use anyhow::{Context, Result};
 use serde_json::{Value, json};
 use std::{
     io::{self, BufRead, Read, Write},
@@ -13,7 +13,11 @@ const VERSIONS: &[&str] = &["2025-11-25", "2025-06-18", "2025-03-26", "2024-11-0
 const MAX_LINE: usize = 1024 * 1024;
 
 pub fn run(root: &Path) -> Result<()> {
-    serve(root, io::stdin().lock(), io::stdout().lock())
+    // Pin a launch-time symlink to its target, even if the link later changes.
+    let root = root
+        .canonicalize()
+        .context("Cannot resolve the MCP workspace. Check --workspace")?;
+    serve(&root, io::stdin().lock(), io::stdout().lock())
 }
 
 fn serve(root: &Path, mut input: impl BufRead, mut output: impl Write) -> Result<()> {
@@ -93,6 +97,13 @@ fn respond(root: &Path, request: &Value) -> Option<Value> {
             let Some(name) = params["name"].as_str() else {
                 return Some(error(id, -32602, "tools/call requires a tool name"));
             };
+            if params.as_object().is_some_and(|fields| {
+                fields
+                    .keys()
+                    .any(|key| !matches!(key.as_str(), "name" | "arguments" | "_meta"))
+            }) {
+                return Some(error(id, -32602, "Use name and arguments in tools/call"));
+            }
             let empty = json!({});
             let args = params.get("arguments").unwrap_or(&empty);
             if let Err(reason) = tools::validate(name, args) {

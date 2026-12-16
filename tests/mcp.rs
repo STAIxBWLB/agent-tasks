@@ -128,6 +128,115 @@ fn cli(root: &Path, args: &[&str]) -> Value {
 }
 
 #[test]
+fn discovery_and_manifest_agree_without_task_directories() {
+    let tmp = tempfile::tempdir().unwrap();
+    let mut server = Server::new(tmp.path());
+    let manifest = cli(tmp.path(), &["manifest", "--json"]);
+    assert_eq!(server.call("atask_manifest", json!({})), manifest);
+    let list = server.request("tools/list", json!({}));
+    let tools = list["result"]["tools"].as_array().unwrap();
+    assert_eq!(tools.len(), 13);
+    let advertised: Vec<_> = tools
+        .iter()
+        .map(|tool| {
+            let schema = &tool["inputSchema"];
+            assert_eq!(schema["type"], "object");
+            assert_eq!(schema["additionalProperties"], false);
+            assert!(schema["properties"].is_object());
+            assert!(schema["properties"].get("workspace").is_none());
+            if matches!(
+                tool["name"].as_str().unwrap(),
+                "atask_update" | "atask_move" | "atask_complete" | "atask_reopen"
+            ) {
+                assert!(
+                    schema["required"]
+                        .as_array()
+                        .unwrap()
+                        .contains(&json!("expectedRevision"))
+                );
+            }
+            json!({"name":tool["name"],"readOnly":tool["annotations"]["readOnlyHint"]})
+        })
+        .collect();
+    assert_eq!(manifest["mcp"]["tools"], json!(advertised));
+    assert!(tmp.path().read_dir().unwrap().next().is_none());
+}
+
+#[test]
+fn malformed_calls_and_notifications_never_write_or_break_the_stream() {
+    let tmp = fixture(NOTE);
+    let root = tmp.path();
+    let mut server = Server::new(root);
+    let create = json!({"name":"atask_create","arguments":{"title":"Unwanted"}});
+    server.send(json!({"jsonrpc":"2.0","method":"tools/call","params":create}));
+    assert_eq!(server.request("ping", json!({}))["result"], json!({}));
+    assert_eq!(
+        server.request("unknown", json!({}))["error"]["code"],
+        -32601
+    );
+    for params in [
+        json!({"name":"atask_update","arguments":{"path":ACTIVE,"title":"No revision"}}),
+        json!({"name":"atask_move","arguments":{"path":ACTIVE,"bucket":"archive"}}),
+        json!({"name":"atask_complete","arguments":{"path":ACTIVE,"day":DAY}}),
+        json!({"name":"atask_reopen","arguments":{"path":ARCHIVE,"day":DAY}}),
+        json!({"name":"atask_create","arguments":{"title":"Wrong root","workspace":".."}}),
+        json!({"name":"atask_create","workspace":"..","arguments":{"title":"Wrong root"}}),
+        json!({"name":"atask_create","arguments":{"title":"Bad status","status":null}}),
+        json!({"name":"atask_calendar_sync","arguments":{"mode":"publish"}}),
+        json!({"name":"atask_calendar_sync","arguments":{}}),
+        json!({"name":"atask_list","arguments":[]}),
+        json!({"name":"atask_delete"}),
+    ] {
+        let response = server.request("tools/call", params);
+        assert_eq!(response["error"]["code"], -32602, "{response}");
+    }
+    let write = json!({"jsonrpc":"2.0","id":"ignored","method":"tools/call","params":create});
+    let input = server.child.stdin.as_mut().unwrap();
+    writeln!(input, "{{").unwrap();
+    writeln!(input, "{}{write}", " ".repeat(1024 * 1024 + 1)).unwrap();
+    input.flush().unwrap();
+    for code in [-32700, -32600] {
+        let line = server
+            .replies
+            .recv_timeout(Duration::from_secs(10))
+            .unwrap();
+        let reply: Value = serde_json::from_str(&line).unwrap();
+        assert_eq!(reply["error"]["code"], code, "{reply}");
+        assert!(reply["id"].is_null());
+    }
+    assert_eq!(
+        server
+            .call("atask_list", json!({}))
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
+    assert_eq!(fs::read_to_string(root.join(ACTIVE)).unwrap(), NOTE);
+    assert!(root.join(".maru").read_dir().unwrap().next().is_none());
+}
+
+#[cfg(unix)]
+#[test]
+fn launch_link_is_pinned_and_note_links_are_refused() {
+    use std::os::unix::fs::symlink;
+    let tmp = tempfile::tempdir().unwrap();
+    let selected = fixture(NOTE);
+    let other = fixture(&NOTE.replace("Ship", "Other"));
+    let link = tmp.path().join("workspace");
+    symlink(selected.path(), &link).unwrap();
+    let mut server = Server::new(&link);
+    fs::remove_file(&link).unwrap();
+    symlink(other.path(), &link).unwrap();
+    let row = server.call("atask_show", json!({"path":ACTIVE}));
+    assert_eq!(row, cli(selected.path(), &["show", ACTIVE]));
+    let alias = "tasks/active/link.md";
+    symlink(other.path().join(ACTIVE), selected.path().join(alias)).unwrap();
+    let refusal = server.refused("atask_show", json!({"path":alias}));
+    assert!(refusal.contains("unsafe workspace path"), "{refusal}");
+}
+
+#[test]
 fn task_tools_match_cli_and_persist_the_reported_revisions() {
     let (workspace, reference) = (fixture(NOTE), fixture(NOTE));
     let root = workspace.path();

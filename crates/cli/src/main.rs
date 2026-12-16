@@ -130,7 +130,7 @@ enum GoogleCommand {
 
 // CLI Output Standard v1: failures print one `atask: <what>: <why>` line on
 // stderr (each cause joined with ": ") and exit 1. Usage errors stay with
-// clap, which exits 2. stdout carries only the JSON result.
+// clap, which exits 2. MCP reserves stdout for its JSON-RPC stream.
 fn main() -> std::process::ExitCode {
     match run(Cli::parse()) {
         Ok(()) => std::process::ExitCode::SUCCESS,
