@@ -5,7 +5,8 @@ use clap::{Args, Parser, Subcommand};
 use std::path::PathBuf;
 
 #[derive(Parser)]
-#[command(version, about = "Edit task notes offline")]
+// A fixed bin_name keeps usage lines identical on Windows (no `.exe`).
+#[command(version, bin_name = "atask", about = "Edit task notes offline")]
 struct Cli {
     /// Workspace root, holding tasks/ and .maru/
     ///
