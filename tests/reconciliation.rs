@@ -3245,3 +3245,234 @@ fn confirmed_patch_keeps_its_owner_after_a_known_failure() {
     }
     converged(root, 2, 1);
 }
+
+// Issue #19: the gws provider, exercised only through a stub executable in a
+// temp dir. No test runs the real gws binary or reaches an account.
+#[cfg(unix)]
+mod gws_stub {
+    use super::*;
+    use std::os::unix::fs::PermissionsExt;
+
+    const SECRET: &str = "ya29.secret-token-for-tests";
+    pub const RECEIPTS: &str = ".maru/today/gws-receipts.json";
+
+    pub struct Stub {
+        pub dir: TempDir,
+    }
+
+    impl Stub {
+        pub fn new() -> Self {
+            let dir = tempfile::tempdir().unwrap();
+            let script = format!(
+                r#"#!/bin/sh
+here="{here}"
+printf '%s\n' "$*" >> "$here/log"
+mode=$(cat "$here/mode" 2>/dev/null || echo ok)
+case "$mode" in
+  ok)
+    case "$*" in
+      *" insert "*) n=$(wc -l < "$here/log" | tr -d ' '); printf '{{"id":"evt-%s"}}\n' "$n" ;;
+      *) printf '{{}}\n' ;;
+    esac ;;
+  bad) printf '{{"error":{{"code":400,"message":"Invalid argument"}}}}\n' >&2; exit 1 ;;
+  auth) printf '{{"error":{{"code":401,"message":"token {SECRET} expired"}}}}\n' >&2; exit 1 ;;
+  gone) printf '{{"error":{{"code":404,"message":"Not Found"}}}}\n' >&2; exit 1 ;;
+  server) printf '{{"error":{{"code":500,"message":"backend {SECRET}"}}}}\n' >&2; exit 1 ;;
+  slow) sleep 5; printf '{{"id":"late"}}\n' ;;
+  garbled) printf 'not json {SECRET}\n' ;;
+esac
+"#,
+                here = dir.path().display()
+            );
+            let bin = dir.path().join("gws");
+            fs::write(&bin, script).unwrap();
+            fs::set_permissions(&bin, fs::Permissions::from_mode(0o755)).unwrap();
+            Self { dir }
+        }
+        pub fn bin(&self) -> PathBuf {
+            self.dir.path().join("gws")
+        }
+        pub fn mode(&self, mode: &str) {
+            fs::write(self.dir.path().join("mode"), mode).unwrap();
+        }
+        pub fn calls(&self) -> Vec<String> {
+            fs::read_to_string(self.dir.path().join("log"))
+                .map(|s| s.lines().map(str::to_owned).collect())
+                .unwrap_or_default()
+        }
+    }
+
+    // Same notes and ledger as the fake fixture, with the provider switched
+    // by explicit configuration only.
+    pub fn live(case: &Value, stub: &Stub) -> TempDir {
+        let tmp = fixture(case);
+        let root = tmp.path();
+        fs::remove_file(root.join(STATE)).unwrap();
+        put(
+            root,
+            "workspace.config.yaml",
+            &CONFIG.replacen(
+                "task_management:",
+                &format!(
+                    "task_management:\n  provider: gws\n  gws_binary: {}\n  gws_timeout_seconds: 1",
+                    stub.bin().display()
+                ),
+                1,
+            ),
+        );
+        tmp
+    }
+
+    pub fn no_secret(root: &Path, text: &str) {
+        assert!(!text.contains(SECRET), "{text}");
+        for (path, bytes) in snapshot(root) {
+            assert!(
+                !String::from_utf8_lossy(&bytes).contains(SECRET),
+                "{}",
+                path.display()
+            );
+        }
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn gws_preview_makes_no_calls_and_matches_the_fake_plan() {
+    use gws_stub::*;
+    let stub = Stub::new();
+    let case = json!({"notes":{(ONE):TIMED,(TWO):TIMED}});
+    let fake = fixture(&case);
+    let real = live(&case, &stub);
+    let before = snapshot(real.path());
+    assert_eq!(ok(real.path(), PREVIEW), ok(fake.path(), PREVIEW));
+    assert_eq!(snapshot(real.path()), before);
+    assert!(stub.calls().is_empty());
+}
+
+#[cfg(unix)]
+#[test]
+fn gws_publish_and_drain_converge_without_duplicates() {
+    use gws_stub::*;
+    let stub = Stub::new();
+    let tmp = live(&json!({"notes":{(ONE):TIMED}}), &stub);
+    let root = tmp.path();
+    ok(root, PUBLISH);
+    let id = pending_for(root, ONE)["id"].as_str().unwrap().to_owned();
+    assert_eq!(ok(root, DRAIN)["synced"], json!([id]));
+    let calls = stub.calls();
+    assert_eq!(calls.len(), 1, "{calls:?}");
+    assert!(
+        calls[0].starts_with("calendar events insert --params {\"calendarId\":\"team@calendar.example.invalid\"} --json ")
+            && calls[0].ends_with(" --format json"),
+        "{calls:?}"
+    );
+    assert_eq!(get(root, &record_path(&id))["googleTaskId"], "evt-1");
+    assert_eq!(get(root, RECEIPTS)["receipts"][&id]["result"], "evt-1");
+    assert_eq!(get(root, LEDGER)["events"].as_object().unwrap().len(), 1);
+
+    // A second preview and drain change nothing and call nothing.
+    let before = snapshot(root);
+    let plan = ok(root, PUBLISH);
+    for key in ["inserts", "deletes", "patches", "pending"] {
+        assert_eq!(plan["counts"][key], 0, "{plan}");
+    }
+    assert_eq!(ok(root, DRAIN)["synced"], json!([]));
+    assert_eq!(snapshot(root), before);
+    assert_eq!(stub.calls().len(), 1);
+}
+
+#[cfg(unix)]
+#[test]
+fn gws_failures_map_to_recognized_states_without_leaking_output() {
+    use gws_stub::*;
+    for (mode, status, error, failed) in [
+        ("bad", "retryNeeded", "previous attempt failed", true),
+        ("auth", "authBlocked", "previous attempt failed", false),
+        ("gone", "retryNeeded", "provider_rejected_not_found:", true),
+        ("server", "authBlocked", "provider_outcome_unknown:", false),
+        (
+            "slow",
+            "authBlocked",
+            "provider_outcome_unknown: gws did not finish within 1s",
+            false,
+        ),
+        (
+            "garbled",
+            "authBlocked",
+            "provider_outcome_unknown: gws succeeded without",
+            false,
+        ),
+    ] {
+        let stub = Stub::new();
+        let tmp = live(&json!({"notes":{(ONE):TIMED}}), &stub);
+        let root = tmp.path();
+        ok(root, PUBLISH);
+        let id = pending_for(root, ONE)["id"].as_str().unwrap().to_owned();
+        stub.mode(mode);
+        let out = cli(root, DRAIN).output().unwrap();
+        let text = format!(
+            "{}{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert!(out.status.success(), "{mode}: {text}");
+        let report: Value = serde_json::from_slice(&out.stdout).unwrap();
+        let record = get(root, &record_path(&id));
+        assert_eq!(record["status"], status, "{mode}: {record}");
+        assert!(
+            record["lastError"].as_str().unwrap().starts_with(error),
+            "{mode}: {record}"
+        );
+        assert_eq!(record["googleTaskId"], "", "{mode}");
+        assert_eq!(report["synced"], json!([]), "{mode}");
+        assert_eq!(
+            report["failed"].as_array().unwrap().contains(&json!(id)),
+            failed,
+            "{mode}: {report}"
+        );
+        assert!(
+            !root.join(RECEIPTS).exists() || get(root, RECEIPTS)["receipts"][&id].is_null(),
+            "{mode}"
+        );
+        no_secret(root, &text);
+
+        // Nothing is resent on the next drain: no-effect failures wait for
+        // google retry, unknown outcomes for a person.
+        stub.mode("ok");
+        let again = ok(root, DRAIN);
+        assert_eq!(again["synced"], json!([]), "{mode}: {again}");
+        assert_eq!(stub.calls().len(), 1, "{mode}");
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn gws_needs_explicit_absolute_configuration() {
+    use gws_stub::*;
+    let stub = Stub::new();
+    let tmp = live(&json!({"notes":{(ONE):TIMED}}), &stub);
+    let root = tmp.path();
+    let config = fs::read_to_string(root.join("workspace.config.yaml")).unwrap();
+    for (from, to, why) in [
+        (
+            "provider: gws",
+            "provider: real",
+            "unknown task_management.provider",
+        ),
+        (
+            &format!("gws_binary: {}", stub.bin().display()),
+            "gws_binary: gws",
+            "absolute path",
+        ),
+        (
+            "gws_timeout_seconds: 1",
+            "gws_timeout_seconds: 0",
+            "between 1 and",
+        ),
+    ] {
+        put(root, "workspace.config.yaml", &config.replacen(from, to, 1));
+        refused(root, PUBLISH, why);
+        refused(root, DRAIN, why);
+    }
+    assert!(stub.calls().is_empty());
+}

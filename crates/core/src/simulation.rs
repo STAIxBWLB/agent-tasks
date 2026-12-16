@@ -89,15 +89,20 @@ impl Workspace {
     }
 }
 
+/// The provider named in workspace.config.yaml, if any. A file that does not
+/// parse yields none, so the fixture checks report it as before.
+pub(crate) fn explicit_provider(ws: &Workspace) -> Result<Option<String>> {
+    Ok(fs::read(ws.checked("workspace.config.yaml")?)
+        .ok()
+        .and_then(|raw| serde_yaml::from_slice::<Config>(&raw).ok())
+        .and_then(|c| c.task_management.provider))
+}
+
 impl Simulation {
     pub fn open(ws: &Workspace, write: bool) -> Result<Self> {
         // Only an explicit provider key leaves the fixture path. Anything the
         // peek cannot read falls through to the fixture checks unchanged.
-        let explicit = fs::read(ws.checked("workspace.config.yaml")?)
-            .ok()
-            .and_then(|raw| serde_yaml::from_slice::<Config>(&raw).ok())
-            .and_then(|c| c.task_management.provider);
-        if let Some(name) = explicit {
+        if let Some(name) = explicit_provider(ws)? {
             ensure!(
                 name == "gws",
                 "unknown task_management.provider. Use gws, or remove the key for the offline fixture"

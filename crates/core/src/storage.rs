@@ -19,6 +19,10 @@ impl Workspace {
     /// whether that omission would invalidate a deletion.
     pub fn open_fixture(root: &Path) -> Result<Self> {
         let ws = Self::open_dirs(root, &[".maru"])?;
+        // An explicit provider is validated when the provider opens.
+        if crate::simulation::explicit_provider(&ws)?.is_some() {
+            return Ok(ws);
+        }
         ensure!(
             ws.checked("atask-fixture.json")?.is_file(),
             "offline simulation only. Select an isolated workspace with atask-fixture.json"

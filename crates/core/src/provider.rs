@@ -94,13 +94,10 @@ impl Gws {
     }
 
     pub(crate) fn save(&self) -> Result<()> {
-        if let Some(parent) = self.file.parent() {
-            fs::create_dir_all(parent)?;
-        }
         atomic(
             &self.file,
             &serde_json::to_vec_pretty(&json!({"schema":SCHEMA,"receipts":self.receipts}))?,
-            false,
+            !self.file.exists(),
         )
         .context("cannot persist the gws receipt. The call may have taken effect: reconcile before replay")
     }
@@ -123,7 +120,11 @@ impl Gws {
                 "gws did not finish within {}s and was stopped",
                 self.timeout.as_secs()
             )),
-            Run::Exit { code, stdout, .. } if code == Some(0) => {
+            Run::Exit {
+                code: Some(0),
+                stdout,
+                ..
+            } => {
                 if existing.is_empty() {
                     match created_id(&stdout) {
                         Some(id) => Called::Done(id),
@@ -173,19 +174,21 @@ impl Gws {
                 }
             }
         };
+        // A killed client can leave grandchildren holding the pipes. Do not
+        // wait for them: the timeout bounds the whole call.
+        let Some(status) = status else {
+            return Run::Timeout;
+        };
         let [stdout, stderr] = readers.each_mut().map(|reader| {
             reader
                 .take()
                 .and_then(|handle| handle.join().ok())
                 .unwrap_or_default()
         });
-        match status {
-            None => Run::Timeout,
-            Some(status) => Run::Exit {
-                code: status.code(),
-                stdout,
-                stderr,
-            },
+        Run::Exit {
+            code: status.code(),
+            stdout,
+            stderr,
         }
     }
 }
