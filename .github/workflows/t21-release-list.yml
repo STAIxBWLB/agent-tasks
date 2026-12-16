@@ -1,0 +1,66 @@
+name: Inspect release tags for task 21
+
+on:
+  push:
+    branches: [t21-image-release-list]
+    paths: ['.github/workflows/t21-release-list.yml']
+
+permissions:
+  contents: read
+
+concurrency:
+  group: t21-release-list
+  cancel-in-progress: false
+
+jobs:
+  compare:
+    if: github.repository == 'STAIxBWLB/agent-tasks'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 3
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          persist-credentials: false
+      - name: Compare release-list paths by tag name
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: v0.2.0
+        run: |
+          set -euo pipefail
+          gh --version
+          python3 -B - <<'PY'
+          import os, sys, json, urllib.request
+          sys.path.insert(0, ".github/scripts")
+          import image
+          tag = os.environ["TAG"]
+          path = "releases?per_page=100"
+          def show(label, rows):
+              print(label, "all tags", json.dumps([r["tag_name"] for r in rows]),
+                    "stable tags", json.dumps([r["tag_name"] for r in rows if image.stable(r)]))
+          get = image.api
+          def observed(path, *flags):
+              result = get(path, *flags)
+              show("highest input", [r for page in result for r in page])
+              return result
+          show("single", [get("releases/tags/" + tag)])
+          image.api = observed
+          try:
+              print("highest agrees", image.highest(tag))
+          except SystemExit:
+              print("highest refused")
+          show("gh plain", get(path))
+          show("gh paginate", get(path, "--paginate"))
+          url = "https://api.github.com/repos/" + image.REPO + "/"
+          def direct(path):
+              req = urllib.request.Request(url + path, headers={
+                  "Authorization": "Bearer " + os.environ["GH_TOKEN"],
+                  "Accept": "application/vnd.github+json",
+              })
+              with urllib.request.urlopen(req, timeout=15) as result:
+                  return json.load(result)
+          show("direct REST", direct(path))
+          show("direct REST explicit page", direct(path + "&page=1"))
+          show("direct REST default", direct("releases"))
+          show("gh explicit page", get(path + "&page=1"))
+          show("gh paginated default", [r for page in get("releases", "--paginate", "--slurp") for r in page])
+          PY
