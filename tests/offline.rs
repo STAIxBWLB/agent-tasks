@@ -170,6 +170,94 @@ fn two_processes_block_then_one_conflicts() {
     );
 }
 
+// Independently open the proposed desktop lock target. Reusing Workspace::lock
+// here would hide a change in which filesystem object the CLI actually locks.
+fn desktop_peer_handle(root: &Path) -> fs::File {
+    #[cfg(unix)]
+    let handle = fs::File::open(root.join(".maru"));
+    #[cfg(not(unix))]
+    let handle = fs::File::options()
+        .create(true)
+        .truncate(false)
+        .read(true)
+        .write(true)
+        .open(root.join(".maru/atask.lock"));
+    handle.unwrap()
+}
+
+#[test]
+fn desktop_lock_holder_wins_and_cli_reports_conflict() {
+    let tmp = fixture(NOTE);
+    let root = tmp.path();
+    let revision = hash(NOTE);
+    assert_eq!(ok(root, &["show", ACTIVE])["revision"], revision);
+    let peer = desktop_peer_handle(root);
+    peer.lock().unwrap();
+    let mut cli_edit = cli(
+        root,
+        &["complete", ACTIVE, "--expected-revision", &revision],
+    )
+    .spawn()
+    .unwrap();
+
+    // Even a body-only edit invalidates the pending completion and its outbox.
+    let current = get(root, ACTIVE);
+    assert_eq!(hash(&current), revision);
+    let saved = format!("{current}\nDesktop body edit\n");
+    put(root, ACTIVE, &saved);
+    let after_edit = records(root);
+    assert!(cli_edit.try_wait().unwrap().is_none());
+    drop(peer);
+
+    let result = cli_edit.wait_with_output().unwrap();
+    assert!(!result.status.success());
+    assert!(result.stdout.is_empty());
+    let error = String::from_utf8_lossy(&result.stderr);
+    assert!(error.contains("task conflict: revision changed"), "{error}");
+    assert!(error.contains("Run atask show"), "{error}");
+    assert_eq!(get(root, ACTIVE), saved);
+    assert_eq!(records(root), after_edit);
+    assert!(!root.join(ARCHIVE).exists());
+    assert!(!root.join(OUTBOX).exists());
+}
+
+#[test]
+fn cli_wins_and_a_locked_desktop_peer_rejects_stale_revision() {
+    let tmp = fixture(NOTE);
+    let root = tmp.path();
+    let workspace = Workspace::open(root).unwrap();
+    let revision = workspace.show(ACTIVE).unwrap().revision;
+    let lock = workspace.lock().unwrap();
+    let peer = desktop_peer_handle(root);
+    let moving = cli(
+        root,
+        &["move", ACTIVE, "backlog", "--expected-revision", &revision],
+    )
+    .spawn()
+    .unwrap();
+    assert!(matches!(peer.try_lock(), Err(fs::TryLockError::WouldBlock)));
+    drop(lock);
+    let winner = moving.wait_with_output().unwrap();
+    assert!(winner.status.success(), "{winner:?}");
+    let moved: Value = serde_json::from_slice(&winner.stdout).unwrap();
+    assert_eq!(moved["path"], "tasks/backlog/task.md");
+    assert_eq!(moved["revision"], revision);
+    let after_move = records(root);
+
+    // Model the delayed peer using the CLI core's locked compare-and-write.
+    // A byte-preserving move still invalidates an edit at the original path.
+    let conflict = workspace
+        .change(ACTIVE, &revision, Change::Complete, &clock(0))
+        .unwrap_err()
+        .to_string();
+    assert!(conflict.contains("task conflict:"), "{conflict}");
+    assert!(conflict.contains("moved or removed"), "{conflict}");
+    assert!(conflict.contains("Run atask list"), "{conflict}");
+    assert!(!root.join(ACTIVE).exists());
+    assert_eq!(get(root, "tasks/backlog/task.md"), NOTE);
+    assert_eq!(records(root), after_move);
+}
+
 fn records(root: &Path) -> Vec<(String, Vec<u8>)> {
     fn visit(root: &Path, here: &Path, files: &mut Vec<(String, Vec<u8>)>) {
         for entry in fs::read_dir(here).unwrap() {

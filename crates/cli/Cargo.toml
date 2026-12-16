@@ -24,3 +24,7 @@ path = "../../tests/offline.rs"
 [[test]]
 name = "reconciliation"
 path = "../../tests/reconciliation.rs"
+
+[[test]]
+name = "manifest"
+path = "../../tests/manifest.rs"
