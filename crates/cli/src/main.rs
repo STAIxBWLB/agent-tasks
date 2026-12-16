@@ -1,6 +1,6 @@
 use anyhow::Result;
 use atask_core::{Change, Clock, Status, Workspace};
-use chrono::NaiveDate;
+use chrono::{NaiveDate, Utc};
 use clap::{Args, Parser, Subcommand};
 use std::path::PathBuf;
 
@@ -108,11 +108,21 @@ fn main() -> Result<()> {
         }
         _ => Workspace::open(&cli.workspace)?,
     };
+    // Explicit --day wins. Otherwise use the desktop's logical day, and
+    // refuse before any write when its settings cannot be read.
     let change = |edit: Edit, action, day| {
-        let mut clock = Clock::default();
-        if let Some(day) = day {
-            clock.day = day;
-        }
+        let clock = match day {
+            Some(day) => Clock {
+                day,
+                ..Clock::default()
+            },
+            None => {
+                let home = std::env::var_os("HOME")
+                    .or_else(|| std::env::var_os("USERPROFILE"))
+                    .map(std::path::PathBuf::from);
+                Clock::logical(&cli.workspace, home.as_deref(), Utc::now().fixed_offset())?
+            }
+        };
         workspace.change(&edit.path, &edit.expected_revision, action, &clock)
     };
     let result = match cli.command {

@@ -46,9 +46,27 @@ fn fixture(note: &str) -> TempDir {
     );
     tmp
 }
+// A synthetic home with the desktop Today settings, so no test reads the
+// real ~/.maru. Transitions without --day derive the logical day from it.
+fn home() -> &'static Path {
+    static HOME: std::sync::OnceLock<TempDir> = std::sync::OnceLock::new();
+    HOME.get_or_init(|| {
+        let tmp = tempfile::tempdir().unwrap();
+        fs::create_dir_all(tmp.path().join(".maru")).unwrap();
+        fs::write(
+            tmp.path().join(".maru/settings.json"),
+            r#"{"tasks":{"timezone":"Asia/Seoul","today":{"dayStart":"03:30"}}}"#,
+        )
+        .unwrap();
+        tmp
+    })
+    .path()
+}
 fn cli(root: &Path, args: &[&str]) -> Command {
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_atask"));
-    cmd.arg("--workspace")
+    cmd.env("HOME", home())
+        .env("USERPROFILE", home())
+        .arg("--workspace")
         .arg(root)
         .args(args)
         .stdout(Stdio::piped())
@@ -1100,5 +1118,139 @@ fn unreadable_google_task_id_warns_and_other_ids_keep_outbox_behavior() {
         };
         run("complete", ACTIVE, ARCHIVE, "done");
         run("reopen", ARCHIVE, ACTIVE, "active");
+    }
+}
+
+// Issue #18: without --day, the logical day is the desktop's: the civil date
+// of `now - dayStart` in the configured time zone.
+fn settings_home(timezone: Option<&str>, day_start: Option<&str>) -> TempDir {
+    let tmp = tempfile::tempdir().unwrap();
+    let mut today = serde_json::Map::new();
+    if let Some(start) = day_start {
+        today.insert("dayStart".into(), start.into());
+    }
+    let mut tasks = serde_json::Map::new();
+    tasks.insert("today".into(), today.into());
+    if let Some(tz) = timezone {
+        tasks.insert("timezone".into(), tz.into());
+    }
+    put(
+        tmp.path(),
+        ".maru/settings.json",
+        &serde_json::json!({ "tasks": tasks }).to_string(),
+    );
+    tmp
+}
+
+fn logical(root: &Path, home: &Path, now: &str) -> String {
+    Clock::logical(root, Some(home), now.parse().unwrap())
+        .unwrap()
+        .day
+        .to_string()
+}
+
+#[test]
+fn default_day_matches_the_desktop_logical_day() {
+    let ws = tempfile::tempdir().unwrap();
+    let root = ws.path();
+    let seoul = settings_home(Some("Asia/Seoul"), Some("03:30"));
+    for (now, day) in [
+        // One minute before and exactly at the day start.
+        ("2026-07-21T03:29:00+09:00", "2026-07-20"),
+        ("2026-07-21T03:30:00+09:00", "2026-07-21"),
+        // Across the UTC date change: UTC says 07-21 for all three.
+        ("2026-07-21T15:30:00Z", "2026-07-21"),
+        ("2026-07-21T18:29:00Z", "2026-07-21"),
+        ("2026-07-21T18:30:00Z", "2026-07-22"),
+        ("2026-07-21T23:00:00Z", "2026-07-22"),
+    ] {
+        assert_eq!(logical(root, seoul.path(), now), day, "{now}");
+    }
+
+    // The workspace override wins over the user setting, as on the desktop.
+    put(
+        root,
+        "workspace.config.yaml",
+        "task_management:\n  timezone: America/New_York\n",
+    );
+    for (now, day) in [
+        // Spring forward on 2026-03-08: 02:00 EST jumps to 03:00 EDT.
+        ("2026-03-08T07:29:00Z", "2026-03-07"),
+        ("2026-03-08T07:30:00Z", "2026-03-08"),
+    ] {
+        assert_eq!(logical(root, seoul.path(), now), day, "{now}");
+    }
+    // Fall back on 2026-11-01: 01:30 happens twice and both are the new day.
+    let early = settings_home(Some("Asia/Seoul"), Some("01:30"));
+    for (now, day) in [
+        ("2026-11-01T05:29:00Z", "2026-10-31"),
+        ("2026-11-01T05:30:00Z", "2026-11-01"),
+        ("2026-11-01T06:30:00Z", "2026-11-01"),
+    ] {
+        assert_eq!(logical(root, early.path(), now), day, "{now}");
+    }
+}
+
+fn complete_with_home(root: &Path, home: &Path, day: Option<&str>) -> std::process::Output {
+    let mut args = vec!["complete", ACTIVE, "--expected-revision"];
+    let rev = hash(NOTE);
+    args.push(&rev);
+    if let Some(day) = day {
+        args.extend(["--day", day]);
+    }
+    cli(root, &args)
+        .env("HOME", home)
+        .env("USERPROFILE", home)
+        .output()
+        .unwrap()
+}
+
+#[test]
+fn unreadable_day_settings_refuse_before_writing_and_name_day() {
+    let missing = tempfile::tempdir().unwrap();
+    let homes = [
+        missing,
+        settings_home(None, Some("03:30")),
+        settings_home(Some("Asia/Seoul"), None),
+        settings_home(Some("Mars/Olympus"), Some("03:30")),
+        settings_home(Some("Asia/Seoul"), Some("3:30")),
+        settings_home(Some("Asia/Seoul"), Some("24:00")),
+    ];
+    for home in &homes {
+        let tmp = fixture(NOTE);
+        let root = tmp.path();
+        let before = records(root);
+        let out = complete_with_home(root, home.path(), None);
+        let error = String::from_utf8_lossy(&out.stderr);
+        assert!(!out.status.success() && error.contains("--day"), "{error}");
+        assert_eq!(records(root), before, "{error}");
+    }
+
+    // An invalid workspace override refuses too, even with valid user settings.
+    let tmp = fixture(NOTE);
+    let root = tmp.path();
+    put(
+        root,
+        "workspace.config.yaml",
+        "task_management:\n  timezone: Nowhere/Else\n",
+    );
+    let before = records(root);
+    let out = complete_with_home(root, home(), None);
+    let error = String::from_utf8_lossy(&out.stderr);
+    assert!(!out.status.success() && error.contains("--day"), "{error}");
+    assert_eq!(records(root), before);
+
+    // An explicit --day still wins and needs no settings at all.
+    let empty = tempfile::tempdir().unwrap();
+    for home in [empty.path(), homes[3].path()] {
+        let tmp = fixture(NOTE);
+        let root = tmp.path();
+        let out = complete_with_home(root, home, Some("2026-07-21"));
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert!(get(root, ARCHIVE).contains("\ndone: 2026-07-21\n"));
     }
 }

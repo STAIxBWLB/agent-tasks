@@ -76,9 +76,27 @@ fn snapshot(root: &Path) -> BTreeMap<PathBuf, Vec<u8>> {
     }
     files
 }
+// A synthetic home with the desktop Today settings, so no test reads the
+// real ~/.maru. Transitions without --day derive the logical day from it.
+fn home() -> &'static Path {
+    static HOME: std::sync::OnceLock<TempDir> = std::sync::OnceLock::new();
+    HOME.get_or_init(|| {
+        let tmp = tempfile::tempdir().unwrap();
+        fs::create_dir_all(tmp.path().join(".maru")).unwrap();
+        fs::write(
+            tmp.path().join(".maru/settings.json"),
+            r#"{"tasks":{"timezone":"Asia/Seoul","today":{"dayStart":"03:30"}}}"#,
+        )
+        .unwrap();
+        tmp
+    })
+    .path()
+}
 fn cli(root: &Path, args: &[&str]) -> Command {
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_atask"));
-    cmd.arg("--workspace")
+    cmd.env("HOME", home())
+        .env("USERPROFILE", home())
+        .arg("--workspace")
         .arg(root)
         .args(args)
         .stdout(Stdio::piped())

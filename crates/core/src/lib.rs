@@ -8,7 +8,8 @@ mod today;
 
 use anyhow::{Context, Result, ensure};
 use atask_frontmatter::Document;
-use chrono::{DateTime, FixedOffset, NaiveDate, Utc};
+use chrono::{DateTime, Duration, FixedOffset, NaiveDate, NaiveTime, Timelike, Utc};
+use chrono_tz::Tz;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{fs, path::Path};
@@ -192,6 +193,113 @@ impl Default for Clock {
             now,
         }
     }
+}
+
+/// The desktop's Today logical day: the civil date of `now - day_start` in
+/// the configured time zone (Maru `logical_day`, src-tauri/src/today.rs).
+pub fn logical_day(now: DateTime<Tz>, day_start: NaiveTime) -> NaiveDate {
+    (now.naive_local() - Duration::seconds(day_start.num_seconds_from_midnight() as i64)).date()
+}
+
+const PASS_DAY: &str = "Pass --day YYYY-MM-DD to choose the logical day explicitly";
+
+impl Clock {
+    /// Default clock for a transition without --day. The time zone and day
+    /// start are the ones the desktop passes to today_open: `tasks.timezone`
+    /// and `tasks.today.dayStart` from `settings.json` in the user's `.maru`
+    /// home, with `task_management.timezone` (or its aliases) in
+    /// workspace.config.yaml taking precedence for the time zone. A setting
+    /// that is missing or invalid refuses instead of falling back to UTC.
+    pub fn logical(root: &Path, home: Option<&Path>, now: DateTime<FixedOffset>) -> Result<Self> {
+        let (tz, day_start) = today_settings(root, home)?;
+        Ok(Self {
+            day: logical_day(now.with_timezone(&tz), day_start),
+            now,
+        })
+    }
+}
+
+fn today_settings(root: &Path, home: Option<&Path>) -> Result<(Tz, NaiveTime)> {
+    let home = home.with_context(|| {
+        format!("cannot locate the home directory for .maru/settings.json. {PASS_DAY}")
+    })?;
+    let path = home.join(".maru/settings.json");
+    let raw = fs::read(&path).with_context(|| {
+        format!("cannot read the desktop Today settings in ~/.maru/settings.json. {PASS_DAY}")
+    })?;
+    let settings: serde_json::Value = serde_json::from_slice(&raw)
+        .with_context(|| format!("~/.maru/settings.json is not valid JSON. {PASS_DAY}"))?;
+    let tasks = &settings["tasks"];
+    let day_start = tasks["today"]["dayStart"]
+        .as_str()
+        .and_then(parse_hhmm)
+        .with_context(|| {
+            format!(
+                "tasks.today.dayStart in ~/.maru/settings.json is missing or not HH:MM. {PASS_DAY}"
+            )
+        })?;
+    let name = match workspace_timezone(root)? {
+        Some(name) => name,
+        None => tasks["timezone"]
+            .as_str()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
+            .with_context(|| {
+                format!("tasks.timezone in ~/.maru/settings.json is missing. {PASS_DAY}")
+            })?,
+    };
+    let tz = name.parse::<Tz>().map_err(|_| {
+        anyhow::anyhow!("the configured Today time zone is not an IANA time zone. {PASS_DAY}")
+    })?;
+    Ok((tz, day_start))
+}
+
+// Mirrors the desktop's workspace override: task_management (or tasks) with
+// timezone, time_zone or tz. An absent file or key leaves the user setting.
+fn workspace_timezone(root: &Path) -> Result<Option<String>> {
+    let path = root.join("workspace.config.yaml");
+    if !path.try_exists().unwrap_or(false) {
+        return Ok(None);
+    }
+    let config: serde_yaml::Value = fs::read(&path)
+        .ok()
+        .and_then(|raw| serde_yaml::from_slice(&raw).ok())
+        .with_context(|| {
+            format!("cannot read workspace.config.yaml for the Today time zone. {PASS_DAY}")
+        })?;
+    let section = ["task_management", "tasks"]
+        .iter()
+        .find_map(|key| config.get(key).filter(|v| v.is_mapping()));
+    let Some(section) = section else {
+        return Ok(None);
+    };
+    let Some(value) = ["timezone", "time_zone", "tz"]
+        .iter()
+        .find_map(|key| section.get(key))
+    else {
+        return Ok(None);
+    };
+    value
+        .as_str()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| Some(s.to_owned()))
+        .with_context(|| {
+            format!(
+                "task_management.timezone in workspace.config.yaml is empty or not text. {PASS_DAY}"
+            )
+        })
+}
+
+// Strict HH:MM, as the desktop's parse_day_start.
+fn parse_hhmm(value: &str) -> Option<NaiveTime> {
+    let trimmed = value.trim();
+    let (hour, minute) = trimmed.split_once(':')?;
+    if hour.len() != 2 || minute.len() != 2 {
+        return None;
+    }
+    NaiveTime::from_hms_opt(hour.parse().ok()?, minute.parse().ok()?, 0)
 }
 
 #[derive(Deserialize)]
