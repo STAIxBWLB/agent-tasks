@@ -156,11 +156,32 @@ impl Record {
                     .is_some_and(|e| e.starts_with("write_back_failed:")))
     }
 
+    // Only a due retryNeeded record replays on drain alone.
+    fn due(&self) -> bool {
+        let r = &self.data;
+        r["status"] == "retryNeeded"
+            && r["nextRetryAt"]
+                .as_str()
+                .and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok())
+                .is_some_and(|t| t <= Utc::now())
+    }
+
+    // Clearing the ID leaves an ordinary retryNeeded insert, so name the
+    // retry step when drain alone would hold it again.
     fn link_retry_guidance(&self) -> String {
-        let unowned = if self.data["lastError"].is_null() {
-            "Only clear the record's ID if the event does not belong to that note, because replay then creates a new event"
+        let next = if self.due() {
+            "google drain again".to_owned()
         } else {
-            "If the event does not belong to that note, verify the provider has no event created for this note. Then clear both the record's ID and the write_back_failed: marker (empty googleTaskId and remove lastError) and run google drain again. Replay creates a new event"
+            format!("google retry {}, then google drain", self.id())
+        };
+        let unowned = if self.data["lastError"].is_null() {
+            format!(
+                "Only clear the record's ID if the event does not belong to that note, because replay then creates a new event. After clearing it, run {next}"
+            )
+        } else {
+            format!(
+                "If the event does not belong to that note, verify the provider has no event created for this note. Then clear both the record's ID and the write_back_failed: marker (empty googleTaskId and remove lastError) and run {next}. Replay creates a new event"
+            )
         };
         format!(
             "Confirm the event belongs to the note, then link it on exactly one live note with calendarEventId and run google drain again. {unowned}"
@@ -245,13 +266,8 @@ impl Record {
                 "record {id} cannot be retried in state {status}. Check google status and reconcile its last error"
             );
         } else {
-            let due = status == "retryNeeded"
-                && r["nextRetryAt"]
-                    .as_str()
-                    .and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok())
-                    .is_some_and(|t| t <= Utc::now());
             ensure!(
-                status == "ready" || due,
+                status == "ready" || self.due(),
                 "record {id} is {status} and has no receipt. Verify no effect was committed, then run google retry {id} and google drain"
             );
         }

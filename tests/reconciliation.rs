@@ -1224,6 +1224,52 @@ fn clearing_only_the_event_id_keeps_a_writeback_retry_held() {
     converged(root, 1, 1);
 }
 
+// Issue #16: after clearing the ID, a record with no retry time or a future
+// one is not due. Following the Q1 hold as written must still send it once.
+#[test]
+fn following_q1_guidance_sends_a_not_due_insert_once() {
+    for error in [None, Some("write_back_failed: interrupted binding")] {
+        for retry_at in [None, Some("2999-01-01T00:00:00Z")] {
+            let tmp = fixture(&json!({"notes":{(ONE):TIMED}}));
+            let root = tmp.path();
+            ok(root, PUBLISH);
+            let mut record = pending_for(root, ONE);
+            let id = record["id"].as_str().unwrap().to_owned();
+            let file = record_path(&id);
+            record["status"] = json!("retryNeeded");
+            record["attempts"] = json!(1);
+            record["googleTaskId"] = json!("unowned");
+            if let Some(error) = error {
+                record["lastError"] = json!(error);
+            }
+            if let Some(at) = retry_at {
+                record["nextRetryAt"] = json!(at);
+            }
+            save(root, &file, &record);
+            held(
+                root,
+                &id,
+                &format!("run google retry {id}, then google drain"),
+            );
+
+            // The fixture has never created an event. Model the verified
+            // repair, then run exactly the steps the hold names.
+            record["googleTaskId"] = json!("");
+            record.as_object_mut().unwrap().remove("lastError");
+            save(root, &file, &record);
+            ok(root, &["google", "retry", &id]);
+            let report = ok(root, DRAIN);
+            assert_eq!(report["synced"], json!([id]), "{error:?} {retry_at:?}");
+            assert_eq!(report["held"], json!({}), "{error:?} {retry_at:?}");
+            assert_eq!(
+                get(root, &file)["googleTaskId"],
+                format!("fake-{}", hash(&id))
+            );
+            converged(root, 1, 1);
+        }
+    }
+}
+
 #[test]
 fn persisted_id_with_a_verified_empty_id_receipt_settles_once() {
     for returned in [None, Some("calendar-returned-id")] {
