@@ -204,13 +204,9 @@ pub fn logical_day(now: DateTime<Tz>, day_start: NaiveTime) -> NaiveDate {
 const PASS_DAY: &str = "Pass --day YYYY-MM-DD to choose the logical day explicitly";
 
 impl Clock {
-    /// Default clock for a transition without --day. The time zone and day
-    /// start are the ones the desktop passes to today_open: `tasks.timezone`
-    /// and `tasks.today.dayStart` from `settings.json` in the user's `.maru`
-    /// home, with `task_management.timezone` (or its aliases) in a loadable
-    /// workspace.config.yaml taking precedence for the time zone. A setting
-    /// that is missing, unreadable or invalid refuses instead of falling
-    /// back to UTC.
+    /// Resolve an implicit day only for the supported desktop settings subset.
+    /// The caller supplies HOME directly so an empty value cannot trigger a
+    /// fallback to another profile. Explicit days bypass this path entirely.
     pub fn logical(
         ws: &Workspace,
         home: Option<&Path>,
@@ -224,20 +220,71 @@ impl Clock {
     }
 }
 
-fn today_settings(ws: &Workspace, home: Option<&Path>) -> Result<(Tz, NaiveTime)> {
-    let home = home.filter(|h| h.is_absolute()).with_context(|| {
-        format!("cannot locate an absolute home directory for .maru/settings.json. {PASS_DAY}")
-    })?;
-    let path = home.join(".maru").join("settings.json");
-    // Refuse special files before opening them: a FIFO would block.
+fn read_setting(path: &Path, name: &str) -> Result<String> {
+    let metadata = fs::metadata(path)
+        .map_err(|e| anyhow::anyhow!("cannot inspect {name}: {e}. {PASS_DAY}"))?;
+    // Opening a special file such as a FIFO could block the transition.
     ensure!(
-        fs::metadata(&path).is_ok_and(|m| m.is_file()),
-        "cannot read the desktop Today settings: ~/.maru/settings.json is missing or not a regular file. {PASS_DAY}"
+        metadata.is_file(),
+        "{name} is not a regular file. {PASS_DAY}"
     );
-    let raw = fs::read(&path).with_context(|| {
-        format!("cannot read the desktop Today settings in ~/.maru/settings.json. {PASS_DAY}")
+    fs::read_to_string(path).map_err(|e| anyhow::anyhow!("cannot read {name}: {e}. {PASS_DAY}"))
+}
+
+fn workspace_setting(ws: &Workspace, name: &str) -> Result<Option<String>> {
+    let path = ws
+        .checked(name)
+        .with_context(|| format!("cannot inspect {name}. {PASS_DAY}"))?;
+    if !path
+        .try_exists()
+        .with_context(|| format!("cannot inspect {name}. {PASS_DAY}"))?
+    {
+        return Ok(None);
+    }
+    read_setting(&path, name).map(Some)
+}
+
+// Maru 6c66d26 maru_dir.rs:801-817,968-979 merges this overlay last.
+// A non-object can also replace a whole subtree and erase a global setting.
+fn check_workspace_state(ws: &Workspace) -> Result<()> {
+    const STATE: &str = ".maru/workspace-state.json";
+    let Some(raw) = workspace_setting(ws, STATE)? else {
+        return Ok(());
+    };
+    let state: serde_json::Value = serde_json::from_str(&raw)
+        .with_context(|| format!("{STATE} is not valid JSON. {PASS_DAY}"))?;
+    ensure!(state.is_object(), "{STATE} must be an object. {PASS_DAY}");
+    if let Some(tasks) = state.get("tasks") {
+        ensure!(
+            tasks.is_object() && tasks.get("timezone").is_none() && tasks.get("today").is_none(),
+            "{STATE} may override desktop Today settings. {PASS_DAY}"
+        );
+    }
+    Ok(())
+}
+
+fn today_settings(ws: &Workspace, home: Option<&Path>) -> Result<(Tz, NaiveTime)> {
+    ensure!(
+        cfg!(any(target_os = "macos", target_os = "linux")),
+        "automatic Today settings are supported only on macOS and Linux. {PASS_DAY}"
+    );
+    let home = home.filter(|h| h.is_absolute()).with_context(|| {
+        format!("HOME must be a nonempty absolute path to locate ~/.maru/settings.json. {PASS_DAY}")
     })?;
-    let settings: serde_json::Value = serde_json::from_slice(&raw)
+    let dir = home.join(".maru");
+    let raw = read_setting(&dir.join("settings.json"), "~/.maru/settings.json")?;
+    // Search permission can allow a known file to be read even if its
+    // directory is unreadable. Probe each ancestor without listing entries.
+    for parent in dir.ancestors() {
+        fs::read_dir(parent).map_err(|e| {
+            anyhow::anyhow!(
+                "cannot read directory {} for ~/.maru/settings.json: {e}. {PASS_DAY}",
+                parent.display()
+            )
+        })?;
+    }
+    check_workspace_state(ws)?;
+    let settings: serde_json::Value = serde_json::from_str(&raw)
         .with_context(|| format!("~/.maru/settings.json is not valid JSON. {PASS_DAY}"))?;
     let tasks = &settings["tasks"];
     let day_start = tasks["today"]["dayStart"]
@@ -266,10 +313,9 @@ fn today_settings(ws: &Workspace, home: Option<&Path>) -> Result<(Tz, NaiveTime)
 }
 
 // The shape Maru 6c66d26 requires to load workspace.config.yaml
-// (src-tauri/src/workspace.rs WorkspaceConfig). A file that fails this
-// parse is not applied on the desktop, so it is not applied here either.
-#[allow(dead_code)]
-#[derive(Deserialize)]
+// (src-tauri/src/workspace.rs WorkspaceConfig). Reject a present file if
+// any required field fails, even when the timezone alone looks usable.
+#[derive(Deserialize, Serialize)]
 struct DesktopConfig {
     version: u32,
     #[serde(default)]
@@ -285,8 +331,7 @@ struct DesktopConfig {
     extra: std::collections::BTreeMap<String, serde_yaml::Value>,
 }
 
-#[allow(dead_code)]
-#[derive(Deserialize)]
+#[derive(Deserialize, Serialize)]
 struct DesktopPaths {
     #[serde(default)]
     primary: Option<String>,
@@ -300,8 +345,7 @@ struct DesktopPaths {
     public: Option<serde_yaml::Value>,
 }
 
-#[allow(dead_code)]
-#[derive(Deserialize)]
+#[derive(Deserialize, Serialize)]
 struct DesktopOwner {
     #[serde(default)]
     name: Option<String>,
@@ -315,33 +359,37 @@ struct DesktopOwner {
     github: Option<String>,
 }
 
-// Mirrors the desktop's workspace override: task_management (or tasks) with
-// timezone, time_zone or tz. Only an absent file, or one the desktop could
-// not load, leaves the user setting. Links, special files and read failures
-// refuse.
 fn workspace_timezone(ws: &Workspace) -> Result<Option<String>> {
-    let path = ws
-        .checked("workspace.config.yaml")
-        .with_context(|| format!("cannot inspect workspace.config.yaml. {PASS_DAY}"))?;
-    let raw = match fs::read_to_string(&path) {
-        Ok(raw) => raw,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-        Err(e) => {
-            return Err(e).with_context(|| {
-                format!("cannot read workspace.config.yaml for the Today time zone. {PASS_DAY}")
-            });
-        }
-    };
-    let Ok(config) = serde_yaml::from_str::<DesktopConfig>(&raw) else {
+    let Some(raw) = workspace_setting(ws, "workspace.config.yaml")? else {
         return Ok(None);
     };
-    let Some((section, table)) = ["task_management", "tasks"].iter().find_map(|key| {
-        config
-            .extra
-            .get(*key)
-            .filter(|v| v.is_mapping())
-            .map(|v| (key, v))
-    }) else {
+    let config = serde_yaml::from_str::<DesktopConfig>(&raw).map_err(|_| {
+        anyhow::anyhow!("workspace.config.yaml does not match the desktop schema. {PASS_DAY}")
+    })?;
+    // The desktop sends the whole config to the frontend as JSON. A YAML
+    // mapping with a complex key anywhere can prevent that handoff.
+    let config = serde_json::to_value(config).with_context(|| {
+        format!("workspace.config.yaml cannot be represented as desktop JSON. {PASS_DAY}")
+    })?;
+    // settings.ts:879-892 validates the preferred provider before *any*
+    // workspace override applies. A present mso key wins even when null.
+    if let Some(providers) = config.get("io").and_then(|io| io.get("providers")) {
+        for key in ["mso", "outlook"] {
+            if let Some(provider) = providers.get(key) {
+                ensure!(
+                    provider.is_object(),
+                    "io.providers.{key} in workspace.config.yaml must be a mapping. {PASS_DAY}"
+                );
+                break;
+            }
+        }
+    }
+    // Detect the desktop's aliases in precedence order (settings.ts:1085-1107).
+    // Only the canonical override is in the CLI's supported settings subset.
+    let Some((section, table)) = ["task_management", "tasks"]
+        .iter()
+        .find_map(|key| config.get(*key).filter(|v| v.is_object()).map(|v| (key, v)))
+    else {
         return Ok(None);
     };
     let Some((key, value)) = ["timezone", "time_zone", "tz"]
@@ -350,6 +398,10 @@ fn workspace_timezone(ws: &Workspace) -> Result<Option<String>> {
     else {
         return Ok(None);
     };
+    ensure!(
+        *section == "task_management" && *key == "timezone",
+        "{section}.{key} in workspace.config.yaml is an unsupported time zone alias. {PASS_DAY}"
+    );
     value
         .as_str()
         .map(str::trim)

@@ -132,10 +132,7 @@ fn main() -> Result<()> {
                 ..Clock::default()
             }),
             None => {
-                let home = std::env::var_os("HOME")
-                    .filter(|h| !h.is_empty())
-                    .or_else(|| std::env::var_os("USERPROFILE").filter(|h| !h.is_empty()))
-                    .map(PathBuf::from);
+                let home = std::env::var_os("HOME").map(PathBuf::from);
                 Clock::logical(&workspace, home.as_deref(), Utc::now().fixed_offset())
             }
         }
