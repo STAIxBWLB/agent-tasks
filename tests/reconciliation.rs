@@ -3277,6 +3277,8 @@ case "$mode" in
   bad) printf '{{"error":{{"code":400,"message":"Invalid argument"}}}}\n' >&2; exit 1 ;;
   auth) printf '{{"error":{{"code":401,"message":"token {SECRET} expired"}}}}\n' >&2; exit 1 ;;
   gone) printf '{{"error":{{"code":404,"message":"Not Found"}}}}\n' >&2; exit 1 ;;
+  plain404) printf 'HTTP 404\n' >&2; exit 1 ;;
+  lingering) (sleep 5) & printf '{{"id":"evt-x"}}\n' ;;
   server) printf '{{"error":{{"code":500,"message":"backend {SECRET}"}}}}\n' >&2; exit 1 ;;
   slow) sleep 5; printf '{{"id":"late"}}\n' ;;
   garbled) printf 'not json {SECRET}\n' ;;
@@ -3387,11 +3389,23 @@ fn gws_failures_map_to_recognized_states_without_leaking_output() {
     use gws_stub::*;
     for (mode, status, error, failed) in [
         ("bad", "retryNeeded", "previous attempt failed", true),
-        ("auth", "authBlocked", "previous attempt failed", false),
-        ("gone", "retryNeeded", "provider_rejected_not_found:", true),
+        ("auth", "authBlocked", "previous attempt failed", true),
+        ("gone", "retryNeeded", "provider_rejected_not_found:", false),
+        (
+            "plain404",
+            "retryNeeded",
+            "provider_rejected_not_found:",
+            false,
+        ),
         ("server", "authBlocked", "provider_outcome_unknown:", false),
         (
             "slow",
+            "authBlocked",
+            "provider_outcome_unknown: gws did not finish within 1s",
+            false,
+        ),
+        (
+            "lingering",
             "authBlocked",
             "provider_outcome_unknown: gws did not finish within 1s",
             false,
@@ -3430,6 +3444,12 @@ fn gws_failures_map_to_recognized_states_without_leaking_output() {
             failed,
             "{mode}: {report}"
         );
+        // Anything not recognized as no effect is held on the first drain.
+        assert_eq!(
+            report["held"].get(&id).is_some(),
+            !failed,
+            "{mode}: {report}"
+        );
         assert!(
             !root.join(RECEIPTS).exists() || get(root, RECEIPTS)["receipts"][&id].is_null(),
             "{mode}"
@@ -3442,6 +3462,20 @@ fn gws_failures_map_to_recognized_states_without_leaking_output() {
         let again = ok(root, DRAIN);
         assert_eq!(again["synced"], json!([]), "{mode}: {again}");
         assert_eq!(stub.calls().len(), 1, "{mode}");
+
+        // The documented next step: a recognized no-effect failure is
+        // released by google retry and sent once. Anything else is refused
+        // until a person reconciles it.
+        let retry = cli(root, &["google", "retry", &id]).output().unwrap();
+        assert_eq!(retry.status.success(), failed, "{mode}");
+        if failed {
+            assert_eq!(ok(root, DRAIN)["synced"], json!([id]), "{mode}");
+            assert_eq!(stub.calls().len(), 2, "{mode}");
+            assert!(get(root, RECEIPTS)["receipts"][&id].is_object(), "{mode}");
+        } else {
+            assert_eq!(ok(root, DRAIN)["synced"], json!([]), "{mode}");
+            assert_eq!(stub.calls().len(), 1, "{mode}");
+        }
     }
 }
 

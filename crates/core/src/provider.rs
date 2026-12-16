@@ -179,6 +179,14 @@ impl Gws {
         let Some(status) = status else {
             return Run::Timeout;
         };
+        // A descendant can keep a pipe open after gws exits. The same
+        // deadline bounds collecting its output.
+        while readers.iter().flatten().any(|h| !h.is_finished()) {
+            if Instant::now() >= deadline {
+                return Run::Timeout;
+            }
+            thread::sleep(Duration::from_millis(20));
+        }
         let [stdout, stderr] = readers.each_mut().map(|reader| {
             reader
                 .take()
@@ -240,11 +248,12 @@ fn classify(code: Option<i32>, out: &[u8]) -> Called {
             error: NO_EFFECT.into(),
         };
     }
-    if has("\"code\": 404")
-        || has("\"code\":404")
+    // Same terms as the desktop's is_terminal_error.
+    if has("404")
+        || has("not found")
+        || has("notfound")
         || has("\"code\": 410")
         || has("\"code\":410")
-        || has("notfound")
         || has("resource has been deleted")
     {
         return Called::Failed {

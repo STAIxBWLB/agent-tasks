@@ -891,7 +891,9 @@ impl Workspace {
                             record.data["status"] = json!(status);
                             record.data["lastError"] = json!(error);
                             record.data.as_object_mut().unwrap().remove("nextRetryAt");
-                            if status == "retryNeeded" || error == FAILED {
+                            // Only recognized no-effect values count as failed.
+                            // Anything else is held now, with its next step.
+                            if error == FAILED || error == crate::provider::NO_EFFECT {
                                 report.failed.push(id.clone());
                             } else {
                                 report.held.insert(id.clone(), error);
