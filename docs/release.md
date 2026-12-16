@@ -99,7 +99,8 @@ During staging, Suite's `crates/suite-catalog/src/store.rs` runs
 release. The command needs no workspace. Its output matches the standalone
 manifest and Suite's `contracts/tool-manifest-v1.schema.json`. The current
 source declares `atask mcp` as a per-workspace server and lists each tool
-with its read-only flag. The published v0.1.0 manifest predates MCP.
+with its read-only flag. v0.2.0 is the first release whose manifest declares
+it; the v0.1.0 manifest predates MCP.
 The same binary serves both interfaces. Suite owns catalog registration
 and activation.
 
