@@ -120,7 +120,8 @@ jobs:
               if (v[1] == 2 && v[2] == 34)
                 for (i = 3; i <= n; i++) if (v[i] > 0) newer = 1
               if (newer) {
-                print "::error::Symbol above the glibc 2.34 floor: " $0
+                print "::error::Symbol above the glibc 2.34 floor: " $0 \
+                  ". Check the dependency that references this symbol and rebuild with cargo zigbuild --target " ENVIRON["TARGET"] ".2.34"
                 failed = 1
               }
             }
