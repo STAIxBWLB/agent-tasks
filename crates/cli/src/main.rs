@@ -25,6 +25,11 @@ struct Edit {
 
 #[derive(Subcommand)]
 enum Command {
+    /// Print the Agent Suite tool manifest without opening a workspace.
+    Manifest {
+        #[arg(long, required = true)]
+        json: bool,
+    },
     /// Plan calendar operations in an isolated fixture.
     Calendar {
         #[command(subcommand)]
@@ -103,6 +108,15 @@ enum GoogleCommand {
 fn main() -> Result<()> {
     let cli = Cli::parse();
     let workspace = match &cli.command {
+        Command::Manifest { json } => {
+            debug_assert!(*json);
+            let manifest = serde_json::json!({
+                "name": env!("CARGO_PKG_NAME"),
+                "version": env!("CARGO_PKG_VERSION"),
+            });
+            println!("{manifest}");
+            return Ok(());
+        }
         Command::Calendar { .. } | Command::Google { .. } => {
             Workspace::open_fixture(&cli.workspace)?
         }
@@ -116,6 +130,7 @@ fn main() -> Result<()> {
         workspace.change(&edit.path, &edit.expected_revision, action, &clock)
     };
     let result = match cli.command {
+        Command::Manifest { .. } => unreachable!("handled before opening the workspace"),
         Command::Calendar { command } => {
             let plan = match command {
                 CalendarCommand::Sync {

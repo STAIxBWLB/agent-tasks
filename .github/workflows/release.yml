@@ -1,0 +1,202 @@
+name: Release
+
+on:
+  workflow_dispatch:
+  push:
+    tags: ['v*']
+    # Exercise the same read-only jobs before this workflow reaches main.
+    branches: ['release-preview/**']
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ github.event_name }}-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  version:
+    if: github.event_name == 'workflow_dispatch' || !github.event.deleted
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      actions: read
+    outputs:
+      tag: ${{ steps.validate.outputs.tag }}
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - name: Check the manifest and tag
+        id: validate
+        shell: bash
+        run: |
+          set -euo pipefail
+          if ! version=$(jq -er 'select(.name == "atask") | .version | strings' release/manifest.json) ||
+             [[ ! "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?(\+[0-9A-Za-z.-]+)?$ ]]; then
+            echo "::error::Invalid atask manifest. Match release/manifest.json to the Cargo name and version."
+            exit 1
+          fi
+          if [[ "$GITHUB_REF_TYPE" == tag && "$GITHUB_REF_NAME" != "v$version" ]]; then
+            echo "::error::Tag does not match the manifest. Use the approved tag v$version."
+            exit 1
+          fi
+          echo "tag=v$version" >> "$GITHUB_OUTPUT"
+      - name: Require successful main CI for the tagged commit
+        if: github.event_name == 'push' && github.ref_type == 'tag'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          gh api "repos/$GITHUB_REPOSITORY/actions/workflows/ci.yml/runs?event=push&branch=main&head_sha=$GITHUB_SHA&status=success" |
+            jq -e --arg sha "$GITHUB_SHA" 'any(.workflow_runs[]; .head_sha == $sha and .conclusion == "success")' ||
+            { echo "::error::No successful main CI for $GITHUB_SHA. Check the tagged commit and retry after CI passes."; exit 1; }
+
+  build:
+    needs: version
+    name: Build ${{ matrix.target }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 25
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - {os: macos-15, target: aarch64-apple-darwin}
+          - {os: macos-15-intel, target: x86_64-apple-darwin}
+          - {os: ubuntu-24.04-arm, target: aarch64-unknown-linux-gnu}
+          - {os: ubuntu-24.04, target: x86_64-unknown-linux-gnu}
+          - {os: windows-2025, target: x86_64-pc-windows-msvc}
+    env:
+      CARGO_BUILD_JOBS: 2
+      TARGET: ${{ matrix.target }}
+      TAG: ${{ needs.version.outputs.tag }}
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.cargo/registry
+          key: release-${{ matrix.target }}-${{ hashFiles('Cargo.lock') }}
+      - name: Build and probe the staged binary
+        run: |
+          set -euo pipefail
+          rustup toolchain install 1.93.0 --profile minimal --target "$TARGET"
+          cargo +1.93.0 build --release --locked --target "$TARGET" --bin atask
+          binary=atask
+          if [[ "$RUNNER_OS" == Windows ]]; then binary=atask.exe; fi
+          mkdir stage
+          install -m 755 "target/$TARGET/release/$binary" "stage/$binary"
+          (cd stage && "./$binary" manifest --json) > actual.json
+          jq -es 'length == 2 and .[0] == .[1]' release/manifest.json actual.json ||
+            { echo "::error::Binary manifest mismatch. Align release/manifest.json with the atask crate."; exit 1; }
+      - name: Create and test the Suite archive
+        if: runner.os != 'Windows'
+        run: |
+          set -euo pipefail
+          stem="atask-$TAG-$TARGET"
+          mkdir dist unpacked
+          install -m 644 LICENSE release/manifest.json stage/
+          export COPYFILE_DISABLE=1
+          if [[ "$RUNNER_OS" == macOS ]]; then
+            flags=(--uid 0 --gid 0 --uname root --gname root --no-xattrs --no-mac-metadata)
+          else
+            flags=(--owner=0 --group=0 --numeric-owner)
+          fi
+          tar "${flags[@]}" -czf "dist/$stem.tar.gz" -C stage atask LICENSE manifest.json
+          (cd dist && shasum -a 256 "$stem.tar.gz" > "$stem.sha256")
+          tar -xzf "dist/$stem.tar.gz" -C unpacked
+          (cd unpacked && ./atask manifest --json) > extracted.json
+          cmp actual.json extracted.json ||
+            { echo "::error::The archived binary returned a different manifest. Check the staged files and rebuild."; exit 1; }
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: runner.os != 'Windows'
+        with:
+          name: target-${{ matrix.target }}
+          path: dist/*
+          if-no-files-found: error
+
+  package:
+    needs: [version, build]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    env:
+      TAG: ${{ needs.version.outputs.tag }}
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: target-*
+          merge-multiple: true
+          path: dist
+      - name: Verify all four archives and checksum sidecars
+        shell: bash
+        working-directory: dist
+        run: |
+          set -euo pipefail
+          test "$(find . -mindepth 1 | wc -l)" -eq 8 ||
+            { echo "::error::Expected four archive pairs. Check the target uploads and rerun the failed builds."; exit 1; }
+          for target in aarch64-apple-darwin x86_64-apple-darwin aarch64-unknown-linux-gnu x86_64-unknown-linux-gnu; do
+            stem="atask-$TAG-$target"
+            sha256sum "$stem.tar.gz" | cmp - "$stem.sha256" ||
+              { echo "::error::Invalid checksum for $stem. Rebuild the archive and sidecar together."; exit 1; }
+            tar -tzf "$stem.tar.gz" | diff -u <(printf '%s\n' atask LICENSE manifest.json) - ||
+              { echo "::error::Unexpected contents in $stem. Check the staging directory and archive paths."; exit 1; }
+            tar -xOzf "$stem.tar.gz" manifest.json | cmp - ../release/manifest.json ||
+              { echo "::error::Wrong manifest in $stem. Rebuild from the same commit as release/manifest.json."; exit 1; }
+          done
+          cp ../release/manifest.json .
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: atask-${{ needs.version.outputs.tag }}
+          path: dist/*
+          if-no-files-found: error
+
+  publish:
+    if: github.event_name == 'push' && github.ref_type == 'tag' && startsWith(github.ref, 'refs/tags/v') && github.event.created && !github.event.deleted
+    needs: [version, package]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    env:
+      GH_REPO: ${{ github.repository }}
+      GH_TOKEN: ${{ github.token }}
+      TAG: ${{ needs.version.outputs.tag }}
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: atask-${{ needs.version.outputs.tag }}
+          path: dist
+      - name: Check the tag and draft before publication
+        shell: bash
+        run: |
+          set -euo pipefail
+          check_tag() {
+            local sha
+            sha=$(gh api "repos/$GH_REPO/commits/refs/tags/$TAG" --jq .sha)
+            [[ "$sha" == "$GITHUB_SHA" ]] ||
+              { echo "::error::The tag moved. Inspect the tag and release before retrying."; exit 1; }
+          }
+          check_tag
+          gh api --paginate "repos/$GH_REPO/releases?per_page=100" |
+            jq -se --arg tag "$TAG" 'all(.[][]; .tag_name != $tag)' ||
+            { echo "::error::Release lookup failed or $TAG already exists. Inspect published releases and drafts before retrying."; exit 1; }
+          options=()
+          if [[ "${TAG%%+*}" == *-* ]]; then options+=(--prerelease); fi
+          gh release create "$TAG" --verify-tag --draft --generate-notes "${options[@]}" dist/*
+          draft=$(gh release view "$TAG" --json databaseId,isDraft --jq 'select(.isDraft) | .databaseId')
+          [[ "$draft" =~ ^[0-9]+$ ]] ||
+            { echo "::error::Expected a draft for $TAG. Inspect the release state before retrying."; exit 1; }
+          gh release download "$TAG" --dir uploaded
+          diff -qr dist uploaded ||
+            { echo "::error::Draft assets differ from the verified files. Inspect the upload before retrying."; exit 1; }
+          check_tag
+          gh api --silent -X PATCH "repos/$GH_REPO/releases/$draft" -F draft=false
+          check_tag
