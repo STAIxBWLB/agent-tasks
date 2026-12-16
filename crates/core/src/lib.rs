@@ -228,7 +228,13 @@ fn today_settings(ws: &Workspace, home: Option<&Path>) -> Result<(Tz, NaiveTime)
     let home = home.filter(|h| h.is_absolute()).with_context(|| {
         format!("cannot locate an absolute home directory for .maru/settings.json. {PASS_DAY}")
     })?;
-    let raw = fs::read(home.join(".maru").join("settings.json")).with_context(|| {
+    let path = home.join(".maru").join("settings.json");
+    // Refuse special files before opening them: a FIFO would block.
+    ensure!(
+        fs::metadata(&path).is_ok_and(|m| m.is_file()),
+        "cannot read the desktop Today settings: ~/.maru/settings.json is missing or not a regular file. {PASS_DAY}"
+    );
+    let raw = fs::read(&path).with_context(|| {
         format!("cannot read the desktop Today settings in ~/.maru/settings.json. {PASS_DAY}")
     })?;
     let settings: serde_json::Value = serde_json::from_slice(&raw)
@@ -259,15 +265,65 @@ fn today_settings(ws: &Workspace, home: Option<&Path>) -> Result<(Tz, NaiveTime)
     Ok((tz, day_start))
 }
 
+// The shape Maru 6c66d26 requires to load workspace.config.yaml
+// (src-tauri/src/workspace.rs WorkspaceConfig). A file that fails this
+// parse is not applied on the desktop, so it is not applied here either.
+#[allow(dead_code)]
+#[derive(Deserialize)]
+struct DesktopConfig {
+    version: u32,
+    #[serde(default)]
+    owner: Option<DesktopOwner>,
+    paths: DesktopPaths,
+    #[serde(default)]
+    ssot: std::collections::BTreeMap<String, String>,
+    #[serde(default)]
+    skills: std::collections::BTreeMap<String, serde_yaml::Value>,
+    #[serde(default)]
+    inbox: std::collections::BTreeMap<String, serde_yaml::Value>,
+    #[serde(flatten)]
+    extra: std::collections::BTreeMap<String, serde_yaml::Value>,
+}
+
+#[allow(dead_code)]
+#[derive(Deserialize)]
+struct DesktopPaths {
+    #[serde(default)]
+    primary: Option<String>,
+    #[serde(default)]
+    vault: Option<String>,
+    #[serde(default)]
+    mirror: Option<String>,
+    #[serde(default)]
+    private: Option<serde_yaml::Value>,
+    #[serde(default)]
+    public: Option<serde_yaml::Value>,
+}
+
+#[allow(dead_code)]
+#[derive(Deserialize)]
+struct DesktopOwner {
+    #[serde(default)]
+    name: Option<String>,
+    #[serde(default)]
+    affiliation: Option<String>,
+    #[serde(default)]
+    roles: Vec<String>,
+    #[serde(default)]
+    emails: std::collections::BTreeMap<String, String>,
+    #[serde(default)]
+    github: Option<String>,
+}
+
 // Mirrors the desktop's workspace override: task_management (or tasks) with
 // timezone, time_zone or tz. Only an absent file, or one the desktop could
-// not load as a workspace config (no version or paths), leaves the user
-// setting. Links, special files and read failures refuse.
+// not load, leaves the user setting. Links, special files and read failures
+// refuse.
 fn workspace_timezone(ws: &Workspace) -> Result<Option<String>> {
     let path = ws
         .checked("workspace.config.yaml")
         .with_context(|| format!("cannot inspect workspace.config.yaml. {PASS_DAY}"))?;
-    let raw = match fs::read(&path) {
+    let raw = match fs::read_to_string(&path) {
         Ok(raw) => raw,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         Err(e) => {
@@ -276,20 +332,21 @@ fn workspace_timezone(ws: &Workspace) -> Result<Option<String>> {
             });
         }
     };
-    let config: serde_yaml::Value = serde_yaml::from_slice(&raw)
-        .with_context(|| format!("workspace.config.yaml is not valid YAML. {PASS_DAY}"))?;
-    if config.get("version").is_none() || !config.get("paths").is_some_and(|p| p.is_mapping()) {
-        return Ok(None);
-    }
-    let section = ["task_management", "tasks"]
-        .iter()
-        .find_map(|key| config.get(key).filter(|v| v.is_mapping()));
-    let Some(section) = section else {
+    let Ok(config) = serde_yaml::from_str::<DesktopConfig>(&raw) else {
         return Ok(None);
     };
-    let Some(value) = ["timezone", "time_zone", "tz"]
+    let Some((section, table)) = ["task_management", "tasks"].iter().find_map(|key| {
+        config
+            .extra
+            .get(*key)
+            .filter(|v| v.is_mapping())
+            .map(|v| (key, v))
+    }) else {
+        return Ok(None);
+    };
+    let Some((key, value)) = ["timezone", "time_zone", "tz"]
         .iter()
-        .find_map(|key| section.get(key))
+        .find_map(|key| table.get(key).map(|v| (key, v)))
     else {
         return Ok(None);
     };
@@ -299,9 +356,7 @@ fn workspace_timezone(ws: &Workspace) -> Result<Option<String>> {
         .filter(|s| !s.is_empty())
         .map(|s| Some(s.to_owned()))
         .with_context(|| {
-            format!(
-                "task_management.timezone in workspace.config.yaml is empty or not text. {PASS_DAY}"
-            )
+            format!("{section}.{key} in workspace.config.yaml is empty or not text. {PASS_DAY}")
         })
 }
 

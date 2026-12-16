@@ -1164,6 +1164,9 @@ fn default_day_matches_the_desktop_logical_day() {
         ("2026-07-21T18:29:00Z", "2026-07-21"),
         ("2026-07-21T18:30:00Z", "2026-07-22"),
         ("2026-07-21T23:00:00Z", "2026-07-22"),
+        // Both sides of UTC midnight are the same Seoul logical day.
+        ("2026-07-21T23:59:59Z", "2026-07-22"),
+        ("2026-07-22T00:00:00Z", "2026-07-22"),
     ] {
         assert_eq!(logical(root, seoul.path(), now), day, "{now}");
     }
@@ -1177,6 +1180,27 @@ fn default_day_matches_the_desktop_logical_day() {
     assert_eq!(
         logical(root, seoul.path(), "2026-03-08T07:29:00Z"),
         "2026-03-08"
+    );
+    // A negative version fails the desktop's u32 parse, so it is ignored too.
+    put(
+        root,
+        "workspace.config.yaml",
+        "version: -1\npaths: {}\ntask_management:\n  timezone: America/New_York\n",
+    );
+    assert_eq!(
+        logical(root, seoul.path(), "2026-03-08T07:29:00Z"),
+        "2026-03-08"
+    );
+    // An empty `paths:` loads with default paths on the desktop, so the
+    // override applies.
+    put(
+        root,
+        "workspace.config.yaml",
+        "version: 1\npaths:\ntask_management:\n  timezone: America/New_York\n",
+    );
+    assert_eq!(
+        logical(root, seoul.path(), "2026-03-08T07:29:00Z"),
+        "2026-03-07"
     );
     // A loadable workspace override wins over the user setting.
     put(
@@ -1247,6 +1271,12 @@ fn unreadable_day_settings_refuse_before_writing_and_name_day() {
         root,
         "workspace.config.yaml",
         "version: 1\npaths:\n  tasks: tasks\ntask_management:\n  timezone: Nowhere/Else\n",
+    );
+    refuses_untouched(root, home());
+    put(
+        root,
+        "workspace.config.yaml",
+        "version: 1\npaths:\ntasks:\n  tz: Nowhere/Else\n",
     );
     refuses_untouched(root, home());
 
