@@ -5,7 +5,7 @@ use clap::{Args, Parser, Subcommand};
 use std::path::PathBuf;
 
 #[derive(Parser)]
-#[command(about = "Edit task notes offline")]
+#[command(version, about = "Edit task notes offline")]
 struct Cli {
     /// Workspace containing tasks/ and .maru/
     #[arg(long, global = true, default_value = ".")]
