@@ -5,9 +5,12 @@ use clap::{Args, Parser, Subcommand};
 use std::path::PathBuf;
 
 #[derive(Parser)]
-#[command(version, about = "Edit task notes offline")]
+// A fixed bin_name keeps usage lines identical on Windows (no `.exe`).
+#[command(version, bin_name = "atask", about = "Edit task notes offline")]
 struct Cli {
-    /// Workspace containing tasks/ and .maru/
+    /// Workspace root, holding tasks/ and .maru/
+    ///
+    /// Must contain tasks/ and .maru/; calendar and google need .maru/ only.
     #[arg(long, global = true, default_value = ".")]
     workspace: PathBuf,
     #[command(subcommand)]
@@ -25,32 +28,40 @@ struct Edit {
 
 #[derive(Subcommand)]
 enum Command {
-    /// Print the Agent Suite tool manifest without opening a workspace.
+    /// Print the Agent Suite tool manifest.
     Manifest {
         #[arg(long, required = true)]
         json: bool,
     },
-    /// Plan calendar operations. Uses the offline fixture unless
-    /// workspace.config.yaml selects `task_management.provider: gws`.
+    /// Plan or enqueue calendar operations.
+    ///
+    /// Uses the offline fixture unless workspace.config.yaml selects
+    /// `task_management.provider: gws`.
+    #[command(verbatim_doc_comment)]
     Calendar {
         #[command(subcommand)]
         command: CalendarCommand,
     },
-    /// Inspect or replay the outbox. With the default offline fixture this
-    /// never connects to Google; with `provider: gws` drain runs the real client.
+    /// Inspect or replay the Google outbox.
+    ///
+    /// With the default offline fixture this never connects to Google. With
+    /// `provider: gws` in workspace.config.yaml, drain runs the real client.
+    #[command(verbatim_doc_comment)]
     Google {
         #[command(subcommand)]
         command: GoogleCommand,
     },
+    /// List every task note as JSON rows.
     List,
-    Show {
-        path: String,
-    },
+    /// Print one task note's row.
+    Show { path: String },
+    /// Create a task note.
     Create {
         title: String,
         #[arg(long, default_value = "active")]
         status: Status,
     },
+    /// Edit a title or status, checked against the expected revision.
     Update {
         #[command(flatten)]
         edit: Edit,
@@ -59,17 +70,20 @@ enum Command {
         #[arg(long)]
         status: Option<Status>,
     },
+    /// Move a note to another bucket with its contents intact.
     Move {
         #[command(flatten)]
         edit: Edit,
         bucket: String,
     },
+    /// Mark a task done, archive it and record the Today transition.
     Complete {
         #[command(flatten)]
         edit: Edit,
         #[arg(long)]
         day: Option<NaiveDate>,
     },
+    /// Restore a completed task to active and record the Today transition.
     Reopen {
         #[command(flatten)]
         edit: Edit,
@@ -80,6 +94,7 @@ enum Command {
 
 #[derive(Subcommand)]
 enum CalendarCommand {
+    /// Preview (--dry-run) or enqueue (--simulate) calendar operations.
     Sync {
         #[arg(
             long,
@@ -87,12 +102,13 @@ enum CalendarCommand {
             conflicts_with = "simulate"
         )]
         dry_run: bool,
-        /// Enqueue the plan into the local outbox. Nothing is sent until google drain.
+        /// Enqueue; google drain sends it
         #[arg(long)]
         simulate: bool,
         #[arg(long)]
         destination: Option<String>,
     },
+    /// Preview calendar-bridge-v1 operations from fixture pages.
     Bridge {
         #[arg(long,required=true,action=clap::ArgAction::SetTrue)]
         dry_run: bool,
@@ -102,13 +118,28 @@ enum CalendarCommand {
 }
 #[derive(Subcommand)]
 enum GoogleCommand {
+    /// List outbox records and their states.
     Status,
+    /// Settle receipts, then send due records.
     Drain,
+    /// Release one record for the next drain.
     Retry { id: String },
 }
 
-fn main() -> Result<()> {
-    let cli = Cli::parse();
+// CLI Output Standard v1: failures print one `atask: <what>: <why>` line on
+// stderr (each cause joined with ": ") and exit 1. Usage errors stay with
+// clap, which exits 2. stdout carries only the JSON result.
+fn main() -> std::process::ExitCode {
+    match run(Cli::parse()) {
+        Ok(()) => std::process::ExitCode::SUCCESS,
+        Err(error) => {
+            eprintln!("atask: {error:#}");
+            std::process::ExitCode::FAILURE
+        }
+    }
+}
+
+fn run(cli: Cli) -> Result<()> {
     let workspace = match &cli.command {
         Command::Manifest { json } => {
             debug_assert!(*json);

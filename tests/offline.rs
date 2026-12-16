@@ -563,14 +563,15 @@ fn workspace_and_path_checks() {
 fn assert_publication_failure(output: std::process::Output, stage: &str) {
     assert!(!output.status.success());
     let error = String::from_utf8(output.stderr).unwrap();
+    assert!(error.starts_with("atask: "), "{error}");
     for expected in [
         stage,
         ACTIVE,
         ARCHIVE,
         "atask show",
         OUTBOX,
-        "before retrying",
-        "Caused by:",
+        // The cause follows on the same `atask: ` line (CLI Output Standard v1).
+        "before retrying: ",
     ] {
         assert!(error.contains(expected), "missing {expected:?} in {error}");
     }
@@ -1598,4 +1599,79 @@ fn update_and_move_need_no_day_settings() {
         "backlog",
     ]);
     assert_eq!(row["path"], "tasks/backlog/task.md");
+}
+
+// CLI Output Standard v1 (see docs/cli-output.md): JSON results on stdout,
+// one `atask: <what>: <why>` line on stderr for a failure with exit 1, usage
+// errors exit 2, help on stdout within 80 columns.
+#[test]
+fn output_follows_the_cli_output_standard() {
+    let tmp = fixture(NOTE);
+    let root = tmp.path();
+
+    for args in [&["list"][..], &["show", ACTIVE][..]] {
+        let out = cli(root, args).output().unwrap();
+        assert!(out.status.success());
+        assert!(!out.stdout.contains(&0x1b), "{args:?}");
+        serde_json::from_slice::<Value>(&out.stdout).unwrap();
+    }
+
+    for args in [
+        &["show", "tasks/active/missing.md"][..],
+        &["complete", ACTIVE, "--expected-revision", "stale"][..],
+    ] {
+        let out = cli(root, args).output().unwrap();
+        let stderr = String::from_utf8(out.stderr).unwrap();
+        assert_eq!(out.status.code(), Some(1), "{args:?}: {stderr}");
+        assert!(out.stdout.is_empty(), "{args:?}");
+        assert!(stderr.starts_with("atask: "), "{stderr}");
+        assert_eq!(stderr.lines().count(), 1, "{stderr}");
+        assert!(
+            !stderr.contains("Caused by") && !stderr.contains("Error:"),
+            "{stderr}"
+        );
+    }
+
+    for args in [&["bogus"][..], &["show"][..], &["complete", ACTIVE][..]] {
+        let out = cli(root, args).output().unwrap();
+        assert_eq!(out.status.code(), Some(2), "{args:?}");
+        assert!(out.stdout.is_empty(), "{args:?}");
+    }
+
+    let help = |args: &[&str]| {
+        let out = cli(root, &[args, &["--help"]].concat()).output().unwrap();
+        assert!(out.status.success(), "{args:?}");
+        String::from_utf8(out.stdout).unwrap()
+    };
+    let overview = help(&[]);
+    for command in [
+        "manifest", "calendar", "google", "list", "show", "create", "update", "move", "complete",
+        "reopen",
+    ] {
+        let line = overview
+            .lines()
+            .find(|l| l.trim_start().starts_with(&format!("{command} ")))
+            .unwrap_or_else(|| panic!("{command} missing: {overview}"));
+        assert!(line.split_whitespace().count() > 1, "no summary: {line}");
+    }
+    for args in [
+        &[][..],
+        &["calendar"][..],
+        &["calendar", "sync"][..],
+        &["calendar", "bridge"][..],
+        &["google"][..],
+        &["google", "drain"][..],
+        &["google", "retry"][..],
+        &["list"][..],
+        &["show"][..],
+        &["create"][..],
+        &["update"][..],
+        &["complete"][..],
+        &["reopen"][..],
+        &["manifest"][..],
+    ] {
+        for line in help(args).lines() {
+            assert!(line.chars().count() <= 80, "{args:?}: {line}");
+        }
+    }
 }
