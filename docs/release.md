@@ -35,18 +35,20 @@ the run and version before using the files.
 
 ## Linux container rehearsal
 
-Manual runs also produce an `atask-v<version>-oci` workflow artifact. It
-contains `atask.oci.tar` and `atask.oci.tar.sha256`. The image stays in
-Actions. Neither the manual run nor a tag push publishes it to a registry.
+Manual runs of `release.yml` also produce an `atask-v<version>-oci` workflow
+artifact containing `atask.oci.tar` and `atask.oci.tar.sha256`. These runs
+keep the image in Actions. Dispatching `image.yml` publishes an image.
 
-The `container` job checks the two Linux archive checksums and extracts
+The [shared container workflow](../.github/workflows/container.yml)
+checks the two Linux archive checksums and extracts
 `atask` and `LICENSE` into separate `amd64/` and `arm64/` directories.
 These directories are the entire build context for [Containerfile](../Containerfile).
 Buildx copies the matching binary and license into a pinned distroless
 runtime for each platform. No Rust toolchain or application source is
 needed. The two `container-smoke` jobs load the same OCI archive on native
-Linux runners, check the architecture and user, run `--version` and read
-one synthetic task with networking disabled.
+Linux runners. They check the architecture, user and release labels,
+compare the installed binary's SHA-256 with the corresponding archive's
+binary, run `--version` and read one synthetic task with networking disabled.
 
 To try a successful run on a Linux host with Docker and Skopeo, use an
 empty directory and set `RUN_ID` and `tag` as above. Run these commands
@@ -73,6 +75,62 @@ docker run --rm --pull never --network none --read-only \
 
 The result should identify task `smoke-1` with title `Pack` and status
 `active`. Delete the disposable fixture when finished.
+
+## Publish and verify the Linux image
+
+[Publish Linux image](../.github/workflows/image.yml) runs when a release
+is published. The tag workflow also calls it directly after confirming a
+stable release because [events created with GITHUB_TOKEN](https://docs.github.com/en/actions/how-tos/write-workflows/choose-when-workflows-run/trigger-a-workflow)
+can skip downstream workflows. Both paths use the same serialized push job.
+
+The workflow downloads the published Linux archives and sidecars and
+checks each checksum and build attestation against `release.yml`, the tag
+and its commit. It uses the same container build and native smoke checks
+as a rehearsal. Only after both pass can the push job stage the tested
+index by digest, push its provenance to GHCR and verify the attestation.
+It rechecks the release and the version tag before tagging that digest.
+The version drops the leading `v`. Only the highest published stable
+`vX.Y.Z` by numeric version gets `latest`, even when an older release is
+packaged later.
+
+**Person-only step after the first push.** Open the `atask` package settings
+in the organization, confirm the link to `STAIxBWLB/agent-tasks` and set
+[package visibility](https://docs.github.com/en/packages/working-with-a-github-packages-registry/working-with-the-container-registry)
+to public. The workflow warns if it cannot confirm both settings.
+It never changes them. Until then, use an authenticated pull with a token
+that has `read:packages` and access to the package.
+
+```sh
+printf '%s\n' "$GHCR_READ_TOKEN" | docker login ghcr.io --username "$GHCR_USER" --password-stdin
+```
+
+With Docker and an authenticated GitHub CLI, inspect the index for
+`linux/amd64` and `linux/arm64`, pull the native image and verify its
+provenance before running it. For example, for version `0.2.0` run
+
+```sh
+image=ghcr.io/staixbwlb/atask:0.2.0
+docker buildx imagetools inspect "$image"
+docker pull "$image"
+gh attestation verify "oci://$image" --owner STAIxBWLB
+docker run --rm --pull never --network none --read-only "$image" --version
+```
+
+### Rerun an approved image publication
+
+For an already published release, dispatch the image workflow from the
+default branch in this repository. This also recovers a canceled pending
+push. For example, to publish the image for `v0.2.0` run
+
+```sh
+gh workflow run image.yml --ref main -f tag=v0.2.0
+```
+
+Missing releases, drafts and prereleases fail before the push job. A
+rerun skips an existing version without moving it. If a push failed after
+creating the highest version but before updating `latest`, inspect the
+two digests and the version's attestation. The workflow reports the
+mismatch for review and leaves both tags untouched.
 
 ## Suite assets
 

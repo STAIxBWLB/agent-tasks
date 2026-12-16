@@ -1,0 +1,235 @@
+"""Offline checks. No network, real credentials, client processes or registry."""
+
+import hashlib
+import io
+import json
+import os
+from pathlib import Path
+import subprocess
+import tempfile
+import unittest
+from unittest.mock import patch
+
+import image
+
+
+TAG = "v0.2.0"
+SHA = "a" * 40
+FILES = [f"atask-{TAG}-{cpu}-unknown-linux-gnu.{suffix}"
+         for cpu in ("x86_64", "aarch64") for suffix in ("tar.gz", "sha256")]
+INDEX = json.dumps({
+    "mediaType": image.INDEX,
+    "manifests": [{"platform": {"os": "linux", "architecture": arch}}
+                  for arch in ("amd64", "arm64")],
+}).encode()
+
+
+def published(tag=TAG, **changes):
+    item = dict(id=7, tag_name=tag, draft=False, prerelease=False,
+                published_at="2026-12-16T00:00:00Z",
+                assets=[dict(name=name, state="uploaded", id=i)
+                        for i, name in enumerate(FILES, 1)])
+    return {**item, **changes}
+
+
+class ImageTest(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.addCleanup(os.chdir, os.getcwd())
+        os.chdir(tmp.name)
+        self.mock(patch("sys.stdout", new=io.StringIO()))
+        self.mock(patch.dict(os.environ, {"GITHUB_OUTPUT": "proof", "GH_TOKEN": "fake",
+                                          "GITHUB_ACTOR": "test"}, clear=True))
+        self.api = self.mock(patch.object(image, "api"))
+        self.api.side_effect = self.github
+        self.registry = self.mock(patch.object(image, "registry"))
+        self.registry.side_effect = self.ghcr
+        self.client = self.mock(patch.object(subprocess, "run"))
+        self.inspect = self.mock(patch.object(subprocess, "check_output", return_value=INDEX))
+        self.release = published()
+        self.pages = [[self.release]]
+        self.refs = {}
+        self.puts = []
+
+    def mock(self, context):
+        self.addCleanup(context.stop)
+        return context.start()
+
+    def github(self, path, *flags):
+        if path == f"releases/tags/{TAG}":
+            return self.release
+        if path == f"commits/refs/tags/{TAG}":
+            return {"sha": SHA}
+        self.assertEqual((path, flags), ("releases?per_page=100", ("--paginate", "--slurp")))
+        return self.pages
+
+    def ghcr(self, method, path, auth, body=None, headers=None):
+        if path.startswith("/token?"):
+            return 200, b'{"token":"fake"}'
+        ref = path.split("/")[-1]
+        if method == "PUT":
+            self.assertEqual(headers["Content-Type"], image.INDEX)
+            if ref != "latest":
+                self.assertEqual(headers["If-None-Match"], "*")
+                self.assertNotIn(ref, self.refs)
+            self.puts.append(ref)
+            self.refs[ref] = body
+            return 201, b""
+        if ref in self.refs:
+            return 200, self.refs[ref]
+        return 404, b'{"errors":[{"code":"MANIFEST_UNKNOWN"}]}'
+
+    def test_unpublished_draft_prerelease_and_untrusted_input(self):
+        for tag in ["main", "v01.2.0", "v0.2.0-rc.1", "v0.2.0\n", "../../etc"]:
+            with self.assertRaises(SystemExit):
+                image.verify(tag)
+        self.api.assert_not_called()
+        for changes in [dict(draft=True), dict(prerelease=True), dict(published_at=None),
+                        dict(tag_name="v9.0.0"), dict(assets=[])]:
+            self.release = published(**changes)
+            with self.assertRaises(SystemExit):
+                image.verify(TAG)
+        self.api.side_effect = subprocess.CalledProcessError(1, "gh")
+        with self.assertRaises(subprocess.CalledProcessError):
+            image.verify(TAG)
+        self.client.assert_not_called()
+        self.registry.assert_not_called()
+
+    def test_provenance_and_checksum_are_required_for_both_archives(self):
+        Path("dist").mkdir()
+        for archive, sidecar in zip(FILES[::2], FILES[1::2]):
+            Path("dist", archive).write_bytes(b"archive")
+            checksum = hashlib.sha256(b"archive").hexdigest()
+            Path("dist", sidecar).write_text(f"{checksum}  {archive}\n")
+        self.client.side_effect = [None, None, subprocess.CalledProcessError(1, "gh")]
+        with self.assertRaises(subprocess.CalledProcessError):
+            image.verify(TAG)
+        for call, archive in zip(self.client.call_args_list[1:], FILES[::2]):
+            cmd = call.args[0]
+            self.assertEqual(cmd[:4], ["gh", "attestation", "verify", f"dist/{archive}"])
+            self.assertEqual(cmd[cmd.index("--source-ref") + 1], f"refs/tags/{TAG}")
+            self.assertEqual(cmd[cmd.index("--source-digest") + 1], SHA)
+            self.assertTrue(cmd[cmd.index("--signer-workflow") + 1].endswith("/release.yml"))
+        self.client.side_effect = None
+        self.assertFalse(Path("proof").exists())
+        image.verify(TAG)
+        stamp = image.release(TAG)[1]
+        self.assertEqual(Path("proof").read_text(), f"tag={TAG}\nrevision={SHA}\nstamp={stamp}\n")
+        Path("proof").unlink()
+        Path("dist", FILES[2]).write_bytes(b"changed")
+        with self.assertRaisesRegex(SystemExit, "checksum"):
+            image.verify(TAG)
+        self.assertFalse(Path("proof").exists())
+        self.registry.assert_not_called()
+
+    def test_moved_tag_or_replaced_asset_blocks_upload(self):
+        os.environ["EXPECTED_SHA"] = "b" * 40
+        with self.assertRaisesRegex(SystemExit, "moved"):
+            image.verify(TAG)
+        del os.environ["EXPECTED_SHA"]
+        os.environ["RELEASE_STAMP"] = image.release(TAG)[1]
+        self.release["assets"][0]["id"] += 10
+        with self.assertRaisesRegex(SystemExit, "changed"):
+            image.stage(TAG)
+        self.registry.assert_not_called()
+        self.client.assert_not_called()
+
+    def test_registry_error_is_not_absence(self):
+        for status, body in [(401, b""), (403, b""), (500, b""),
+                             (404, b'{"errors":[{"code":"DENIED"}]}')]:
+            self.registry.side_effect = [(status, body)]
+            with self.assertRaises(SystemExit):
+                image.manifest("fake", "0.2.0")
+        self.client.assert_not_called()
+
+    def stage(self):
+        os.environ["RELEASE_STAMP"] = image.release(TAG)[1]
+        image.stage(TAG)
+        digest = image.digest(INDEX)
+        self.assertEqual(Path("proof").read_text(), f"digest={digest}\n")
+        self.assertEqual(self.client.call_args.args[0],
+                         ["skopeo", "copy", "--all", "--preserve-digests",
+                          "oci-archive:atask.oci.tar", f"docker://{image.IMAGE}@{digest}"])
+        os.environ["DIGEST"] = digest
+        self.refs[digest] = INDEX
+        self.assertFalse(self.puts)
+
+    def test_tag_once_and_skip_the_second_trigger(self):
+        self.stage()
+        self.pages += [[published("v0.1.99"), published("v1.0.0", prerelease=True),
+                        published("v2.0.0", draft=True)]]
+        image.publish(TAG)
+        self.assertEqual(self.puts, ["0.2.0", "latest"])
+        self.assertEqual(self.refs["0.2.0"], self.refs["latest"])
+        self.client.reset_mock()
+        Path("proof").write_text("")
+        image.stage(TAG)
+        self.client.assert_not_called()
+        self.assertEqual(Path("proof").read_text(), "")
+        self.assertEqual(self.puts, ["0.2.0", "latest"])
+
+    def test_backfill_does_not_move_latest(self):
+        self.stage()
+        self.pages.append([published("v0.10.0")])
+        self.refs["latest"] = b"higher"
+        image.publish(TAG)
+        self.assertEqual(self.puts, ["0.2.0"])
+        self.assertEqual(self.refs["latest"], b"higher")
+
+    def test_missing_latest_never_overwrites_existing_version(self):
+        os.environ["RELEASE_STAMP"] = image.release(TAG)[1]
+        self.refs["0.2.0"] = b"existing"
+        with self.assertRaisesRegex(SystemExit, "latest"):
+            image.stage(TAG)
+        self.client.assert_not_called()
+        self.assertFalse(self.puts)
+
+    def test_withdrawn_release_or_failed_listing_prevents_tagging(self):
+        self.stage()
+        self.release["draft"] = True
+        with self.assertRaisesRegex(SystemExit, "published stable"):
+            image.publish(TAG)
+        self.release["draft"] = False
+        self.pages = [[]]
+        with self.assertRaisesRegex(SystemExit, "disappeared"):
+            image.publish(TAG)
+        self.assertFalse(self.puts)
+
+    def test_failed_conditional_write_never_retries_or_promotes(self):
+        self.stage()
+
+        def refuse_write(method, *args, **kwargs):
+            if method == "PUT":
+                self.puts.append(args[0].split("/")[-1])
+                return 412, b""
+            return self.ghcr(method, *args, **kwargs)
+
+        self.registry.side_effect = refuse_write
+        with self.assertRaisesRegex(SystemExit, "412"):
+            image.publish(TAG)
+        self.assertEqual(self.puts, ["0.2.0"])
+
+    def test_concurrent_tag_and_wrong_index_are_refused(self):
+        self.stage()
+        self.refs[os.environ["DIGEST"]] = b"other"
+        with self.assertRaisesRegex(SystemExit, "attested digest"):
+            image.publish(TAG)
+        self.refs[os.environ["DIGEST"]] = INDEX
+        self.refs["0.2.0"] = b"other"
+        with self.assertRaisesRegex(SystemExit, "overwrite"):
+            image.publish(TAG)
+        self.assertFalse(self.puts)
+
+    def test_one_platform_is_not_publishable(self):
+        os.environ["RELEASE_STAMP"] = image.release(TAG)[1]
+        partial = json.loads(INDEX)
+        partial["manifests"].pop()
+        self.inspect.return_value = json.dumps(partial).encode()
+        with self.assertRaisesRegex(SystemExit, "two smoke-tested"):
+            image.stage(TAG)
+        self.client.assert_not_called()
+
+
+if __name__ == "__main__":
+    unittest.main()
