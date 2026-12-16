@@ -3278,6 +3278,9 @@ case "$mode" in
   auth) printf '{{"error":{{"code":401,"message":"token {SECRET} expired"}}}}\n' >&2; exit 1 ;;
   gone) printf '{{"error":{{"code":404,"message":"Not Found"}}}}\n' >&2; exit 1 ;;
   plain404) printf 'HTTP 404\n' >&2; exit 1 ;;
+  serveronce)
+    if [ "$(wc -l < "$here/log" | tr -d ' ')" = 1 ]; then printf '{{"error":{{"code":500}}}}\n' >&2; exit 1; fi
+    printf '{{"id":"evt-ok"}}\n' ;;
   lingering) (sleep 5) & printf '{{"id":"evt-x"}}\n' ;;
   server) printf '{{"error":{{"code":500,"message":"backend {SECRET}"}}}}\n' >&2; exit 1 ;;
   slow) sleep 5; printf '{{"id":"late"}}\n' ;;
@@ -3509,4 +3512,28 @@ fn gws_needs_explicit_absolute_configuration() {
         refused(root, DRAIN, why);
     }
     assert!(stub.calls().is_empty());
+}
+
+#[cfg(unix)]
+#[test]
+fn gws_unknown_insert_holds_later_inserts_in_the_same_drain() {
+    use gws_stub::*;
+    let stub = Stub::new();
+    let tmp = live(&json!({"notes":{(ONE):TIMED,(TWO):TIMED}}), &stub);
+    let root = tmp.path();
+    ok(root, PUBLISH);
+    stub.mode("serveronce");
+    let report = ok(root, DRAIN);
+    assert_eq!(report["synced"], json!([]), "{report}");
+    assert_eq!(stub.calls().len(), 1, "{report}");
+    let held = report["held"].as_object().unwrap();
+    assert_eq!(held.len(), 2, "{report}");
+    assert!(
+        held.values()
+            .any(|r| r.as_str().unwrap().contains("remains unresolved")),
+        "{report}"
+    );
+    // The next drain still sends nothing.
+    assert_eq!(ok(root, DRAIN)["synced"], json!([]));
+    assert_eq!(stub.calls().len(), 1);
 }

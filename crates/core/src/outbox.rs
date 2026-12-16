@@ -896,6 +896,12 @@ impl Workspace {
                             if error == FAILED || error == crate::provider::NO_EFFECT {
                                 report.failed.push(id.clone());
                             } else {
+                                // A newly unresolved insert blocks every later
+                                // insert of its kind in this run, as it would
+                                // on the next one.
+                                if record.unfinished_insert(self, &sim, &ledger) {
+                                    holds.block_kind(record, &error);
+                                }
                                 report.held.insert(id.clone(), error);
                             }
                             None

@@ -234,6 +234,13 @@ fn classify(code: Option<i32>, out: &[u8]) -> Called {
     let Some(code) = code else {
         return unknown("gws was terminated by a signal".into());
     };
+    // A disabled API is a 403 that re-authenticating cannot fix.
+    if has("accessnotconfigured") {
+        return Called::Failed {
+            status: "retryNeeded",
+            error: NO_EFFECT.into(),
+        };
+    }
     if has("\"code\": 401")
         || has("\"code\":401")
         || has("\"code\": 403")

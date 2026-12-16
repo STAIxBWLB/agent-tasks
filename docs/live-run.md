@@ -17,12 +17,13 @@ This is the plan for the first live run against a real Google account. Each step
 | success with an ID, or a patch/update/delete success | synced | removed | none |
 | success without a readable ID on an insert | authBlocked | `provider_outcome_unknown: ...` | a person checks the calendar or task list, then restores a receipt or clears the record |
 | timeout, killed by a signal, 5xx or any other unclassified failure | authBlocked | `provider_outcome_unknown: ...` | same as above |
-| 401/403 or an expired login | authBlocked | `previous attempt failed` | re-authenticate gws, then `google retry ID` and `google drain` |
+| 403 `accessNotConfigured` (the Calendar or Tasks API is disabled) | retryNeeded | `previous attempt failed` | enable the API for the gws project, wait a few minutes, then `google retry ID` and `google drain` |
+| other 401/403 or an expired login | authBlocked | `previous attempt failed` | re-authenticate gws, then `google retry ID` and `google drain` |
 | 400 or invalid argument | retryNeeded | `previous attempt failed` | `google retry ID` resends the same queued request, so editing the note does not change it. Retry only for a transient rejection, otherwise a person reconciles the record |
 | 404/410 or a plain `not found` (the desktop's terms) | retryNeeded | `provider_rejected_not_found: ...` (deliberately not recognized) | held on the same drain. `google retry` refuses it until a person reconciles the note and the outbox |
 | gws cannot be started | retryNeeded | `previous attempt failed` | fix `gws_binary`, then `google retry ID` |
 
-`previous attempt failed` is the existing recognized value for "nothing was applied". `google drain` lists those records under `failed`. Every other value is listed under `held` with its reason and keeps the record held. The timeout also bounds collecting output, so a descendant that keeps a pipe open cannot hold the workspace lock.
+`previous attempt failed` is the existing recognized value for "nothing was applied". `google drain` lists those records under `failed`. Every other value is listed under `held` with its reason and keeps the record held. An insert held this way also holds every later insert of its kind in the same drain. The timeout also bounds collecting output, so a descendant that keeps a pipe open cannot hold the workspace lock.
 
 Some hold messages and `docs/outbox-recovery.md` still name the offline fixture. With `provider: gws` the evidence is the real calendar or task list and `.maru/today/gws-receipts.json` instead.
 

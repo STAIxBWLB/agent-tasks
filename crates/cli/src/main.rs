@@ -30,12 +30,14 @@ enum Command {
         #[arg(long, required = true)]
         json: bool,
     },
-    /// Plan calendar operations in an isolated fixture.
+    /// Plan calendar operations. Uses the offline fixture unless
+    /// workspace.config.yaml selects `task_management.provider: gws`.
     Calendar {
         #[command(subcommand)]
         command: CalendarCommand,
     },
-    /// Inspect or replay the fixture outbox. Never connects to Google.
+    /// Inspect or replay the outbox. With the default offline fixture this
+    /// never connects to Google; with `provider: gws` drain runs the real client.
     Google {
         #[command(subcommand)]
         command: GoogleCommand,
@@ -85,7 +87,7 @@ enum CalendarCommand {
             conflicts_with = "simulate"
         )]
         dry_run: bool,
-        /// Enqueue into the local fake workspace only.
+        /// Enqueue the plan into the local outbox. Nothing is sent until google drain.
         #[arg(long)]
         simulate: bool,
         #[arg(long)]
