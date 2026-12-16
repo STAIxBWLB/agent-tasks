@@ -85,6 +85,7 @@ impl Record {
             Some(
                 FAILED | "simulated failure" | "simulated auth failure" | "previous attempt failed",
             ) => false,
+            Some(e) if crate::provider::no_effect(e) => false,
             Some(RELEASED_DELETE) => self.data["op"] != "calendarDelete",
             _ => true,
         }
@@ -235,6 +236,11 @@ impl Record {
                 || error.starts_with("provider_succeeded_local_commit_failed:")
                 || error.starts_with("write_back_failed:")
             {
+                if sim.live() {
+                    bail!(
+                        "uncertain or interrupted record {id} has no matching receipt. The gws call may have changed the destination. Run `atask google status` to see this record's calendarId (or task list) and taskPath, then check that calendar for the event. If it exists, record its ID as this record's receipt in .maru/today/gws-receipts.json and run `atask google drain`. If it does not, remove lastError from the record and run `atask google retry {id}`, then `atask google drain`"
+                    );
+                }
                 bail!(
                     "uncertain or interrupted record {id} has no matching receipt. Reconcile the original fixture and restore its receipt before running google drain"
                 );
@@ -907,7 +913,7 @@ impl Workspace {
                             record.data.as_object_mut().unwrap().remove("nextRetryAt");
                             // Only recognized no-effect values count as failed.
                             // Anything else is held now, with its next step.
-                            if error == FAILED || error == crate::provider::NO_EFFECT {
+                            if error == FAILED || crate::provider::no_effect(&error) {
                                 report.failed.push(id.clone());
                             } else {
                                 // A newly unresolved insert blocks every later

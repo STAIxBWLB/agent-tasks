@@ -37,11 +37,29 @@ pub(crate) enum Called {
     Failed { status: &'static str, error: String },
 }
 
-/// The recognized no-effect value (see outbox.rs `uncertain`).
+/// Recognized lastError values a gws call can leave (outbox.rs `uncertain`
+/// accepts exactly these as "nothing was applied"; every other value holds):
+///
+/// - `NO_EFFECT`: the request was rejected before any change. A person fixes
+///   the cause, then `google retry ID` releases it.
+/// - `RATE_LIMITED`: a rate or quota limit refused the request. Nothing was
+///   applied; `google retry ID` later releases it.
+///
+/// Deliberately unrecognized, so the record stays held for a person:
+/// `provider_outcome_unknown:`, `NOT_FOUND` and `PERMISSION_DENIED`.
 pub(crate) const NO_EFFECT: &str = "previous attempt failed";
+pub(crate) const RATE_LIMITED: &str =
+    "provider rate limited. Nothing was applied. Wait, then run google retry with this id";
+
+/// Whether a lastError value is a recognized no-effect failure.
+pub(crate) fn no_effect(error: &str) -> bool {
+    matches!(error, NO_EFFECT | RATE_LIMITED)
+}
 const UNKNOWN: &str = "provider_outcome_unknown:";
 /// Not recognized on purpose: replaying cannot fix a missing remote object,
 /// so the record stays held for a person instead of retrying.
+/// Not recognized on purpose: retrying cannot fix a missing permission.
+const PERMISSION_DENIED: &str = "provider_permission_denied: the signed-in account may not change this event or calendar. Ask the calendar owner for edit access (\"Make changes to events\"), or for an event you do not organize, change it from the organizer's account. Then reconcile the record";
 const NOT_FOUND: &str = "provider_rejected_not_found: the remote object or list does not exist. Inspect it with google status and reconcile the note";
 
 pub(crate) struct Gws {
@@ -148,13 +166,17 @@ impl Gws {
     }
 
     fn run(&self, args: &[String]) -> Run {
-        let Ok(mut child) = Command::new(&self.bin)
+        let mut command = Command::new(&self.bin);
+        command
             .args(args)
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()
-        else {
+            .stderr(Stdio::piped());
+        // The npm launcher runs the real client as its child. A group of its
+        // own lets a timeout stop every process the call started.
+        #[cfg(unix)]
+        std::os::unix::process::CommandExt::process_group(&mut command, 0);
+        let Ok(mut child) = command.spawn() else {
             return Run::Spawn;
         };
         // Drain both pipes so a chatty client cannot block on a full pipe.
@@ -168,8 +190,7 @@ impl Gws {
                 Ok(Some(status)) => break Some(status),
                 Ok(None) if Instant::now() < deadline => thread::sleep(Duration::from_millis(20)),
                 _ => {
-                    let _ = child.kill();
-                    let _ = child.wait();
+                    kill_tree(&mut child);
                     break None;
                 }
             }
@@ -183,6 +204,7 @@ impl Gws {
         // deadline bounds collecting its output.
         while readers.iter().flatten().any(|h| !h.is_finished()) {
             if Instant::now() >= deadline {
+                kill_tree(&mut child);
                 return Run::Timeout;
             }
             thread::sleep(Duration::from_millis(20));
@@ -199,6 +221,27 @@ impl Gws {
             stderr,
         }
     }
+}
+
+/// Stop the client and everything it started. Unix signals the process
+/// group created at spawn; Windows uses taskkill /T for the process tree.
+/// Both are system tools, so no crate is added.
+fn kill_tree(child: &mut std::process::Child) {
+    let pid = child.id().to_string();
+    #[cfg(unix)]
+    let _ = Command::new("kill")
+        .args(["-KILL", "--", &format!("-{pid}")])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status();
+    #[cfg(windows)]
+    let _ = Command::new("taskkill")
+        .args(["/PID", &pid, "/T", "/F"])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status();
+    let _ = child.kill();
+    let _ = child.wait();
 }
 
 enum Run {
@@ -234,25 +277,45 @@ fn classify(code: Option<i32>, out: &[u8]) -> Called {
     let Some(code) = code else {
         return unknown("gws was terminated by a signal".into());
     };
-    // A disabled API is a 403 that re-authenticating cannot fix.
+    // Classify a 403 by its reason first: only credential failures mean
+    // re-authenticate. A disabled API is a 403 that signing in cannot fix.
     if has("accessnotconfigured") {
         return Called::Failed {
             status: "retryNeeded",
             error: NO_EFFECT.into(),
         };
     }
+    if has("ratelimitexceeded")
+        || has("userratelimitexceeded")
+        || has("quotaexceeded")
+        || has("\"code\": 429")
+        || has("\"code\":429")
+    {
+        return Called::Failed {
+            status: "retryNeeded",
+            error: RATE_LIMITED.into(),
+        };
+    }
     if has("\"code\": 401")
         || has("\"code\":401")
-        || has("\"code\": 403")
-        || has("\"code\":403")
         || has("unauthenticated")
         || has("invalid_grant")
+        || has("invalid_credentials")
+        || has("autherror")
         || has("login required")
         || has("auth_required")
     {
         return Called::Failed {
             status: "authBlocked",
             error: NO_EFFECT.into(),
+        };
+    }
+    // Any other 403 (forbiddenForNonOrganizer, insufficientPermissions,
+    // requiredAccessLevel, forbidden) is a permission the account lacks.
+    if has("\"code\": 403") || has("\"code\":403") || has("forbidden") {
+        return Called::Failed {
+            status: "retryNeeded",
+            error: PERMISSION_DENIED.into(),
         };
     }
     // Same terms as the desktop's is_terminal_error.

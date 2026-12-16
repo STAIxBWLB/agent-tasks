@@ -5,7 +5,7 @@ This is the plan for the first live run against a real Google account. Each step
 ## What the adapter does
 
 - `task_management.provider: gws` in `workspace.config.yaml` selects the real provider. Without that key every calendar and Google command stays on the offline fixture (`atask-fixture.json` with `gws_binary: fake-gws`) exactly as before.
-- With `provider: gws`, `gws_binary` must be an absolute path to the Google Workspace CLI. `gws_timeout_seconds` bounds each call: it defaults to 30 and allows 1 to 300. A call that runs out of time is killed and recorded as an unknown outcome.
+- With `provider: gws`, `gws_binary` must be an absolute path to the Google Workspace CLI. `gws_timeout_seconds` bounds each call: it defaults to 30 and allows 1 to 300. A call that runs out of time is stopped together with every process it started (its process group on Unix, `taskkill /T` on Windows) and recorded as an unknown outcome.
 - The arguments match the desktop (`src-tauri/src/today_outbox.rs` `gws_args` at Maru 6c66d26): `calendar events insert|patch|delete` and `tasks tasks insert|patch|update|delete`, with `--params`, `--json` and `--format json`.
 - Before each call the record is saved as `syncing` with a `provider_outcome_unknown:` marker. A crash during the call therefore leaves a held record, never a resend. A confirmed effect is written to `.maru/today/gws-receipts.json` before any local settlement. The ownership, ledger and hold rules from #4 and #10 apply unchanged.
 - Credentials stay wherever gws keeps them. The adapter passes no tokens and copies nothing from gws stdout or stderr into records, reports or errors. Only an outcome class and an exit code are kept. As on the desktop, the event summary and task title travel as command arguments, so other local users who can list processes can see them during the call.
@@ -18,7 +18,9 @@ This is the plan for the first live run against a real Google account. Each step
 | success without a readable ID on an insert | authBlocked | `provider_outcome_unknown: ...` | a person checks the calendar or task list, then restores a receipt or clears the record |
 | timeout, killed by a signal, 5xx or any other unclassified failure | authBlocked | `provider_outcome_unknown: ...` | same as above |
 | 403 `accessNotConfigured` (the Calendar or Tasks API is disabled) | retryNeeded | `previous attempt failed` | enable the API for the gws project, wait a few minutes, then `google retry ID` and `google drain` |
-| other 401/403 or an expired login | authBlocked | `previous attempt failed` | re-authenticate gws, then `google retry ID` and `google drain` |
+| 403 or 429 for `rateLimitExceeded`, `userRateLimitExceeded` or `quotaExceeded` | retryNeeded | `provider rate limited. ...` (recognized, no effect) | wait for the limit to reset, then `google retry ID` and `google drain` |
+| 401, `invalid_grant` or an expired login | authBlocked | `previous attempt failed` | re-authenticate gws, then `google retry ID` and `google drain` |
+| any other 403, such as `forbiddenForNonOrganizer` or a missing calendar permission | retryNeeded | `provider_permission_denied: ...` (deliberately not recognized) | held. Get edit access to the calendar, or change an event you do not organize from the organizer's account, then reconcile the record |
 | 400 or invalid argument | retryNeeded | `previous attempt failed` | `google retry ID` resends the same queued request, so editing the note does not change it. Retry only for a transient rejection, otherwise a person reconciles the record |
 | 404/410 or a plain `not found` (the desktop's terms) | retryNeeded | `provider_rejected_not_found: ...` (deliberately not recognized) | held on the same drain. `google retry` refuses it until a person reconciles the note and the outbox |
 | gws cannot be started | retryNeeded | `previous attempt failed` | fix `gws_binary`, then `google retry ID` |

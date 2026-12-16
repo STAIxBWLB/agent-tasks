@@ -3299,6 +3299,12 @@ case "$mode" in
   auth) printf '{{"error":{{"code":401,"message":"token {SECRET} expired"}}}}\n' >&2; exit 1 ;;
   gone) printf '{{"error":{{"code":404,"message":"Not Found"}}}}\n' >&2; exit 1 ;;
   plain404) printf 'HTTP 404\n' >&2; exit 1 ;;
+  rate) printf '{{"error":{{"code":403,"errors":[{{"reason":"rateLimitExceeded"}}]}}}}\n' >&2; exit 1 ;;
+  userrate) printf '{{"error":{{"code":403,"errors":[{{"reason":"userRateLimitExceeded"}}]}}}}\n' >&2; exit 1 ;;
+  quota) printf '{{"error":{{"code":403,"errors":[{{"reason":"quotaExceeded"}}]}}}}\n' >&2; exit 1 ;;
+  organizer) printf '{{"error":{{"code":403,"errors":[{{"reason":"forbiddenForNonOrganizer"}}]}}}}\n' >&2; exit 1 ;;
+  denied) printf '{{"error":{{"code":403,"message":"The caller does not have permission"}}}}\n' >&2; exit 1 ;;
+  tree) sh -c 'sleep 30 & echo $! > "$0/grandchild"; wait' "$here" ;;
   serveronce)
     if [ "$(wc -l < "$here/log" | tr -d ' ')" = 1 ]; then printf '{{"error":{{"code":500}}}}\n' >&2; exit 1; fi
     printf '{{"id":"evt-ok"}}\n' ;;
@@ -3419,6 +3425,22 @@ fn gws_failures_map_to_recognized_states_without_leaking_output() {
             "plain404",
             "retryNeeded",
             "provider_rejected_not_found:",
+            false,
+        ),
+        // A 403 is classified by its reason: limits retry, permissions hold.
+        ("rate", "retryNeeded", "provider rate limited", true),
+        ("userrate", "retryNeeded", "provider rate limited", true),
+        ("quota", "retryNeeded", "provider rate limited", true),
+        (
+            "organizer",
+            "retryNeeded",
+            "provider_permission_denied:",
+            false,
+        ),
+        (
+            "denied",
+            "retryNeeded",
+            "provider_permission_denied:",
             false,
         ),
         ("server", "authBlocked", "provider_outcome_unknown:", false),
@@ -3557,4 +3579,58 @@ fn gws_unknown_insert_holds_later_inserts_in_the_same_drain() {
     // The next drain still sends nothing.
     assert_eq!(ok(root, DRAIN)["synced"], json!([]));
     assert_eq!(stub.calls().len(), 1);
+}
+
+// The npm launcher runs the real client as its own child. A timeout must stop
+// the whole process group, not only the direct child. Unix only: the Windows
+// path (taskkill /T) is not exercised here.
+#[cfg(unix)]
+#[test]
+fn gws_timeout_kills_the_whole_process_tree() {
+    use gws_stub::*;
+    let stub = Stub::new();
+    let tmp = live(&json!({"notes":{(ONE):TIMED}}), &stub);
+    let root = tmp.path();
+    ok(root, PUBLISH);
+    let id = pending_for(root, ONE)["id"].as_str().unwrap().to_owned();
+    stub.mode("tree");
+    let started = std::time::Instant::now();
+    ok(root, DRAIN);
+    assert!(started.elapsed() < Duration::from_secs(10));
+    let pid = fs::read_to_string(stub.dir.path().join("grandchild")).unwrap();
+    let alive = || {
+        Command::new("kill")
+            .args(["-0", pid.trim()])
+            .stderr(Stdio::null())
+            .status()
+            .unwrap()
+            .success()
+    };
+    let deadline = std::time::Instant::now() + Duration::from_secs(3);
+    while alive() && std::time::Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    assert!(!alive(), "grandchild {} survived the timeout", pid.trim());
+    let record = get(root, &record_path(&id));
+    assert!(
+        record["lastError"]
+            .as_str()
+            .unwrap()
+            .starts_with("provider_outcome_unknown:"),
+        "{record}"
+    );
+
+    // Its recovery names the live destination and receipt file, not a fixture.
+    let out = cli(root, &["google", "retry", &id]).output().unwrap();
+    let error = String::from_utf8_lossy(&out.stderr);
+    assert!(!out.status.success());
+    for expected in [
+        "atask google status",
+        "check that calendar",
+        ".maru/today/gws-receipts.json",
+        &format!("atask google retry {id}"),
+    ] {
+        assert!(error.contains(expected), "{expected}: {error}");
+    }
+    assert!(!error.contains("fixture"), "{error}");
 }
