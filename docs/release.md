@@ -33,6 +33,47 @@ cmp release/manifest.json dist/manifest.json
 Expect four `OK` lines. If a check fails, discard that download and check
 the run and version before using the files.
 
+## Linux container rehearsal
+
+Manual runs also produce an `atask-v<version>-oci` workflow artifact. It
+contains `atask.oci.tar` and `atask.oci.tar.sha256`. The image stays in
+Actions. Neither the manual run nor a tag push publishes it to a registry.
+
+The `container` job checks the two Linux archive checksums and extracts
+`atask` and `LICENSE` into separate `amd64/` and `arm64/` directories.
+These directories are the entire build context for [Containerfile](../Containerfile).
+Buildx copies the matching binary and license into a pinned distroless
+runtime for each platform. No Rust toolchain or application source is
+needed. The two `container-smoke` jobs load the same OCI archive on native
+Linux runners, check the architecture and user, run `--version` and read
+one synthetic task with networking disabled.
+
+To try a successful run on a Linux host with Docker and Skopeo, use an
+empty directory and set `RUN_ID` and `tag` as above. Run these commands
+from the checkout so that `gh` selects this repository.
+
+```sh
+gh run download "$RUN_ID" --name "atask-$tag-oci" --dir image
+(cd image && sha256sum -c atask.oci.tar.sha256)
+skopeo copy --format v2s2 oci-archive:image/atask.oci.tar docker-daemon:atask:smoke
+docker run --rm --pull never --network none --read-only atask:smoke --version
+```
+
+The entrypoint is `atask`, running as UID/GID 65532 in `/workspace`.
+For a read-only example, create a disposable fixture readable by that user.
+
+```sh
+fixture=$(mktemp -d)
+mkdir -p "$fixture/.maru" "$fixture/tasks/active"
+printf '%s\n' '---' 'taskId: smoke-1' 'title: Pack' 'status: active' '---' > "$fixture/tasks/active/demo.md"
+chmod -R a+rX "$fixture"
+docker run --rm --pull never --network none --read-only \
+  --volume "$fixture:/workspace:ro" atask:smoke show tasks/active/demo.md
+```
+
+The result should identify task `smoke-1` with title `Pack` and status
+`active`. Delete the disposable fixture when finished.
+
 ## Suite assets
 
 The artifact contains `manifest.json` and four pairs named
