@@ -57,6 +57,42 @@ or an unsupported time zone alias also requires an explicit day. In these
 cases the command stops before writing. An explicit day bypasses settings
 entirely. `update` and `move` do not read these settings either.
 
+## MCP over stdio
+
+Start one server per workspace with `atask --workspace "$demo" mcp`. The
+workspace defaults to the launch directory. Clients cannot change it in a
+tool call. Discovery and `atask_manifest` work in an empty directory.
+Agent Suite owns host registration.
+
+Send one JSON-RPC 2.0 message per line on stdin, up to 1 MiB including
+the newline. Use `initialize`, `notifications/initialized`, `tools/list`
+and `tools/call`. Each success carries the CLI JSON as text in
+`result.content[0].text`. Core refusals set `result.isError` and return
+the reason there. Invalid requests return JSON-RPC errors. Warnings go
+to stderr. Closing stdin stops the server.
+
+| Tool | CLI operation | Arguments |
+| --- | --- | --- |
+| `atask_list` | `list` | None |
+| `atask_show` | `show` | `path` |
+| `atask_create` | `create` | `title`, optional `status` |
+| `atask_update` | `update` | `path`, `expectedRevision`, optional `title` and `status` |
+| `atask_move` | `move` | `path`, `expectedRevision`, `bucket` |
+| `atask_complete` | `complete` | `path`, `expectedRevision`, optional `day` |
+| `atask_reopen` | `reopen` | `path`, `expectedRevision`, optional `day` |
+| `atask_calendar_sync` | `calendar sync` | `mode` set to `dry-run` or `simulate`, optional `destination` |
+| `atask_calendar_bridge` | `calendar bridge --dry-run` | Optional `destination` |
+| `atask_google_status` | `google status` | None |
+| `atask_google_retry` | `google retry` | `id` |
+| `atask_google_drain` | `google drain` | None, offline fixture only |
+| `atask_manifest` | `manifest --json` | None |
+
+Use the latest `revision` as `expectedRevision` and keep the returned path
+after a move. The same locks, revision checks, execution claims, desktop
+acceptance rules and Today settings apply to both interfaces. Simulation
+and retry can change the local outbox. MCP refuses to drain through a
+configured live client. A later CLI drain can send queued operations.
+
 ## Storage boundaries
 
 - The editor splices top-level scalar fields and verifies the resulting mapping and body. Unsupported edit targets such as multiline values fail before publication. The input must be UTF-8 with valid YAML when a header is present.

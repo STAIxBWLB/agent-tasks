@@ -1,1 +1,23 @@
-{"name":"atask","version":"0.1.0"}
+{
+  "name": "atask",
+  "version": "0.1.0",
+  "mcp": {
+    "server": "atask",
+    "shared": false,
+    "tools": [
+      {"name": "atask_list", "readOnly": true},
+      {"name": "atask_show", "readOnly": true},
+      {"name": "atask_create", "readOnly": false},
+      {"name": "atask_update", "readOnly": false},
+      {"name": "atask_move", "readOnly": false},
+      {"name": "atask_complete", "readOnly": false},
+      {"name": "atask_reopen", "readOnly": false},
+      {"name": "atask_calendar_sync", "readOnly": false},
+      {"name": "atask_calendar_bridge", "readOnly": true},
+      {"name": "atask_google_status", "readOnly": true},
+      {"name": "atask_google_retry", "readOnly": false},
+      {"name": "atask_google_drain", "readOnly": false},
+      {"name": "atask_manifest", "readOnly": true}
+    ]
+  }
+}

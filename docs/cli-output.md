@@ -2,7 +2,7 @@
 
 This file audits `atask` against [CLI Output Standard v1](https://github.com/STAIxBWLB/cli-output/blob/v0.1.4/docs/standard-v1.md) (agent-hub `docs/design/cli-output.md`). It records what conforms, what this change fixed and what stays different on purpose.
 
-`atask` has no human report view. Every command prints one JSON document on stdout, which is the stable interface the desktop and agents parse. Most of the standard's report layout, color and marker rules therefore have nothing to apply to.
+`atask` has no human report view. Each one-shot data command prints one JSON document on stdout. The `mcp` subcommand streams newline-delimited JSON-RPC responses. Most of the standard's report layout, color and marker rules therefore have nothing to apply to.
 
 ## Per-command audit
 
@@ -23,6 +23,7 @@ Columns: **stdout** = what a success prints; **exit** = success / failure / usag
 | `google drain` | JSON report (`synced`, `failed`, `held`, `discarded`) | 0 / 1 / 2 | none | Held and failed records are results, not a failed invocation. See differences |
 | `google retry ID` | `{"requeued": ID}` | 0 / 1 / 2 | none | A refusal exits 1 with the reason |
 | `manifest --json` | JSON manifest | 0 / - / 2 | none | Opens no workspace |
+| `mcp` | One JSON-RPC response per request | 0 / 1 / 2 | Core warnings and skipped notes | Tool refusals set `isError` and leave the session open. EOF ends the session |
 | `--help`, `help`, `-h`, `--version` | text | 0 | none | |
 
 ## Rule by rule
@@ -32,7 +33,7 @@ Columns: **stdout** = what a success prints; **exit** = success / failure / usag
 | stdout carries the result, stderr the diagnostics | Conforms. Results are only on stdout. Errors, warnings and skipped notes are only on stderr |
 | Exit 0 / 1 / 2 | Conforms. 0 on success, 1 for any failure or refusal, 2 for usage errors (clap). 75 is not used |
 | View commands exit 0 with problems listed | Conforms for `list` and `google status` |
-| `--json` is one document with no ANSI escape | Conforms. Every result is one JSON document and nothing is ever colored. There is no `--json` flag because JSON is the only output (see differences) |
+| `--json` is one document with no ANSI escape | Conforms. The manifest probe returns one JSON document. Other data commands emit JSON by default, with one document per response for MCP |
 | Error line `<tool>: <what failed>: <why>` | **Fixed here.** Before this change a failure printed Rust's `Error: ...` followed by a `Caused by:` block. Now it is one line, `atask: <message>: <cause>`, with exit 1 and nothing on stdout |
 | Next step on failure | Conforms in wording. Messages already name the command or setting that fixes them (for example `Run atask show again`). They are part of the sentence rather than a separate `→` line |
 | Help: one-line summary per command, within 80 columns | **Fixed here.** `list`, `show`, `create`, `update`, `move`, `complete`, `reopen` and the `calendar` and `google` subcommands had no summary. Long `calendar`/`google` text moved out of the overview into `help <command>`. Help lines now fit 80 columns, except the one noted below |
@@ -41,7 +42,7 @@ Columns: **stdout** = what a success prints; **exit** = success / failure / usag
 
 ## Intentional differences
 
-1. **JSON is the only output, with no `--json` flag.** The desktop and agents parse every command's stdout. A human view would be a second, unstable interface. `manifest` takes `--json` only because Agent Suite's probe passes it.
+1. **JSON is the only data output.** The desktop and agents parse stdout. `manifest` takes `--json` because Agent Suite's probe passes it. `mcp` reserves stdout for protocol messages and returns the CLI data as JSON text within each tool result.
 2. **Warnings and skip lines keep their current prefix.** Today they read `warning: ...` and `skipping ...` without the `atask: ` prefix or a TTY marker. They come from `atask-core` (outside this change's scope), and each already names its cause and next step. Adding the prefix is a cheap follow-up in `crates/core/src/lib.rs` and `crates/core/src/today.rs`.
 3. **No `✗` marker on a TTY error line.** The standard allows the plain `atask: ` form on a pipe, which is how agents and the desktop call `atask`. A TTY marker would add terminal detection for a human view the tool does not have.
 4. **Usage errors use clap's format.** They print `error: ...`, the usage and `For more information, try '--help'.` rather than `Run 'atask help <command>' for details.`. They still exit 2 and print nothing on stdout. Replacing clap's renderer is not cheap.

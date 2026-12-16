@@ -1,4 +1,4 @@
-use serde_json::{Value, json};
+use serde_json::Value;
 use std::process::Command;
 
 #[test]
@@ -12,10 +12,10 @@ fn manifest_matches_crate_without_a_workspace() {
     assert!(output.status.success(), "{output:?}");
     assert!(output.stderr.is_empty());
     let manifest: Value = serde_json::from_slice(&output.stdout).unwrap();
-    assert_eq!(
-        manifest,
-        json!({"name":"atask","version":env!("CARGO_PKG_VERSION")})
-    );
+    assert_eq!(manifest["name"], "atask");
+    assert_eq!(manifest["version"], env!("CARGO_PKG_VERSION"));
+    assert_eq!(manifest["mcp"]["server"], "atask");
+    assert_eq!(manifest["mcp"]["shared"], false);
     assert_eq!(
         manifest,
         serde_json::from_str::<Value>(include_str!("../release/manifest.json")).unwrap()

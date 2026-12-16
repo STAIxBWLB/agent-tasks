@@ -1,6 +1,6 @@
 use anyhow::Result;
 use atask_core::{Change, Clock, Status, Workspace};
-use chrono::{NaiveDate, Utc};
+use chrono::NaiveDate;
 use clap::{Args, Parser, Subcommand};
 use std::path::PathBuf;
 
@@ -90,6 +90,8 @@ enum Command {
         #[arg(long)]
         day: Option<NaiveDate>,
     },
+    /// Serve task tools over MCP stdio in the selected workspace.
+    Mcp,
 }
 
 #[derive(Subcommand)]
@@ -128,7 +130,7 @@ enum GoogleCommand {
 
 // CLI Output Standard v1: failures print one `atask: <what>: <why>` line on
 // stderr (each cause joined with ": ") and exit 1. Usage errors stay with
-// clap, which exits 2. stdout carries only the JSON result.
+// clap, which exits 2. MCP reserves stdout for its JSON-RPC stream.
 fn main() -> std::process::ExitCode {
     match run(Cli::parse()) {
         Ok(()) => std::process::ExitCode::SUCCESS,
@@ -143,38 +145,24 @@ fn run(cli: Cli) -> Result<()> {
     let workspace = match &cli.command {
         Command::Manifest { json } => {
             debug_assert!(*json);
-            let manifest = serde_json::json!({
-                "name": env!("CARGO_PKG_NAME"),
-                "version": env!("CARGO_PKG_VERSION"),
-            });
+            let manifest = atask_mcp::manifest();
             println!("{manifest}");
             return Ok(());
         }
+        Command::Mcp => return atask_mcp::run(&cli.workspace),
         Command::Calendar { .. } | Command::Google { .. } => {
             Workspace::open_fixture(&cli.workspace)?
         }
         _ => Workspace::open(&cli.workspace)?,
     };
-    // Only Today transitions need a logical day. Explicit --day wins;
-    // otherwise use the desktop's, refusing before any write when its
-    // settings cannot be read. Other edits never consult the settings.
-    let today = |day: Option<NaiveDate>| -> Result<Clock> {
-        match day {
-            Some(day) => Ok(Clock {
-                day,
-                ..Clock::default()
-            }),
-            None => {
-                let home = std::env::var_os("HOME").map(PathBuf::from);
-                Clock::logical(&workspace, home.as_deref(), Utc::now().fixed_offset())
-            }
-        }
-    };
+    let today = |day| Clock::for_day(&workspace, day);
     let change = |edit: Edit, action, clock: Clock| {
         workspace.change(&edit.path, &edit.expected_revision, action, &clock)
     };
     let result = match cli.command {
-        Command::Manifest { .. } => unreachable!("handled before opening the workspace"),
+        Command::Manifest { .. } | Command::Mcp => {
+            unreachable!("handled before opening the workspace")
+        }
         Command::Calendar { command } => {
             let plan = match command {
                 CalendarCommand::Sync {

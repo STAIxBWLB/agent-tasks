@@ -74,6 +74,7 @@ dependencies = [
  "anyhow",
  "atask-core",
  "atask-frontmatter",
+ "atask-mcp",
  "chrono",
  "clap",
  "serde_json",
@@ -105,6 +106,15 @@ dependencies = [
  "anyhow",
  "serde_json",
  "serde_yaml",
+]
+
+[[package]]
+name = "atask-mcp"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "atask-core",
+ "serde_json",
 ]
 
 [[package]]

@@ -97,8 +97,11 @@ exactly two regular files at the root, executable `atask` and `LICENSE`.
 During staging, Suite's `crates/suite-catalog/src/store.rs` runs
 `./atask manifest --json` and checks the version against the requested
 release. The command needs no workspace. Its output matches the standalone
-manifest and Suite's `contracts/tool-manifest-v1.schema.json`. It declares
-only the tool name and version. Suite owns catalog registration and activation.
+manifest and Suite's `contracts/tool-manifest-v1.schema.json`. The current
+source declares `atask mcp` as a per-workspace server and lists each tool
+with its read-only flag. The published v0.1.0 manifest predates MCP.
+The same binary serves both interfaces. Suite owns catalog registration
+and activation.
 
 ## Publish an approved version
 
