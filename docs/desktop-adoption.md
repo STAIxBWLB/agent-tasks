@@ -24,9 +24,17 @@ Maru references are under `src-tauri/src/` at that commit unless they name
    (`atask_lock.rs:12,541-548`, `README.md:665-668`). It needs no atask
    binary.
 3. The desktop's pairing test against the released CLI is opt-in. From
-   `src-tauri/`, set `ATASK_BIN` to the checksum-verified atask 0.2.0
-   executable and run
-   `cargo test --lib atask_lock -- --nocapture --test-threads=2`. The test
+   `src-tauri/`, pass the absolute path of the checksum-verified atask
+   0.2.0 executable in the environment of the cargo process itself:
+
+   ```bash
+   ATASK_BIN=/absolute/path/to/atask cargo test --lib atask_lock -- --nocapture --test-threads=2
+   ```
+
+   A shell variable that is not exported never reaches the test, and the
+   run still passes after skipping the release binary. Before recording a
+   pass, check the output: it must not contain
+   `Skipping released atask pair` (`atask_lock.rs:579-583`). The test
    requires `atask manifest --json` to report exactly name `atask` and
    version `0.2.0`. It then races the desktop and the CLI in both writer
    orders on disposable workspaces (`atask_lock.rs:555-596,341-406`,
@@ -34,9 +42,13 @@ Maru references are under `src-tauri/src/` at that commit unless they name
    release binary, and only the desktop's own child-process peers run.
    Desktop CI does not set `ATASK_BIN` (no workflow under
    `.github/workflows/` and no `Makefile` target names it).
-   **No recorded run of this paired test exists yet.** The run is tracked as
-   R2 in agent-tasks issue #20. Until it is recorded, treat the pair as
-   verified only by the fixture checks below and the desktop's own tests.
+   **No recorded run of this paired test exists yet.** R2 in agent-tasks
+   issue #20 is one recorded run of this test, without the skip line,
+   covering both writer orders against the released atask 0.2.0
+   executable. A platform with no released atask binary is not part of R2.
+   Any check on another platform is separate evidence and does not stand in
+   for R2. Until R2 is recorded, treat the pair as verified only by the
+   fixture checks below and the desktop's own tests.
 4. On the CLI side, run `cargo test --locked --test offline` (see
    [Fixture checks](#fixture-checks)).
 5. Recheck after either build changes. If a check fails, stop concurrent
@@ -110,21 +122,32 @@ cannot deduplicate independent consumers on synced copies.
 2. `web_actions_apply` takes the shared atask lock for the whole batch
    (`web_actions.rs:1258-1264`). Local outbox recovery takes it as well
    (`today_outbox.rs:553-554`).
-3. A receipt is applied only when the local note still hashes to
-   `expectedTaskBlobSha`. This is the Git blob ID computed with
-   `git hash-object`, not the CLI revision. If the note diverged, the
-   receipt is marked `retry-needed` in place and nothing is applied
-   (`web_actions.rs:19-22,69-70,561-614`).
-4. Before the first effect, the desktop writes a receipt intent under
-   `.maru/today/web-actions/<id>.json`. The intent binds the receipt digest
-   and records the before and after task revisions, the destination and any
-   ready outbox record. A damaged intent or a reused receipt ID with
-   different contents is held, never applied (`web_actions/receipt_intent.rs:200-300`).
+3. Replay runs first. A receipt whose ID is already in
+   `.maru/today/web-actions/applied.jsonl` with the same receipt digest,
+   operation and task path is skipped without a blob check and moved to
+   `applied/`, even if the note changed since. The same ID with different
+   contents is held, not skipped (`web_actions.rs:816-826,1427-1436`,
+   `web_actions/receipt_intent.rs:124-138,466-497`).
+4. A receipt that was not acknowledged is applied only when the local note
+   still hashes to `expectedTaskBlobSha`. This is the Git blob ID computed
+   with `git hash-object`, not the CLI revision. If the note diverged, the
+   apply fails, the receipt is marked `retry-needed` in place and nothing
+   is applied (`web_actions.rs:19-22,827-839,1440-1443,561-614`).
+5. Before the first effect, the desktop writes a receipt intent at
+   `.maru/today/web-actions/<id>.json`. The intent stores the receipt
+   digest, the before and after task revisions, the destination, whether
+   the task was claimed and, when the action queues an outbox row, a
+   fingerprint (`ready_record`) of that row in its ready state. It does not contain that row. The row
+   itself lives in the shared outbox at `.maru/today/outbox/<record>.json`,
+   so a missing outbox file cannot be rebuilt from the intent. A damaged
+   intent or a reused receipt ID with different contents is held, never
+   applied (`web_actions/receipt_intent.rs:200-300`,
+   `today_outbox.rs:203-204`).
    After the effect, a row with the receipt digest is appended to
    `.maru/today/web-actions/applied.jsonl` and the intent is removed. The
    receipt then moves to `applied/` (`web_actions/receipt_intent.rs:172-198`,
    `web_actions.rs:508-560`).
-5. An interrupted apply resumes from the recorded intent through
+6. An interrupted apply resumes from the recorded intent through
    `receipt_intent::replay`. Missing or inconsistent acknowledgements and
    unfinished intents are held for review in the desktop
    (`web_actions.rs:806-880`, `today_outbox.rs:1425-1446`).
@@ -133,10 +156,22 @@ The desktop decides whether a receipt's effect committed. The CLI never
 settles, retries or moves a web receipt, and an atask outbox drain does not
 stand in for the desktop's apply.
 
+**Warning: let the desktop reconcile interrupted web actions before
+running `atask google drain`.** Both tools read the same outbox directory.
+The desktop's own drain leaves a ready row carrying a web action ID alone
+until that receipt is acknowledged, because the row is evidence for
+recovery (`today_outbox.rs:1433-1447`). atask 0.2.0 does not know about web
+action IDs: its drain sends any due row from that directory and marks it
+`synced` (crates/core `outbox.rs:414,902,977`). The desktop's replay then
+finds a row that no longer matches the intent's fingerprint and holds the
+receipt for review (`web_actions/receipt_intent.rs:553-557`). If Maru reports an unacknowledged or held web action,
+apply or review it in the desktop first, and drain with atask only after
+it is resolved.
+
 ## Remaining work
 
 The shared lock, receipt intents and recovery have landed in the desktop at
-the pinned revision. What remains is recording one paired run of
-`released_atask_manifest_and_paired_race` with `ATASK_BIN` set to the
-verified atask 0.2.0 release on each supported OS (R2 in issue #20). This
+the pinned revision. What remains is R2 in issue #20: one recorded run of
+`released_atask_manifest_and_paired_race`, without the skip line, covering
+both writer orders against the released atask 0.2.0 executable. This
 document does not claim that run has happened.
