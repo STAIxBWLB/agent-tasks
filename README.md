@@ -71,9 +71,10 @@ and `tools/call`. Each success carries the CLI JSON as text in
 the reason there. Invalid requests return JSON-RPC errors. Warnings go
 to stderr. Closing stdin stops the server.
 
-Requests are answered under their own string or integer `id`. A request
-whose `id` is null or a fractional number is refused with error `-32600`
-and a null `id`, because MCP allows neither. The server keeps no session
+Requests are answered under their own string or integer `id`. Any other
+`id` is refused with error `-32600` and a null `id`, because MCP requires a
+string or integer: null, a boolean, an array, an object, or a number not
+read as an integer (such as `1.5`, `1.0` or `1e3`). The server keeps no session
 state: `tools/list` and `tools/call` are answered with or without a prior
 `initialize` and `notifications/initialized`, and every tool call applies
 the same guards either way.

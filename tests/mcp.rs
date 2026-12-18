@@ -226,20 +226,33 @@ fn malformed_calls_and_notifications_never_write_or_break_the_stream() {
     assert!(root.join(".maru").read_dir().unwrap().next().is_none());
 }
 
-// D1 (#35): string and integer ids are answered under their own id; a null
-// or fractional id is refused with -32600 and a null id, and runs nothing.
+// D1 (#35): string and integer ids are answered under their own id. Null,
+// boolean and non-integer numeric ids are refused with -32600 and a null id,
+// and run nothing.
 #[test]
 fn request_ids_are_answered_as_sent_or_refused_with_a_null_id() {
     let tmp = fixture(NOTE);
     let root = tmp.path();
     let mut server = Server::new(root);
     let create = json!({"name":"atask_create","arguments":{"title":"Unwanted"}});
-    for id in [json!(null), json!(1.5)] {
+    for id in [json!(null), json!(1.5), json!(true)] {
         server.send(json!({"jsonrpc":"2.0","id":id,"method":"tools/call","params":create}));
         let reply = server.reply();
         assert_eq!(reply["error"]["code"], -32600, "{reply}");
         assert!(reply["id"].is_null(), "{reply}");
     }
+    // 1.0 is a JSON number written as a fraction; it is not read as an
+    // integer, so it is refused too. Send it as raw text to keep the form.
+    let input = server.child.stdin.as_mut().unwrap();
+    writeln!(
+        input,
+        r#"{{"jsonrpc":"2.0","id":1.0,"method":"tools/call","params":{create}}}"#
+    )
+    .unwrap();
+    input.flush().unwrap();
+    let reply = server.reply();
+    assert_eq!(reply["error"]["code"], -32600, "{reply}");
+    assert!(reply["id"].is_null(), "{reply}");
     for id in [json!(7), json!("seven")] {
         server.send(json!({"jsonrpc":"2.0","id":id,"method":"ping"}));
         let reply = server.reply();
