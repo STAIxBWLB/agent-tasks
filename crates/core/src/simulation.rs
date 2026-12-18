@@ -303,6 +303,21 @@ impl Simulation {
         Ok(Some(expected))
     }
 
+    /// Stage, in memory only, a receipt for a live effect a person found
+    /// applied. It uses the existing receipt schema; the caller validates it
+    /// with `receipt` and every replay guard before saving.
+    pub(crate) fn stage_confirmed(&mut self, record: &Value, result: &str) -> Result<()> {
+        match &mut self.backend {
+            Backend::Gws(gws) => {
+                gws.stage(record["id"].as_str().unwrap(), intent(record), result);
+                Ok(())
+            }
+            Backend::Fixture { .. } => anyhow::bail!(
+                "google confirm applies only to provider gws. Reconcile the offline fixture and restore its receipt instead"
+            ),
+        }
+    }
+
     pub fn call(&mut self, record: &Value) -> Result<Called> {
         let f = match &mut self.backend {
             Backend::Fixture { fixture, .. } => fixture,
@@ -375,7 +390,7 @@ fn result_id(record: &Value) -> String {
     }
 }
 
-fn intent(record: &Value) -> String {
+pub(crate) fn intent(record: &Value) -> String {
     let fields = [
         "id",
         "op",

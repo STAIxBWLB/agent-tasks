@@ -126,6 +126,17 @@ enum GoogleCommand {
     Drain,
     /// Release one record for the next drain.
     Retry { id: String },
+    /// Record a gws effect you found applied after an unknown outcome, so
+    /// drain links it without another call.
+    Confirm {
+        id: String,
+        /// The record's intent exactly as google status shows it.
+        #[arg(long)]
+        intent: String,
+        /// The ID of the item the record created or changed.
+        #[arg(long)]
+        remote_id: String,
+    },
 }
 
 // CLI Output Standard v1: failures print one `atask: <what>: <why>` line on
@@ -186,6 +197,14 @@ fn run(cli: Cli) -> Result<()> {
                 GoogleCommand::Retry { id } => {
                     workspace.retry(&id)?;
                     serde_json::json!({"requeued":id})
+                }
+                GoogleCommand::Confirm {
+                    id,
+                    intent,
+                    remote_id,
+                } => {
+                    workspace.confirm_applied(&id, &intent, &remote_id)?;
+                    serde_json::json!({"confirmed":id,"remoteId":remote_id})
                 }
             };
             println!("{response}");

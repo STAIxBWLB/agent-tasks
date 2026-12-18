@@ -3673,3 +3673,216 @@ fn gws_timeout_kills_the_whole_process_tree() {
     assert_eq!(calls.len(), 2, "{calls:?}");
     assert!(calls[1].contains(" insert "), "{calls:?}");
 }
+
+// A person who finds the timed-out insert applied records it with the intent
+// google status shows. Drain then links it without a second insert.
+#[cfg(unix)]
+#[test]
+fn gws_confirmed_insert_settles_without_another_call() {
+    use gws_stub::*;
+    let stub = Stub::new();
+    let tmp = live(&json!({"notes":{(ONE):TIMED}}), &stub);
+    let root = tmp.path();
+    ok(root, PUBLISH);
+    let id = pending_for(root, ONE)["id"].as_str().unwrap().to_owned();
+    stub.mode("slow");
+    ok(root, DRAIN);
+    let status = ok(root, STATUS);
+    let row = status
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|r| r["id"] == json!(id))
+        .unwrap()
+        .clone();
+    let intent = row["intent"].as_str().unwrap().to_owned();
+
+    // The recovery names the exact confirm command with that intent.
+    let out = cli(root, &["google", "retry", &id]).output().unwrap();
+    let error = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        error.contains(&format!(
+            "google confirm {id} --intent {intent} --remote-id"
+        )),
+        "{error}"
+    );
+
+    // A stale intent, an untrimmed ID and an unknown record are refused and
+    // leave the receipt file unchanged.
+    let receipts = fs::read(root.join(RECEIPTS)).ok();
+    for args in [
+        vec![
+            "google",
+            "confirm",
+            &id,
+            "--intent",
+            "stale",
+            "--remote-id",
+            "evt-found",
+        ],
+        vec![
+            "google",
+            "confirm",
+            &id,
+            "--intent",
+            &intent,
+            "--remote-id",
+            " evt-found",
+        ],
+        vec![
+            "google",
+            "confirm",
+            "unknown-id",
+            "--intent",
+            &intent,
+            "--remote-id",
+            "evt-found",
+        ],
+    ] {
+        let out = cli(root, &args).output().unwrap();
+        assert!(!out.status.success(), "{args:?}");
+        assert_eq!(fs::read(root.join(RECEIPTS)).ok(), receipts, "{args:?}");
+    }
+
+    ok(
+        root,
+        &[
+            "google",
+            "confirm",
+            &id,
+            "--intent",
+            &intent,
+            "--remote-id",
+            "evt-found",
+        ],
+    );
+    // A second confirmation cannot replace the first.
+    let out = cli(
+        root,
+        &[
+            "google",
+            "confirm",
+            &id,
+            "--intent",
+            &intent,
+            "--remote-id",
+            "evt-other",
+        ],
+    )
+    .output()
+    .unwrap();
+    assert!(!out.status.success());
+    stub.mode("ok");
+    assert_eq!(ok(root, DRAIN)["synced"], json!([id]));
+    let record = get(root, &record_path(&id));
+    assert_eq!(record["googleTaskId"], json!("evt-found"));
+    assert_eq!(stub.calls().len(), 1, "{:?}", stub.calls());
+}
+
+// Only an unknown provider outcome can be confirmed. An unrecognized
+// lastError with nothing sent keeps its own recovery and gains no receipt.
+#[cfg(unix)]
+#[test]
+fn gws_confirm_refuses_records_without_an_unknown_outcome() {
+    use gws_stub::*;
+    let stub = Stub::new();
+    let tmp = live(&json!({"notes":{(ONE):TIMED}}), &stub);
+    let root = tmp.path();
+    ok(root, PUBLISH);
+    let id = pending_for(root, ONE)["id"].as_str().unwrap().to_owned();
+    let mut record = get(root, &record_path(&id));
+    record["status"] = json!("retryNeeded");
+    record["lastError"] = json!("something unrecognized");
+    save(root, &record_path(&id), &record);
+    let intent = ok(root, STATUS)[0]["intent"].as_str().unwrap().to_owned();
+    let out = cli(
+        root,
+        &[
+            "google",
+            "confirm",
+            &id,
+            "--intent",
+            &intent,
+            "--remote-id",
+            "evt-found",
+        ],
+    )
+    .output()
+    .unwrap();
+    assert!(!out.status.success());
+    assert!(
+        String::from_utf8_lossy(&out.stderr).contains("not held with an unknown provider outcome")
+    );
+    assert!(!root.join(RECEIPTS).exists());
+    let out = cli(root, &["google", "retry", &id]).output().unwrap();
+    assert!(
+        String::from_utf8_lossy(&out.stderr).contains("unrecognized lastError"),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(stub.calls().is_empty());
+}
+
+// Ctrl-C reaches atask's group only. The client runs in its own group, so
+// atask must stop it before exiting, and the record stays held as unknown.
+#[cfg(unix)]
+#[test]
+fn gws_interrupt_stops_the_client_group() {
+    use gws_stub::*;
+    let stub = Stub::new();
+    let tmp = live(&json!({"notes":{(ONE):TIMED}}), &stub);
+    let root = tmp.path();
+    let config = fs::read_to_string(root.join("workspace.config.yaml")).unwrap();
+    put(
+        root,
+        "workspace.config.yaml",
+        &config.replace("gws_timeout_seconds: 1", "gws_timeout_seconds: 60"),
+    );
+    ok(root, PUBLISH);
+    let id = pending_for(root, ONE)["id"].as_str().unwrap().to_owned();
+    stub.mode("tree");
+    let mut drain = cli(root, DRAIN)
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    let marker = stub.dir.path().join("grandchild");
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    while fs::read_to_string(&marker).map_or(true, |s| s.trim().is_empty()) {
+        assert!(std::time::Instant::now() < deadline, "client never started");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let pid = fs::read_to_string(&marker).unwrap();
+    assert!(
+        Command::new("kill")
+            .args(["-INT", &drain.id().to_string()])
+            .status()
+            .unwrap()
+            .success()
+    );
+    let started = std::time::Instant::now();
+    let status = drain.wait().unwrap();
+    assert!(!status.success());
+    assert!(started.elapsed() < Duration::from_secs(10));
+    let alive = || {
+        Command::new("kill")
+            .args(["-0", pid.trim()])
+            .stderr(Stdio::null())
+            .status()
+            .unwrap()
+            .success()
+    };
+    let deadline = std::time::Instant::now() + Duration::from_secs(3);
+    while alive() && std::time::Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    assert!(!alive(), "grandchild {} survived the interrupt", pid.trim());
+    let record = get(root, &record_path(&id));
+    assert!(
+        record["lastError"]
+            .as_str()
+            .unwrap()
+            .starts_with("provider_outcome_unknown:"),
+        "{record}"
+    );
+}

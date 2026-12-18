@@ -114,6 +114,11 @@ impl Gws {
         self.receipts.get(id)
     }
 
+    pub(crate) fn stage(&mut self, id: &str, intent: String, result: &str) {
+        self.receipts
+            .insert(id.to_owned(), json!({"intent":intent,"result":result}));
+    }
+
     pub(crate) fn save(&self) -> Result<()> {
         atomic(
             &self.file,
@@ -190,14 +195,37 @@ impl Gws {
         // own lets a timeout stop every process the call started.
         #[cfg(unix)]
         std::os::unix::process::CommandExt::process_group(&mut command, 0);
+        // Start suspended so the job object holds the launcher before it can
+        // run any code or start its client; resume only after assignment.
+        #[cfg(windows)]
+        std::os::windows::process::CommandExt::creation_flags(
+            &mut command,
+            windows_sys::Win32::System::Threading::CREATE_SUSPENDED,
+        );
+        // Ctrl-C reaches only the terminal's foreground group, which the
+        // client left. Catch it for the call so the client group is stopped
+        // too; the record already holds the unknown outcome on disk.
+        #[cfg(unix)]
+        let guard = interrupt::Guard::install();
         let Ok(mut child) = command.spawn() else {
             return Run::Spawn;
         };
-        // Windows has no process groups to signal. A job object created
-        // before the launcher can start its client tracks every descendant,
-        // including ones that outlive the launcher.
+        // Windows has no process groups to signal. The suspended launcher is
+        // put in a kill-on-close job, which then tracks every descendant,
+        // including ones that outlive the launcher. If that fails the
+        // launcher never ran, so nothing was sent.
         #[cfg(windows)]
-        let job = job::Job::attach(&child);
+        let job = match job::Job::attach(&child) {
+            Some(job) if job::resume(&child) => Some(job),
+            other => {
+                if let Some(job) = &other {
+                    job.terminate();
+                }
+                let _ = child.kill();
+                let _ = child.wait();
+                return Run::Spawn;
+            }
+        };
         // Drain both pipes so a chatty client cannot block on a full pipe.
         let mut readers = [
             child.stdout.take().map(drain),
@@ -205,6 +233,11 @@ impl Gws {
         ];
         let deadline = Instant::now() + self.timeout;
         let status = loop {
+            #[cfg(unix)]
+            if let Some(signal) = interrupt::pending() {
+                kill_tree(&mut child);
+                guard.reraise(signal);
+            }
             match child.try_wait() {
                 Ok(Some(status)) => break Some(status),
                 Ok(None) if Instant::now() < deadline => thread::sleep(Duration::from_millis(20)),
@@ -225,6 +258,11 @@ impl Gws {
         // A descendant can keep a pipe open after gws exits. The same
         // deadline bounds collecting its output.
         while readers.iter().flatten().any(|h| !h.is_finished()) {
+            #[cfg(unix)]
+            if let Some(signal) = interrupt::pending() {
+                kill_tree(&mut child);
+                guard.reraise(signal);
+            }
             if Instant::now() >= deadline {
                 return Run::Timeout {
                     stopped: kill_tree(
@@ -236,6 +274,8 @@ impl Gws {
             }
             thread::sleep(Duration::from_millis(20));
         }
+        #[cfg(unix)]
+        drop(guard);
         let [stdout, stderr] = readers.each_mut().map(|reader| {
             reader
                 .take()
@@ -312,6 +352,81 @@ fn kill_tree(child: &mut std::process::Child, #[cfg(windows)] job: &Option<job::
     stopped
 }
 
+#[cfg(unix)]
+mod interrupt {
+    //! SIGINT, SIGTERM and SIGHUP during one gws call. The handler only
+    //! stores the signal number (async-signal-safe); the polling loop then
+    //! stops the client group and re-delivers the signal with the previous
+    //! disposition restored, so atask still ends as the user asked.
+    use std::sync::atomic::{AtomicI32, Ordering};
+
+    const SIGNALS: [libc::c_int; 3] = [libc::SIGINT, libc::SIGTERM, libc::SIGHUP];
+    static PENDING: AtomicI32 = AtomicI32::new(0);
+
+    extern "C" fn record(signal: libc::c_int) {
+        PENDING.store(signal, Ordering::SeqCst);
+    }
+
+    pub(super) fn pending() -> Option<libc::c_int> {
+        match PENDING.load(Ordering::SeqCst) {
+            0 => None,
+            signal => Some(signal),
+        }
+    }
+
+    pub(super) struct Guard {
+        previous: Vec<(libc::c_int, libc::sigaction)>,
+    }
+
+    impl Guard {
+        pub(super) fn install() -> Self {
+            PENDING.store(0, Ordering::SeqCst);
+            let mut previous = Vec::new();
+            for signal in SIGNALS {
+                // SAFETY: sigaction with a zeroed, then filled struct and a
+                // handler that only performs an atomic store.
+                unsafe {
+                    let mut action: libc::sigaction = std::mem::zeroed();
+                    action.sa_sigaction = record as extern "C" fn(libc::c_int) as usize;
+                    libc::sigemptyset(&mut action.sa_mask);
+                    let mut old: libc::sigaction = std::mem::zeroed();
+                    if libc::sigaction(signal, &action, &mut old) == 0 {
+                        // A signal ignored before (nohup) stays ignored.
+                        if old.sa_sigaction == libc::SIG_IGN {
+                            libc::sigaction(signal, &old, std::ptr::null_mut());
+                        } else {
+                            previous.push((signal, old));
+                        }
+                    }
+                }
+            }
+            Self { previous }
+        }
+
+        /// Restore the previous handlers and deliver `signal` again. Falls
+        /// back to exiting with the shell's 128+N code if it returns.
+        pub(super) fn reraise(self, signal: libc::c_int) -> ! {
+            drop(self);
+            // SAFETY: plain signal delivery to this process.
+            unsafe {
+                libc::raise(signal);
+            }
+            std::process::exit(128 + signal);
+        }
+    }
+
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            for (signal, old) in &self.previous {
+                // SAFETY: restoring the disposition saved at install.
+                unsafe {
+                    libc::sigaction(*signal, old, std::ptr::null_mut());
+                }
+            }
+        }
+    }
+}
+
 #[cfg(windows)]
 mod job {
     //! A kill-on-close job object around one gws call. windows-sys is
@@ -319,12 +434,48 @@ mod job {
     use std::os::windows::io::AsRawHandle;
     use windows_sys::Win32::{
         Foundation::{CloseHandle, HANDLE},
+        System::Diagnostics::ToolHelp::{
+            CreateToolhelp32Snapshot, TH32CS_SNAPTHREAD, THREADENTRY32, Thread32First, Thread32Next,
+        },
         System::JobObjects::{
             AssignProcessToJobObject, CreateJobObjectW, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
             JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JobObjectExtendedLimitInformation,
             SetInformationJobObject, TerminateJobObject,
         },
+        System::Threading::{OpenThread, ResumeThread, THREAD_SUSPEND_RESUME},
     };
+
+    /// Resume the main thread of a child created with CREATE_SUSPENDED.
+    /// std does not keep the thread handle, so find the process's only
+    /// thread in a snapshot. False when it cannot be resumed.
+    pub(super) fn resume(child: &std::process::Child) -> bool {
+        let pid = child.id();
+        // SAFETY: snapshot and thread handles are owned here and closed
+        // before returning; THREADENTRY32 is sized as the API requires.
+        unsafe {
+            let snapshot = CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0);
+            if snapshot.is_null() || snapshot as isize == -1 {
+                return false;
+            }
+            let mut entry: THREADENTRY32 = std::mem::zeroed();
+            entry.dwSize = std::mem::size_of::<THREADENTRY32>() as u32;
+            let mut resumed = false;
+            let mut more = Thread32First(snapshot, &mut entry) != 0;
+            while more {
+                if entry.th32OwnerProcessID == pid {
+                    let thread = OpenThread(THREAD_SUSPEND_RESUME, 0, entry.th32ThreadID);
+                    if !thread.is_null() {
+                        resumed = ResumeThread(thread) != u32::MAX;
+                        CloseHandle(thread);
+                    }
+                    break;
+                }
+                more = Thread32Next(snapshot, &mut entry) != 0;
+            }
+            CloseHandle(snapshot);
+            resumed
+        }
+    }
 
     pub(super) struct Job(HANDLE);
 
