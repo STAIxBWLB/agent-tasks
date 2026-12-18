@@ -90,6 +90,7 @@ dependencies = [
  "atask-frontmatter",
  "chrono",
  "chrono-tz",
+ "libc",
  "serde",
  "serde_json",
  "serde_yaml",
@@ -97,6 +98,7 @@ dependencies = [
  "tempfile",
  "uuid",
  "walkdir",
+ "windows-sys",
 ]
 
 [[package]]

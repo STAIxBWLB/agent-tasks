@@ -85,6 +85,7 @@ impl Record {
             Some(
                 FAILED | "simulated failure" | "simulated auth failure" | "previous attempt failed",
             ) => false,
+            Some(e) if crate::provider::no_effect(e) => false,
             Some(RELEASED_DELETE) => self.data["op"] != "calendarDelete",
             _ => true,
         }
@@ -169,6 +170,56 @@ impl Record {
 
     // Clearing the ID leaves an ordinary retryNeeded insert, so name the
     // retry step when drain alone would hold it again.
+    // Recovery for an unknown live outcome. It never asks for a hand-written
+    // receipt: an effect the person found applied is recorded through
+    // `google confirm`, bound to the record's intent and every replay guard;
+    // otherwise the next step is a fresh call released by `google retry`.
+    fn live_recovery(&self, ledger: &Ledger) -> String {
+        let id = self.id();
+        let file = self.path.display();
+        // .maru/today/outbox/<id>.json -> workspace root
+        let root = self
+            .path
+            .ancestors()
+            .nth(4)
+            .map(|p| p.display().to_string())
+            .unwrap_or_else(|| ".".into());
+        // POSIX single quoting: a ' in the path becomes '\''.
+        let ws = format!("atask --workspace '{}'", root.replace('\'', "'\\''"));
+        let r = &self.data;
+        let op = r["op"].as_str().unwrap_or_default();
+        let calendar = op.starts_with("calendar");
+        let place = if calendar {
+            "the calendar named by calendarId"
+        } else {
+            "the task list named by googleTaskListId (@default when absent)"
+        };
+        let release = format!(
+            "remove lastError from {file} and run `{ws} google retry {id}`, then `{ws} google drain`"
+        );
+        let step = match (op, self.new_insert()) {
+            _ if !self.new_insert() && ledger.unbound(r) => format!(
+                "Its saved ID has no ledger binding, so retry cannot release it. Keep lastError in {file}. Confirm the item with that ID belongs to {} and reconcile ownership as docs/outbox-recovery.md Q1 describes before any replay",
+                r["taskPath"].as_str().unwrap_or("its note")
+            ),
+            (_, true) => format!(
+                "Look in {place} for an item created for this record (its fields are in {file}). If one exists and matches the record, run `{ws} google confirm {id} --intent {intent} --remote-id <ID of that item>`, then `{ws} google drain` to link it without another call. If none exists, {release}. Replay inserts it once",
+                intent = crate::simulation::intent(r)
+            ),
+            ("calendarDelete" | "delete", _) => format!(
+                "Look in {place} for the item with this record's googleTaskId. If it still exists, {release}. If it is already gone, run `{ws} google confirm {id} --intent {intent} --remote-id {remote}`, then `{ws} google drain`",
+                intent = crate::simulation::intent(r),
+                remote = r["googleTaskId"].as_str().unwrap_or_default()
+            ),
+            _ => format!(
+                "Replaying this record sends the same fields again to the item with its googleTaskId, so it is safe whether or not the first call was applied. To release it, {release}"
+            ),
+        };
+        format!(
+            "uncertain or interrupted record {id} has no matching receipt, so the gws call may or may not have changed {place}. {step}"
+        )
+    }
+
     fn link_retry_guidance(&self) -> String {
         let next = if self.due() {
             "google drain again".to_owned()
@@ -235,6 +286,9 @@ impl Record {
                 || error.starts_with("provider_succeeded_local_commit_failed:")
                 || error.starts_with("write_back_failed:")
             {
+                if sim.live() {
+                    bail!("{}", self.live_recovery(ledger));
+                }
                 bail!(
                     "uncertain or interrupted record {id} has no matching receipt. Reconcile the original fixture and restore its receipt before running google drain"
                 );
@@ -490,11 +544,17 @@ impl Workspace {
             .records()?
             .into_iter()
             .map(|r| {
+                let file = r.path.display().to_string();
                 let v = r.data;
+                // The destination and record file are what a held live
+                // record's recovery tells the operator to inspect.
                 json!({
                     "id": v["id"], "op": v["op"], "status": v["status"],
                     "googleTaskId": v["googleTaskId"], "attempts": v["attempts"],
-                    "lastError": v["lastError"], "nextRetryAt": v["nextRetryAt"]
+                    "lastError": v["lastError"], "nextRetryAt": v["nextRetryAt"],
+                    "calendarId": v["calendarId"], "googleTaskListId": v["googleTaskListId"],
+                    "taskPath": v["taskPath"], "recordFile": file,
+                    "intent": crate::simulation::intent(&v)
                 })
             })
             .collect())
@@ -598,6 +658,59 @@ impl Workspace {
             }
         }
         Ok(())
+    }
+
+    /// Record a live effect a person found applied after an unknown outcome.
+    /// The record must be held as `provider_outcome_unknown:` without a
+    /// receipt, and `expected_intent` must be the intent `google status`
+    /// showed, so the confirmation binds to that exact record version. The
+    /// receipt uses the existing schema and is saved only after every replay
+    /// guard accepts it under the workspace lock; drain then settles it
+    /// locally without another call.
+    pub fn confirm_applied(&self, id: &str, expected_intent: &str, remote_id: &str) -> Result<()> {
+        let mut sim = Simulation::open(self, true)?;
+        ensure!(
+            sim.live(),
+            "google confirm applies only to provider gws. Reconcile the offline fixture and restore its receipt instead"
+        );
+        let ledger = Ledger::load(self)?;
+        let record = self
+            .records()?
+            .into_iter()
+            .find(|r| r.id() == id)
+            .context("unknown outbox id. Run google status")?;
+        let r = &record.data;
+        ensure!(
+            r["status"] != "synced" && !sim.has_receipt(id),
+            "record {id} already has a receipt or is synced. Run google drain"
+        );
+        ensure!(
+            r["lastError"]
+                .as_str()
+                .is_some_and(|e| e.starts_with("provider_outcome_unknown:")),
+            "record {id} is not held with an unknown provider outcome. Only such a record can be confirmed"
+        );
+        ensure!(
+            crate::simulation::intent(r) == expected_intent,
+            "record {id} changed since its intent was shown. Run google status again and check the provider before confirming"
+        );
+        ensure!(
+            !remote_id.is_empty()
+                && remote_id.trim() == remote_id
+                && (record.new_insert() || r["googleTaskId"] == remote_id),
+            "remote ID for {id} must be the non-empty ID of the item this record changed; a saved googleTaskId must match it exactly"
+        );
+        ensure!(
+            record.new_insert() || !ledger.unbound(r),
+            "saved ID on {id} has no ledger binding. Reconcile ownership as docs/outbox-recovery.md Q1 describes before confirming"
+        );
+        sim.stage_confirmed(r, remote_id)?;
+        match self.preflight(&sim, &ledger, &record)? {
+            Replay::Apply {
+                receipt: Some(_), ..
+            } => sim.save(),
+            _ => bail!("record {id} cannot settle from a confirmation. Reconcile it by hand"),
+        }
     }
 
     pub fn retry(&self, id: &str) -> Result<()> {
@@ -907,7 +1020,7 @@ impl Workspace {
                             record.data.as_object_mut().unwrap().remove("nextRetryAt");
                             // Only recognized no-effect values count as failed.
                             // Anything else is held now, with its next step.
-                            if error == FAILED || error == crate::provider::NO_EFFECT {
+                            if error == FAILED || crate::provider::no_effect(&error) {
                                 report.failed.push(id.clone());
                             } else {
                                 // A newly unresolved insert blocks every later
