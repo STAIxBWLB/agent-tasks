@@ -36,6 +36,22 @@ struct Server {
 
 impl Server {
     fn new(root: &Path) -> Self {
+        let mut server = Self::bare(root);
+        let init = server.request(
+            "initialize",
+            json!({
+                "protocolVersion": "2025-06-18",
+                "capabilities": {},
+                "clientInfo": {"name":"atask-test","version":"1"}
+            }),
+        );
+        assert_eq!(init["result"]["protocolVersion"], "2025-06-18", "{init}");
+        server.send(json!({"jsonrpc":"2.0","method":"notifications/initialized"}));
+        server
+    }
+
+    /// A session that has sent nothing, not even initialize.
+    fn bare(root: &Path) -> Self {
         let mut child = command(root)
             .arg("mcp")
             .stdin(Stdio::piped())
@@ -51,22 +67,16 @@ impl Server {
                 }
             }
         });
-        let mut server = Self {
+        Self {
             child,
             replies,
             id: 0,
-        };
-        let init = server.request(
-            "initialize",
-            json!({
-                "protocolVersion": "2025-06-18",
-                "capabilities": {},
-                "clientInfo": {"name":"atask-test","version":"1"}
-            }),
-        );
-        assert_eq!(init["result"]["protocolVersion"], "2025-06-18", "{init}");
-        server.send(json!({"jsonrpc":"2.0","method":"notifications/initialized"}));
-        server
+        }
+    }
+
+    fn reply(&mut self) -> Value {
+        let line = self.replies.recv_timeout(Duration::from_secs(10)).unwrap();
+        serde_json::from_str(&line).unwrap()
     }
 
     fn send(&mut self, message: Value) {
@@ -217,6 +227,62 @@ fn malformed_calls_and_notifications_never_write_or_break_the_stream() {
 }
 
 #[cfg(unix)]
+// D1 (#35): string and integer ids are answered under their own id; a null
+// or fractional id is refused with -32600 and a null id, and runs nothing.
+#[test]
+fn request_ids_are_answered_as_sent_or_refused_with_a_null_id() {
+    let tmp = fixture(NOTE);
+    let root = tmp.path();
+    let mut server = Server::new(root);
+    let create = json!({"name":"atask_create","arguments":{"title":"Unwanted"}});
+    for id in [json!(null), json!(1.5)] {
+        server.send(json!({"jsonrpc":"2.0","id":id,"method":"tools/call","params":create}));
+        let reply = server.reply();
+        assert_eq!(reply["error"]["code"], -32600, "{reply}");
+        assert!(reply["id"].is_null(), "{reply}");
+    }
+    for id in [json!(7), json!("seven")] {
+        server.send(json!({"jsonrpc":"2.0","id":id,"method":"ping"}));
+        let reply = server.reply();
+        assert_eq!(reply["id"], id, "{reply}");
+        assert_eq!(reply["result"], json!({}), "{reply}");
+    }
+    assert_eq!(fs::read_to_string(root.join(ACTIVE)).unwrap(), NOTE);
+    assert!(root.join(".maru").read_dir().unwrap().next().is_none());
+    assert_eq!(cli(root, &["list"]).as_array().unwrap().len(), 1);
+}
+
+// D2 (#35): the server keeps no session state. tools/list and tools/call are
+// answered before initialize exactly as after it, with the same guards.
+#[test]
+fn tools_answer_the_same_with_or_without_initialize() {
+    let mut lists = vec![];
+    let mut stale = vec![];
+    for initialize in [false, true] {
+        let tmp = fixture(NOTE);
+        let root = tmp.path();
+        let mut server = if initialize {
+            Server::new(root)
+        } else {
+            Server::bare(root)
+        };
+        lists.push(server.request("tools/list", json!({}))["result"].clone());
+        let before = cli(root, &["list"]).as_array().unwrap().len();
+        let created = server.call("atask_create", json!({"title":"Written once"}));
+        let path = created["path"].as_str().unwrap().to_owned();
+        assert_eq!(cli(root, &["list"]).as_array().unwrap().len(), before + 1);
+        assert!(root.join(&path).is_file(), "{created}");
+        let note = fs::read_to_string(root.join(ACTIVE)).unwrap();
+        stale.push(server.refused(
+            "atask_update",
+            json!({"path":ACTIVE,"expectedRevision":"stale","title":"Lost"}),
+        ));
+        assert_eq!(fs::read_to_string(root.join(ACTIVE)).unwrap(), note);
+    }
+    assert_eq!(lists[0], lists[1]);
+    assert_eq!(stale[0], stale[1]);
+}
+
 #[test]
 fn launch_link_is_pinned_and_note_links_are_refused() {
     use std::os::unix::fs::symlink;

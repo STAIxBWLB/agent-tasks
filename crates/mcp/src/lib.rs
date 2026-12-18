@@ -72,6 +72,9 @@ fn respond(root: &Path, request: &Value) -> Option<Value> {
     }
     // Notifications, including a tools/call with no id, never run a tool.
     let id = request.get("id")?;
+    // D1 (#35): every declared MCP version requires a string or integer id
+    // and forbids null. A null or fractional id gets -32600 with a null id,
+    // since it cannot be echoed; string and integer ids are answered as sent.
     if !(id.is_string() || id.is_i64() || id.is_u64()) {
         return invalid();
     }
@@ -79,6 +82,9 @@ fn respond(root: &Path, request: &Value) -> Option<Value> {
         return Some(error(id, -32602, "params must be an object"));
     }
     let params = &request["params"];
+    // D2 (#35): the server is stateless. Ordering initialize first is a
+    // client SHOULD in every declared version, so tools/list and tools/call
+    // are answered with or without it; each call runs the same tool guards.
     let result = match method {
         "initialize" => {
             let version = params["protocolVersion"]
