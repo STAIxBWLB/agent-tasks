@@ -33,3 +33,7 @@ path = "../../tests/manifest.rs"
 [[test]]
 name = "mcp"
 path = "../../tests/mcp.rs"
+
+[[test]]
+name = "instructions"
+path = "../../tests/instructions.rs"
