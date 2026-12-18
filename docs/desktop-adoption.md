@@ -112,61 +112,48 @@ intents and the applied ledger alone. atask 0.2.0 has no code that reads or
 writes `shared/web/` or `.maru/today/web-actions/`. A lock on one machine
 cannot deduplicate independent consumers on synced copies.
 
-### Pinned desktop behavior
+### Facts the CLI depends on
 
-1. Maru loads `maru.web-task-action.v1` receipts from
-   `shared/web/task-actions/pending/YYYY-MM/`. Applying them is an explicit
-   user command. It never stages, commits or pushes. The task path from
-   the receipt is checked against traversal, dotfiles, secret-shaped names
-   and unknown buckets before anything reads it (`web_actions.rs:1-22`).
-2. `web_actions_apply` takes the shared atask lock for the whole batch
-   (`web_actions.rs:1258-1264`). Local outbox recovery takes it as well
-   (`today_outbox.rs:553-554`).
-3. Replay runs first. A receipt whose ID is already in
-   `.maru/today/web-actions/applied.jsonl` with the same receipt digest,
-   operation and task path is skipped without a blob check and moved to
-   `applied/`, even if the note changed since. The same ID with different
-   contents is held, not skipped (`web_actions.rs:816-826,1427-1436`,
-   `web_actions/receipt_intent.rs:124-138,466-497`).
-4. A receipt that was not acknowledged is applied only when the local note
-   still hashes to `expectedTaskBlobSha`. This is the Git blob ID computed
-   with `git hash-object`, not the CLI revision. If the note diverged, the
-   apply fails, the receipt is marked `retry-needed` in place and nothing
-   is applied (`web_actions.rs:19-22,827-839,1440-1443,561-614`).
-5. Before the first effect, the desktop writes a receipt intent at
-   `.maru/today/web-actions/<id>.json`. The intent stores the receipt
-   digest, the before and after task revisions, the destination, whether
-   the task was claimed and, when the action queues an outbox row, a
-   fingerprint (`ready_record`) of that row in its ready state. It does not contain that row. The row
-   itself lives in the shared outbox at `.maru/today/outbox/<record>.json`,
-   so a missing outbox file cannot be rebuilt from the intent. A damaged
-   intent or a reused receipt ID with different contents is held, never
-   applied (`web_actions/receipt_intent.rs:200-300`,
-   `today_outbox.rs:203-204`).
-   After the effect, a row with the receipt digest is appended to
-   `.maru/today/web-actions/applied.jsonl` and the intent is removed. The
-   receipt then moves to `applied/` (`web_actions/receipt_intent.rs:172-198`,
-   `web_actions.rs:508-560`).
-6. An interrupted apply resumes from the recorded intent through
-   `receipt_intent::replay`. Missing or inconsistent acknowledgements and
-   unfinished intents are held for review in the desktop
-   (`web_actions.rs:806-880`, `today_outbox.rs:1425-1446`).
+These are the only desktop facts this guide relies on, each at Maru
+f92bb1b5:
 
-The desktop decides whether a receipt's effect committed. The CLI never
-settles, retries or moves a web receipt, and an atask outbox drain does not
-stand in for the desktop's apply.
+1. The desktop is the single consumer of web receipts. It applies them
+   explicitly on one desktop per workspace (`README.md:336-340`,
+   `web_actions.rs:1-22`).
+2. atask 0.2.0 reads and writes none of the web receipt files: the
+   receipts under `shared/web/task-actions/`, their `retry-needed` marker,
+   the receipt intents under `.maru/today/web-actions/` and the applied
+   ledger `.maru/today/web-actions/applied.jsonl`. No code in the atask
+   crates names any of these paths.
+3. The desktop holds a ready outbox row that carries a web action ID until
+   its receipt is acknowledged, and does not send it while held
+   (`today_outbox.rs:1433-1447`, `README.md:345-346`).
+4. That ready row lives in the shared outbox directory
+   `.maru/today/outbox/` (`today_outbox.rs:203-204`). The intent keeps only
+   a fingerprint of it, not the row (`README.md:341-343`).
+
+How the desktop replays, retries and recovers a receipt is described in
+the desktop's own README at the pinned revision (`README.md:339-370`,
+"Web actions are applied explicitly ..."). That text governs. This guide
+does not restate it.
+
+### Draining with atask
+
+`atask google drain` sends every row in `.maru/today/outbox/` that it finds
+eligible. It does not check whether a row is waiting for a web receipt to
+be acknowledged (crates/core `outbox.rs:414,902,977` at v0.2.0). A drain
+can exit with status 0 while leaving rows unsent: the command prints its
+report as JSON with the lists `synced`, `held`, `failed` and `discarded`
+(`outbox.rs:280-285`, crates/cli `main.rs:185`). Read all four before
+concluding what changed.
 
 **Warning: let the desktop reconcile interrupted web actions before
-running `atask google drain`.** Both tools read the same outbox directory.
-The desktop's own drain leaves a ready row carrying a web action ID alone
-until that receipt is acknowledged, because the row is evidence for
-recovery (`today_outbox.rs:1433-1447`). atask 0.2.0 does not know about web
-action IDs: its drain sends any due row from that directory and marks it
-`synced` (crates/core `outbox.rs:414,902,977`). The desktop's replay then
-finds a row that no longer matches the intent's fingerprint and holds the
-receipt for review (`web_actions/receipt_intent.rs:553-557`). If Maru reports an unacknowledged or held web action,
-apply or review it in the desktop first, and drain with atask only after
-it is resolved.
+running `atask google drain`.** If atask sends a row the desktop is holding
+for an unacknowledged web action, the desktop can no longer match the row
+to its intent and holds the receipt for review. If Maru reports an
+unacknowledged or held web action, apply or review it in the desktop
+first, and drain with atask only after it is resolved. The behavior change
+is tracked in issue #38 (Refs #38).
 
 ## Remaining work
 
