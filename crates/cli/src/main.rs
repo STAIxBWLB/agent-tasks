@@ -126,15 +126,14 @@ enum GoogleCommand {
     Drain,
     /// Release one record for the next drain.
     Retry { id: String },
-    /// Record a gws effect you found applied after an unknown outcome, so
-    /// drain links it without another call.
+    /// Record a gws effect found applied after an unknown outcome.
     Confirm {
         id: String,
         /// The record's intent exactly as google status shows it.
-        #[arg(long)]
+        #[arg(long, value_name = "HASH")]
         intent: String,
         /// The ID of the item the record created or changed.
-        #[arg(long)]
+        #[arg(long, value_name = "REMOTE")]
         remote_id: String,
     },
 }

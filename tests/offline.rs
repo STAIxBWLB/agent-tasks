@@ -1662,6 +1662,7 @@ fn output_follows_the_cli_output_standard() {
         &["google"][..],
         &["google", "drain"][..],
         &["google", "retry"][..],
+        &["google", "confirm"][..],
         &["list"][..],
         &["show"][..],
         &["create"][..],
