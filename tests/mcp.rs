@@ -226,7 +226,6 @@ fn malformed_calls_and_notifications_never_write_or_break_the_stream() {
     assert!(root.join(".maru").read_dir().unwrap().next().is_none());
 }
 
-#[cfg(unix)]
 // D1 (#35): string and integer ids are answered under their own id; a null
 // or fractional id is refused with -32600 and a null id, and runs nothing.
 #[test]
@@ -283,6 +282,7 @@ fn tools_answer_the_same_with_or_without_initialize() {
     assert_eq!(stale[0], stale[1]);
 }
 
+#[cfg(unix)]
 #[test]
 fn launch_link_is_pinned_and_note_links_are_refused() {
     use std::os::unix::fs::symlink;
