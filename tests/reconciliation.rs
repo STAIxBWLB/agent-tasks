@@ -89,7 +89,36 @@ fn cli(root: &Path, args: &[&str]) -> Command {
         .stderr(Stdio::piped());
     cmd
 }
+// Every drain is also a check that the preview just before it listed the same
+// holds. Use run where a call in that drain causes the hold.
 fn ok(root: &Path, args: &[&str]) -> Value {
+    if args != DRAIN {
+        return run(root, args);
+    }
+    let preview = cli(root, PREVIEW).output().unwrap();
+    let queued = snapshot(&root.join(OUTBOX));
+    let report = run(root, args);
+    if !preview.status.success() {
+        return report;
+    }
+    let plan: Value = serde_json::from_slice(&preview.stdout).unwrap();
+    for raw in queued.values() {
+        let Ok(r) = serde_json::from_slice::<Value>(raw) else {
+            continue;
+        };
+        // The next sync drops a superseded delete, so the preview plans past it.
+        if r["op"].as_str().unwrap().starts_with("calendar")
+            && r["status"] != "synced"
+            && !plan["superseded"].as_array().unwrap().contains(&r["id"])
+        {
+            let id = r["id"].as_str().unwrap();
+            assert_eq!(plan["held"][id], report["held"][id], "{r}");
+        }
+    }
+    report
+}
+
+fn run(root: &Path, args: &[&str]) -> Value {
     let out = cli(root, args).output().unwrap();
     assert!(
         out.status.success(),
@@ -604,6 +633,7 @@ fn foreign_and_cancelled_notes_do_not_require_usable_times() {
         "calendarStart: '2026-07-21T12:00:00Z'\ntimezone: Bad/Zone",
         "calendarStart: '2026-07-21T12:00:00Z'\ncalendarEnd: '2026-07-21T10:00:00Z'",
         "calendarStart: [invalid]",
+        "calendarStart: '2026-07-21'",
     ] {
         let tmp = fixture(&case);
         let root = tmp.path();
@@ -1801,7 +1831,15 @@ fn receipt_resumes_failed_task_and_calendar_binding_without_repeating_the_effect
         // The later delete must still run after the binding fails.
         save(root, &record_path("c"), &task_delete("c", "independent"));
         let before = fs::read(root.join(record_path("b"))).unwrap();
-        let report = held(root, "a", "google drain");
+        // The call succeeds in this drain and only then the binding fails.
+        let report = run(root, DRAIN);
+        assert!(
+            report["held"]["a"]
+                .as_str()
+                .unwrap()
+                .contains("google drain"),
+            "{report}"
+        );
         assert_eq!(report["synced"], json!(["c"]));
         assert!(report["held"]["b"].as_str().unwrap().contains("insert a"));
         assert_eq!(fs::read(root.join(record_path("b"))).unwrap(), before);
@@ -2705,6 +2743,38 @@ fn assert_prepared_hold(reason: &str, cause: &str) {
     );
 }
 
+// Preview must report every hold that the next drain reports, also with another
+// insert queued before or after the record.
+fn preview_matches_drain(root: &Path, case: &str, extra: Option<&str>) {
+    let tmp = TempDir::new().unwrap();
+    let copy = tmp.path();
+    for (path, raw) in snapshot(root) {
+        let target = copy.join(path.strip_prefix(root).unwrap());
+        if path.is_dir() {
+            fs::create_dir_all(target).unwrap();
+            continue;
+        }
+        fs::create_dir_all(target.parent().unwrap()).unwrap();
+        fs::write(target, raw).unwrap();
+    }
+    if let Some(id) = extra {
+        put(copy, "calendar/extra.md", TIMED);
+        save(
+            copy,
+            &record_path(id),
+            &insert_record(true, id, "calendar/extra.md"),
+        );
+    }
+    let plan = ok(copy, PREVIEW);
+    let report = ok(copy, DRAIN);
+    for id in [Some(case), extra].into_iter().flatten() {
+        assert_eq!(
+            plan["held"][id], report["held"][id],
+            "{case} with {extra:?}"
+        );
+    }
+}
+
 fn recovery_case(row: [&str; 11]) {
     let [
         case,
@@ -2862,6 +2932,11 @@ fn recovery_case(row: [&str; 11]) {
             if final_ids.starts_with("move ") || (result == "sent" && key == "U") {
                 assert!(preview["held"][case].is_null(), "{preview}");
             }
+        }
+    }
+    if calendar && result != "replaced" {
+        for extra in [None, Some("00"), Some("zz")] {
+            preview_matches_drain(root, case, extra);
         }
     }
     let report = serde_json::to_value(ws.drain().unwrap()).unwrap();
@@ -3544,7 +3619,7 @@ fn gws_unknown_insert_holds_later_inserts_in_the_same_drain() {
     let root = tmp.path();
     ok(root, PUBLISH);
     stub.mode("serveronce");
-    let report = ok(root, DRAIN);
+    let report = run(root, DRAIN);
     assert_eq!(report["synced"], json!([]), "{report}");
     assert_eq!(stub.calls().len(), 1, "{report}");
     let held = report["held"].as_object().unwrap();
@@ -3557,4 +3632,481 @@ fn gws_unknown_insert_holds_later_inserts_in_the_same_drain() {
     // The next drain still sends nothing.
     assert_eq!(ok(root, DRAIN)["synced"], json!([]));
     assert_eq!(stub.calls().len(), 1);
+}
+
+const ALL_DAY: &str = "---\ntitle: Holiday\ncalendarStart: '2026-07-21'\n---\n";
+
+fn linked(raw: &str, id: &str) -> String {
+    raw.replacen("---\n", &format!("---\ncalendarEventId: {id}\n"), 1)
+}
+
+fn actions_for(plan: &Value, id: &str) -> Vec<String> {
+    plan["actions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|a| a["eventId"] == id)
+        .map(|a| a["action"].as_str().unwrap().to_owned())
+        .collect()
+}
+
+#[test]
+fn all_day_notes_are_listed_while_timed_notes_sync() {
+    let aliased = "---\ncalendar_start: 2026-07-22\n---\n";
+    let tmp = fixture(&json!({"notes":{
+        (ONE):TIMED,(TWO):ALL_DAY,(MOVED):aliased,
+        "calendar/linked.md":linked(ALL_DAY, "evt-day")
+    }}));
+    let root = tmp.path();
+    let plan = preview_then_publish(root);
+    assert_eq!(
+        plan["actions"],
+        json!([
+            {"relPath":ONE,"action":"insert"},
+            {"relPath":TWO,"action":"skipAllDay"},
+            {"relPath":MOVED,"action":"skipAllDay"},
+            {"relPath":"calendar/linked.md","action":"skipAllDay","eventId":"evt-day"}
+        ])
+    );
+    assert_eq!(plan["counts"]["scanned"], 4);
+    assert_eq!(plan["counts"]["skippedAllDay"], 3);
+    assert_eq!(plan["held"], json!({}));
+    assert_eq!(ok(root, DRAIN)["synced"].as_array().unwrap().len(), 1);
+    converged(root, 1, 1);
+    // Only a real date is an all-day start. Anything else still stops the scan.
+    for bad in ["2026-02-30", "2026-07-21T", "20260721", "tomorrow"] {
+        put(root, TWO, &ALL_DAY.replace("2026-07-21", bad));
+        refused(root, PREVIEW, "invalid local time");
+    }
+}
+
+#[test]
+fn a_synced_event_is_held_while_its_note_is_all_day() {
+    for ignored in [false, true] {
+        let tmp = fixture(&json!({"notes":{(ONE):TIMED}}));
+        let root = tmp.path();
+        ok(root, PUBLISH);
+        ok(root, DRAIN);
+        let timed = fs::read_to_string(root.join(ONE)).unwrap();
+        let id = get(root, LEDGER)["events"]
+            .as_object()
+            .unwrap()
+            .keys()
+            .next()
+            .unwrap()
+            .clone();
+        let all_day = timed.replace("2026-07-21T10:00:00Z", "2026-07-21");
+        assert_ne!(all_day, timed);
+        put(root, ONE, &all_day);
+        if ignored {
+            put(root, ".maruignore", ONE);
+        }
+        let state = get(root, STATE);
+        let plan = preview_then_publish(root);
+        let event = format!("calendarEvent:{id}");
+        let reason = plan["held"][&event].as_str().unwrap();
+        assert!(reason.contains(ONE), "{plan}");
+        assert_eq!(plan["held"].as_object().unwrap().len(), 1, "{plan}");
+        assert_eq!(plan["counts"]["deletes"], 0);
+        assert_eq!(plan["counts"]["patches"], 0);
+        assert_eq!(ok(root, DRAIN)["synced"], json!([]));
+        assert_eq!(get(root, STATE), state);
+        put(root, ".maruignore", "");
+        // The time comes back: nothing to do.
+        put(root, ONE, &timed);
+        let plan = ok(root, PREVIEW);
+        assert_eq!((&plan["actions"], &plan["held"]), (&json!([]), &json!({})));
+        // A delete queued while the note had no time is held once it has a date.
+        put(root, ONE, &linked("---\ntitle: Initial\n---\n", &id));
+        assert_eq!(ok(root, PUBLISH)["counts"]["deletes"], 1);
+        let queued = pending_for(root, ONE)["id"].as_str().unwrap().to_owned();
+        put(root, ONE, &all_day);
+        if ignored {
+            put(root, ".maruignore", ONE);
+        }
+        assert!(ok(root, PREVIEW)["held"][&event].is_string());
+        held(root, &queued, ONE);
+        assert_eq!(get(root, STATE), state);
+        // The printed way to delete the event works.
+        put(
+            root,
+            ONE,
+            &all_day.replacen("---\n", "---\nstatus: cancelled\n", 1),
+        );
+        assert_eq!(ok(root, DRAIN)["synced"], json!([queued]));
+        assert_eq!(get(root, LEDGER)["events"], json!({}));
+    }
+}
+
+#[test]
+fn an_event_linked_by_several_notes_is_held_until_one_link_remains() {
+    let other = "calendar/other.md";
+    let copies = [
+        ("live", TIMED.to_owned()),
+        ("all-day", ALL_DAY.to_owned()),
+        ("untimed", "---\ntitle: Copy\n---\n".to_owned()),
+        (
+            "cancelled",
+            TIMED.replacen("---\n", "---\nstatus: cancelled\n", 1),
+        ),
+        (
+            "foreign",
+            TIMED.replacen("---\n", "---\ncalendarId: shared\n", 1),
+        ),
+        ("ignored", TIMED.to_owned()),
+    ];
+    for (kind, copy) in &copies {
+        for (keep, extra) in [(ONE, TWO), (TWO, ONE)] {
+            for tracked in [false, true] {
+                let case = format!("{kind} {keep} tracked={tracked}");
+                let tmp = fixture(&json!({"notes":{(keep):linked(TIMED, "evt-x")}}));
+                let root = tmp.path();
+                if tracked {
+                    assert_eq!(ok(root, PUBLISH)["counts"]["adopted"], 1);
+                    // A change that would be patched if the link were unique.
+                    let edited = linked(TIMED, "evt-x").replace("Initial", "Edited");
+                    put(root, keep, &edited);
+                }
+                let ledger = root.join(LEDGER);
+                let before = fs::read(&ledger).ok();
+                put(root, extra, &linked(copy, "evt-x"));
+                put(root, other, TIMED);
+                if *kind == "ignored" {
+                    put(root, ".maruignore", extra);
+                }
+                let plan = preview_then_publish(root);
+                let reason = plan["held"]["calendarEvent:evt-x"].as_str().unwrap();
+                assert!(reason.contains(ONE) && reason.contains(TWO), "{case}");
+                assert!(
+                    actions_for(&plan, "evt-x")
+                        .iter()
+                        .all(|a| a.starts_with("skip")),
+                    "{case} {plan}"
+                );
+                assert_eq!(plan["counts"]["inserts"], 1, "{case}");
+                assert_eq!(fs::read(&ledger).ok(), before, "{case}");
+                // One link is removed: the remaining note owns the event again.
+                put(root, extra, "---\ntitle: Copy\n---\n");
+                let plan = ok(root, PREVIEW);
+                let next = if tracked { "patch" } else { "adopt" };
+                assert_eq!(actions_for(&plan, "evt-x"), [next], "{case}");
+                assert_eq!(plan["held"], json!({}), "{case}");
+            }
+        }
+    }
+}
+
+#[test]
+fn a_duplicate_link_added_after_queueing_is_held_before_any_send() {
+    for (keep, extra) in [(ONE, TWO), (TWO, ONE)] {
+        for copy in [TIMED, ALL_DAY, "---\ntitle: Copy\n---\n"] {
+            let tmp = fixture(&json!({"notes":{(keep):linked(TIMED, "evt-x")}}));
+            let root = tmp.path();
+            ok(root, PUBLISH);
+            let edited = linked(TIMED, "evt-x").replace("Initial", "Edited");
+            put(root, keep, &edited);
+            assert_eq!(ok(root, PUBLISH)["counts"]["patches"], 1);
+            let queued = pending_for(root, keep)["id"].as_str().unwrap().to_owned();
+            put(root, extra, &linked(copy, "evt-x"));
+            let plan = ok(root, PREVIEW);
+            assert!(plan["held"]["calendarEvent:evt-x"].is_string(), "{plan}");
+            held(root, &queued, extra);
+            assert_eq!(get(root, STATE)["calls"], json!([]));
+            put(root, extra, "---\ntitle: Copy\n---\n");
+            assert_eq!(ok(root, DRAIN)["synced"], json!([queued]));
+        }
+    }
+}
+
+#[test]
+fn preview_and_replay_hold_the_same_queued_updates() {
+    let owner = linked(TIMED, "evt-x").replace("Initial", "Edited");
+    let untimed = linked("---\ntitle: Copy\n---\n", "evt-x");
+    let broken = untimed.replacen("---\n", "---\ncalendarId: [a, b]\n", 1);
+    let all_day = owner.replace("2026-07-21T10:00:00Z", "2026-07-21");
+    assert_ne!(all_day, owner);
+    let no_copy = "---\ntitle: Copy\n---\n";
+    // (owner note, other note, ignored path, path the reason must name)
+    let cases = [
+        (all_day.as_str(), no_copy, None, ONE),
+        (&all_day, no_copy, Some(ONE), ONE),
+        (&owner, &untimed, None, TWO),
+        (&owner, &untimed, Some(ONE), TWO),
+        (&owner, &untimed, Some(TWO), TWO),
+        (&owner, &broken, Some(TWO), TWO),
+    ];
+    for (i, (note, copy, ignored, named)) in cases.into_iter().enumerate() {
+        let tmp = fixture(&json!({"notes":{(ONE):linked(TIMED, "evt-x")}}));
+        let root = tmp.path();
+        ok(root, PUBLISH);
+        put(root, ONE, &owner);
+        assert_eq!(ok(root, PUBLISH)["counts"]["patches"], 1);
+        let queued = pending_for(root, ONE)["id"].as_str().unwrap().to_owned();
+        put(root, ONE, note);
+        put(root, TWO, copy);
+        put(root, ".maruignore", ignored.unwrap_or_default());
+        let plan = ok(root, PREVIEW);
+        let reason = plan["held"][&queued].as_str().unwrap_or_default();
+        assert!(reason.contains(ONE) && reason.contains(named), "{i} {plan}");
+        assert_eq!(held(root, &queued, named)["held"][&queued], reason, "{i}");
+        assert_eq!(get(root, STATE)["calls"], json!([]), "{i}");
+        // The named note is repaired: both agree that the update may run.
+        put(root, ONE, &owner);
+        put(root, TWO, no_copy);
+        assert_eq!(ok(root, PREVIEW)["held"], json!({}), "{i}");
+        assert_eq!(ok(root, DRAIN)["synced"], json!([queued]), "{i}");
+    }
+}
+
+#[test]
+fn an_all_day_note_holds_a_queued_insert_but_not_a_verified_receipt() {
+    let tmp = fixture(&json!({"notes":{(ONE):TIMED}}));
+    let root = tmp.path();
+    ok(root, PUBLISH);
+    let queued = pending_for(root, ONE)["id"].as_str().unwrap().to_owned();
+    put(root, ONE, ALL_DAY);
+    assert!(
+        ok(root, PREVIEW)["held"][&queued]
+            .as_str()
+            .unwrap()
+            .contains("all-day")
+    );
+    held(root, &queued, "all-day");
+    assert_eq!(get(root, STATE)["calls"], json!([]));
+    // A call that already succeeded still settles locally.
+    put(root, ONE, TIMED);
+    let before = get(root, &record_path(&queued));
+    ok(root, DRAIN);
+    fs::write(
+        root.join(record_path(&queued)),
+        serde_json::to_vec(&before).unwrap(),
+    )
+    .unwrap();
+    fs::remove_file(root.join(LEDGER)).unwrap();
+    put(root, ONE, ALL_DAY);
+    assert_eq!(ok(root, DRAIN)["synced"], json!([queued]));
+    assert_eq!(get(root, STATE)["calls"].as_array().unwrap().len(), 1);
+}
+
+#[test]
+fn a_held_delete_names_the_note_with_an_invalid_start() {
+    let tmp = fixture(&json!({"notes":{(ONE):linked(TIMED, "evt-x")}}));
+    let root = tmp.path();
+    ok(root, PUBLISH);
+    put(root, ONE, &linked("---\ntitle: Initial\n---\n", "evt-x"));
+    assert_eq!(ok(root, PUBLISH)["counts"]["deletes"], 1);
+    let queued = pending_for(root, ONE)["id"].as_str().unwrap().to_owned();
+    fs::remove_file(root.join(ONE)).unwrap();
+    put(
+        root,
+        MOVED,
+        &linked("---\ncalendarStart: [a, b]\n---\n", "evt-x"),
+    );
+    held(root, &queued, MOVED);
+}
+
+#[test]
+fn preview_and_replay_hold_the_same_queued_deletes() {
+    let live = linked(TIMED, "evt-a");
+    let all_day = linked(ALL_DAY, "evt-a");
+    let cancelled = live.replacen("---\n", "---\nstatus: cancelled\n", 1);
+    let broken = "---\ncalendarEventId: [a, b]\n---\n";
+    // (copy, whether .maruignore matches it, whether the delete is held)
+    for (copy, ignored, holds) in [
+        (&live, true, true),
+        (&all_day, true, true),
+        (&all_day, false, true),
+        (&cancelled, true, false),
+        (&cancelled, false, false),
+        (&broken.to_owned(), true, true),
+    ] {
+        let case = format!("ignored={ignored} {copy}");
+        let tmp = queued_delete();
+        let root = tmp.path();
+        let queued = pending_for(root, ONE)["id"].as_str().unwrap().to_owned();
+        let before = get(root, STATE);
+        put(root, TWO, copy);
+        put(root, ".maruignore", if ignored { TWO } else { "" });
+        let plan = ok(root, PREVIEW);
+        assert_eq!(plan["counts"]["deletes"], 0, "{case}");
+        if !holds {
+            assert_eq!(plan["held"], json!({}), "{case}");
+            assert_eq!(ok(root, DRAIN)["synced"], json!([queued]), "{case}");
+            continue;
+        }
+        let reason = plan["held"][&queued].as_str().unwrap_or_default();
+        assert!(reason.contains(TWO), "{case} {plan}");
+        assert_eq!(held(root, &queued, TWO)["held"][&queued], reason, "{case}");
+        assert_eq!(get(root, STATE), before, "{case}");
+        // An unreadable note later in the scan does not change the reason.
+        let ignore = fs::read_to_string(root.join(".maruignore")).unwrap();
+        put(root, ".maruignore", &format!("{ignore}\ncalendar/zz.md"));
+        put(root, "calendar/zz.md", broken);
+        let reason = ok(root, PREVIEW)["held"][&queued].clone();
+        assert_eq!(held(root, &queued, "")["held"][&queued], reason, "{case}");
+        if *copy != broken {
+            let both = plan["held"]["calendarEvent:evt-a"].as_str().unwrap();
+            assert!(both.contains(ONE) && both.contains(TWO), "{case} {plan}");
+        }
+    }
+}
+
+#[test]
+fn removing_the_link_releases_the_event_even_from_an_all_day_note() {
+    // The link, not the path, says which note owns an event.
+    for note in [ALL_DAY, "---\ntitle: Initial\n---\n"] {
+        let tmp = fixture(&json!({"notes":{(ONE):linked(TIMED, "evt-x")}}));
+        let root = tmp.path();
+        ok(root, PUBLISH);
+        put(root, ONE, note);
+        let plan = preview_then_publish(root);
+        assert_eq!(plan["counts"]["deletes"], 1, "{plan}");
+        assert_eq!(plan["held"], json!({}));
+        assert_eq!(ok(root, DRAIN)["synced"].as_array().unwrap().len(), 1);
+        assert_eq!(fs::read_to_string(root.join(ONE)).unwrap(), note);
+    }
+}
+
+#[test]
+fn cancelling_an_all_day_note_sends_the_queued_update_and_then_deletes() {
+    let tmp = fixture(&json!({"notes":{(ONE):TIMED}}));
+    let root = tmp.path();
+    ok(root, PUBLISH);
+    ok(root, DRAIN);
+    let timed = fs::read_to_string(root.join(ONE)).unwrap();
+    put(root, ONE, &timed.replace("Initial", "Edited"));
+    assert_eq!(ok(root, PUBLISH)["counts"]["patches"], 1);
+    let queued = pending_for(root, ONE)["id"].as_str().unwrap().to_owned();
+    let all_day = timed.replace("2026-07-21T10:00:00Z", "2026-07-21");
+    put(root, ONE, &all_day);
+    held(
+        root,
+        &queued,
+        "set status: cancelled and keep the note at this path until google drain has sent any queued update, then run calendar sync --simulate and google drain",
+    );
+    put(
+        root,
+        ONE,
+        &all_day.replacen("---\n", "---\nstatus: cancelled\n", 1),
+    );
+    assert_eq!(ok(root, DRAIN)["synced"], json!([queued]));
+    assert_eq!(ok(root, PUBLISH)["counts"]["deletes"], 1);
+    ok(root, DRAIN);
+    assert_eq!(get(root, LEDGER)["events"], json!({}));
+}
+
+#[test]
+fn preview_lists_inserts_that_wait_for_a_duplicated_owner() {
+    // The retry has a saved event ID, but two notes claim it.
+    for (first, other) in [("aa", "zz"), ("zz", "aa")] {
+        for (ignored, copy) in [(true, TIMED), (false, ALL_DAY)] {
+            let tmp = fixture(&json!({"notes":{
+                (ONE):linked(TIMED, "U"),
+                (TWO):TIMED,
+                "calendar/copy.md":linked(copy, "U")
+            }}));
+            let root = tmp.path();
+            if ignored {
+                put(root, ".maruignore", "calendar/copy.md");
+            }
+            let mut retry = insert_record(true, first, ONE);
+            retry["status"] = json!("retryNeeded");
+            retry["googleTaskId"] = json!("U");
+            retry["attempts"] = json!(1);
+            retry["lastError"] = json!("write_back_failed: simulated");
+            retry["nextRetryAt"] = json!("2000-01-01T00:00:00Z");
+            save(root, &record_path(first), &retry);
+            save(root, &record_path(other), &insert_record(true, other, TWO));
+            assert!(ok(root, PREVIEW)["held"][other].is_string());
+            held(root, first, "duplicate backref for U");
+            held(root, other, "remains unresolved");
+            assert_eq!(get(root, STATE)["calls"], json!([]));
+            // Only the duplicate holds the retry.
+            fs::remove_file(root.join("calendar/copy.md")).unwrap();
+            assert_eq!(ok(root, DRAIN)["held"][first], Value::Null);
+        }
+    }
+}
+
+#[test]
+fn preview_does_not_hold_inserts_for_a_receipt_that_settles() {
+    let tmp = pair();
+    let root = tmp.path();
+    ok(root, PUBLISH);
+    let one = pending_for(root, ONE);
+    let two = pending_for(root, TWO);
+    let (one_id, two_id) = (one["id"].as_str().unwrap(), two["id"].as_str().unwrap());
+    fs::remove_file(root.join(record_path(two_id))).unwrap();
+    ok(root, DRAIN);
+    // Interrupted after the call. Its receipt settles before new inserts run.
+    save(root, &record_path(one_id), &one);
+    save(root, &record_path(two_id), &two);
+    assert_eq!(ok(root, PREVIEW)["held"], json!({}));
+    assert_eq!(ok(root, DRAIN)["synced"].as_array().unwrap().len(), 2);
+}
+
+#[test]
+fn a_receipt_settles_on_a_moved_all_day_note_without_a_call() {
+    let tmp = fixture(&json!({"notes":{(ONE):TIMED}}));
+    let root = tmp.path();
+    ok(root, PUBLISH);
+    let queued = pending_for(root, ONE);
+    let id = queued["id"].as_str().unwrap();
+    ok(root, DRAIN);
+    let state = get(root, STATE);
+    let event = state["receipts"][id]["result"].as_str().unwrap();
+    save(root, &record_path(id), &queued);
+    fs::remove_file(root.join(ONE)).unwrap();
+    let note = linked(ALL_DAY, event);
+    put(root, MOVED, &note);
+    assert!(ok(root, PREVIEW)["held"][id].is_null());
+    assert_eq!(ok(root, DRAIN)["synced"], json!([id]));
+    assert_eq!(get(root, STATE), state);
+    assert_eq!(get(root, LEDGER)["events"][event]["relPath"], MOVED);
+    assert_eq!(fs::read_to_string(root.join(MOVED)).unwrap(), note);
+    // The event itself stays held while its note is all-day.
+    let plan = ok(root, PREVIEW);
+    assert!(plan["held"][format!("calendarEvent:{event}")].is_string());
+    assert_eq!(plan["counts"]["deletes"], 0);
+}
+
+#[test]
+fn an_unlinked_queued_patch_names_the_unreadable_note_in_preview_and_drain() {
+    let tmp = fixture(&json!({"notes":{(ONE):TIMED}}));
+    let root = tmp.path();
+    ok(root, PUBLISH);
+    ok(root, DRAIN);
+    let synced = fs::read_to_string(root.join(ONE)).unwrap();
+    put(root, ONE, &synced.replace("Initial", "Edited"));
+    ok(root, PUBLISH);
+    let id = pending_for(root, ONE)["id"].as_str().unwrap().to_owned();
+    put(root, ONE, TIMED);
+    put(root, ".maruignore", "calendar/broken.md");
+    put(root, "calendar/broken.md", "---\ntitle: [\n---\n");
+    assert!(ok(root, PREVIEW)["held"][&id].is_string());
+    held(root, &id, "calendar/broken.md");
+}
+
+#[test]
+fn preview_reads_the_links_a_receipt_will_write() {
+    let tmp = fixture(&json!({"notes":{(ONE):TIMED}}));
+    let root = tmp.path();
+    let insert = insert_record(true, "aa", ONE);
+    save(root, &record_path("aa"), &insert);
+    ok(root, DRAIN);
+    let event = get(root, STATE)["receipts"]["aa"]["result"].clone();
+    // Lose the binding, then queue an update of the event it names.
+    put(root, ONE, TIMED);
+    fs::remove_file(root.join(LEDGER)).unwrap();
+    save(root, &record_path("aa"), &insert);
+    let mut patch = insert_record(true, "bb", ONE);
+    patch["googleTaskId"] = event;
+    save(root, &record_path("bb"), &patch);
+    let before = snapshot(root);
+    assert_eq!(ok(root, PREVIEW)["held"], json!({}));
+    assert_eq!(snapshot(root), before);
+    // Simulation must not publish the binding it only projected.
+    ok(root, PUBLISH);
+    assert_eq!(snapshot(root), before);
+    assert_eq!(ok(root, DRAIN)["synced"], json!(["aa", "bb"]));
 }

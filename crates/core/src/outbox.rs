@@ -284,6 +284,12 @@ pub struct DrainReport {
     held: BTreeMap<String, String>,
 }
 
+pub(crate) fn settlement_failed(error: &anyhow::Error) -> String {
+    format!(
+        "receipt saved but local settlement failed: {error:#}. Repair the fixture and run google drain to finish without another call"
+    )
+}
+
 #[derive(Default)]
 pub(crate) struct Holds {
     pub reasons: BTreeMap<String, String>,
@@ -302,7 +308,7 @@ impl Holds {
             .get_or_insert_with(|| format!("insert {} remains unresolved. {reason}", record.id()));
     }
 
-    fn reason(&self, record: &Record) -> Option<&str> {
+    pub fn reason(&self, record: &Record) -> Option<&str> {
         if let Some(reason) = self.reasons.get(record.id()) {
             return Some(reason);
         }
@@ -316,10 +322,15 @@ impl Holds {
         }
     }
 
-    pub fn inspect(ws: &Workspace, sim: &Simulation, ledger: &Ledger, records: &[Record]) -> Self {
+    pub fn inspect<'a>(
+        ws: &Workspace,
+        sim: &Simulation,
+        ledger: &Ledger,
+        records: impl IntoIterator<Item = &'a Record>,
+    ) -> Self {
         let mut holds = Self::default();
         let mut inserts = BTreeMap::new();
-        for record in records.iter().filter(|r| r.data["status"] != "synced") {
+        for record in records.into_iter().filter(|r| r.data["status"] != "synced") {
             let r = &record.data;
             let id = record.id();
             let path = r["taskPath"].as_str().unwrap();
@@ -803,7 +814,7 @@ impl Workspace {
             {
                 bail!("{reason}");
             }
-            let targets = ledger.validate_note(self, sim, data, receipt.as_deref())?;
+            let targets = ledger.validate_note(self, sim, data, receipt.as_deref(), None)?;
             return Ok(Replay::Apply { receipt, targets });
         }
         if data["op"] == "upsert" {
@@ -964,9 +975,7 @@ impl Workspace {
                         Ok(())
                     };
                     if let Err(error) = settled {
-                        let reason = format!(
-                            "receipt saved but local settlement failed: {error:#}. Repair the fixture and run google drain to finish without another call"
-                        );
+                        let reason = settlement_failed(&error);
                         if !settle_only && record.unfinished_insert(self, &sim, &ledger) {
                             holds.block_kind(record, &reason);
                         }

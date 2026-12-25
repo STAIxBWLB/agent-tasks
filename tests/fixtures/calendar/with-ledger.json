@@ -32,7 +32,7 @@
       { "relPath": "calendar/d.md", "action": "delete", "eventId": "evt-d" },
       { "relPath": "tasks/active/e.md", "action": "delete", "eventId": "evt-e" }
     ],
-    "counts": { "scanned": 5, "inserts": 1, "patches": 1, "deletes": 3, "adopted": 0, "unchanged": 1, "skippedForeign": 1, "pending": 0 },
+    "counts": { "scanned": 5, "inserts": 1, "patches": 1, "deletes": 3, "adopted": 0, "unchanged": 1, "skippedForeign": 1, "skippedAllDay": 0, "pending": 0 },
     "postState": { "ledger": "unchanged", "outbox": [], "notesUnchanged": true, "providerCalls": 0 }
   }
 }

@@ -20,7 +20,7 @@
       { "relPath": "calendar/personal.md", "action": "skipForeign" },
       { "relPath": "calendar/shared.md", "action": "skipForeign", "eventId": "evt-shared" }
     ],
-    "counts": { "scanned": 4, "inserts": 1, "patches": 0, "deletes": 0, "adopted": 1, "unchanged": 0, "skippedForeign": 2, "pending": 0 },
+    "counts": { "scanned": 4, "inserts": 1, "patches": 0, "deletes": 0, "adopted": 1, "unchanged": 0, "skippedForeign": 2, "skippedAllDay": 0, "pending": 0 },
     "postState": { "ledger": null, "outbox": [], "notesUnchanged": true, "providerCalls": 0 }
   }
 }
