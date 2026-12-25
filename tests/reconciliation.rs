@@ -1987,7 +1987,8 @@ fn task_delete_needs_distinct_explicit_lists_for_the_same_task_id() {
             &format!("---\ngoogleTaskId: shared\n{list}---\n"),
         );
         let before = snapshot(root);
-        held(root, "a", "linked");
+        let blank = record_list == Some(" ");
+        held(root, "a", if blank { "task list" } else { "linked" });
         assert_eq!(before, snapshot(root));
         assert_eq!(get(root, STATE)["calls"], json!([]));
     }
@@ -3313,6 +3314,9 @@ case "$mode" in
   server) printf '{{"error":{{"code":500,"message":"backend {SECRET}"}}}}\n' >&2; exit 1 ;;
   slow) sleep 5; printf '{{"id":"late"}}\n' ;;
   garbled) printf 'not json {SECRET}\n' ;;
+  say) cat "$here/say" ;;
+  hold) exec 9>"$here/fifo"; sleep 30 ;;
+  late) exec 9>"$here/fifo"; kill -STOP $PPID; printf '{{"id":"evt-late"}}\n' ;;
 esac
 "#,
                 here = dir.path().display()
@@ -3586,7 +3590,7 @@ fn gws_unknown_insert_holds_later_inserts_in_the_same_drain() {
 
 // The npm launcher runs the real client as its own child. A timeout must stop
 // the whole process group, not only the direct child. Unix only: the Windows
-// path (taskkill /T) is not exercised here.
+// path is not exercised here.
 #[cfg(unix)]
 #[test]
 fn gws_timeout_kills_the_whole_process_tree() {
@@ -3811,7 +3815,8 @@ fn gws_confirm_refuses_records_without_an_unknown_outcome() {
     .unwrap();
     assert!(!out.status.success());
     assert!(
-        String::from_utf8_lossy(&out.stderr).contains("not held with an unknown provider outcome")
+        String::from_utf8_lossy(&out.stderr)
+            .contains("not held with an unrecorded provider outcome")
     );
     assert!(!root.join(RECEIPTS).exists());
     let out = cli(root, &["google", "retry", &id]).output().unwrap();
@@ -3885,4 +3890,368 @@ fn gws_interrupt_stops_the_client_group() {
             .starts_with("provider_outcome_unknown:"),
         "{record}"
     );
+}
+
+// Issue #19: every recovery a held record prints must work as printed. One
+// table runs each marker, operation and state through the shell commands in
+// the message, from a workspace path and with a remote ID that need quoting.
+#[cfg(unix)]
+mod gws_recovery {
+    use super::{gws_stub::*, *};
+
+    const ODD: &str = "o'k $(touch pwned); touch pwned";
+    const MARKERS: [&str; 3] = [
+        "provider_outcome_unknown: test",
+        "provider_succeeded_local_commit_failed: test",
+        "write_back_failed: test",
+    ];
+    const STATES: [&str; 4] = ["ready", "syncing", "retryNeeded", "authBlocked"];
+
+    // A workspace with one pending record for `op`, and that record's ID.
+    fn pending(op: &str, stub: &Stub) -> (TempDir, String) {
+        let tmp = live(&json!({"notes":{(ONE):TIMED}}), stub);
+        let root = tmp.path();
+        if let Some(kind) = op.strip_prefix("calendar ") {
+            ok(root, PUBLISH);
+            if kind != "insert" {
+                fs::write(stub.dir.path().join("say"), json!({"id":ODD}).to_string()).unwrap();
+                stub.mode("say");
+                ok(root, DRAIN);
+                stub.mode("ok");
+                let note = fs::read_to_string(root.join(ONE)).unwrap();
+                let edited = if kind == "delete" {
+                    note.replace("title: Initial", "title: Initial\nstatus: cancelled")
+                } else {
+                    note.replace("Initial", "Edited")
+                };
+                put(root, ONE, &edited);
+                ok(root, PUBLISH);
+            }
+            let id = pending_for(root, ONE)["id"].as_str().unwrap().to_owned();
+            if kind == "unbound" {
+                let mut ledger = get(root, LEDGER);
+                ledger["events"] = json!({});
+                save(root, LEDGER, &ledger);
+            }
+            return (tmp, id);
+        }
+        let mut record = insert_record(false, "rec", ONE);
+        let links = format!("googleTaskId: {}\ngoogleTaskListId: resolved\n", json!(ODD));
+        let note = match op {
+            "task insert" => "status: active\n".into(),
+            "task patch" => format!("status: active\n{links}"),
+            "task complete" => format!("status: done\n{links}"),
+            _ => "status: active\n".into(),
+        };
+        put(root, ONE, &format!("---\ntitle: Initial\n{note}---\n"));
+        if op != "task insert" {
+            record["googleTaskId"] = json!(ODD);
+        }
+        match op {
+            "task complete" => record["op"] = json!("complete"),
+            "task delete" => record["op"] = json!("delete"),
+            _ => {}
+        }
+        save(root, &record_path("rec"), &record);
+        (tmp, "rec".into())
+    }
+
+    fn copy(template: &Path) -> (TempDir, PathBuf) {
+        let outer = tempfile::tempdir().unwrap();
+        let root = outer.path().join("it's here");
+        let copied = Command::new("cp")
+            .arg("-R")
+            .args([template, &root])
+            .status();
+        assert!(copied.unwrap().success());
+        (outer, root)
+    }
+
+    fn shell(root: &Path, command: &str) {
+        let bin = Path::new(env!("CARGO_BIN_EXE_atask")).parent().unwrap();
+        let out = Command::new("sh")
+            .args(["-c", command])
+            .current_dir(root)
+            .env("HOME", root)
+            .env(
+                "PATH",
+                format!("{}:{}", bin.display(), std::env::var("PATH").unwrap()),
+            )
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "{command}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert!(!root.join("pwned").exists(), "{command}");
+    }
+
+    fn refusal(root: &Path, args: &[&str]) -> String {
+        let out = cli(root, args).output().unwrap();
+        assert!(!out.status.success(), "{args:?}");
+        String::from_utf8(out.stderr).unwrap()
+    }
+
+    fn confirm(root: &Path, id: &str) -> String {
+        let status = ok(root, STATUS);
+        let mut rows = status.as_array().unwrap().iter();
+        let row = rows.find(|r| r["id"] == id).unwrap();
+        let intent = row["intent"].as_str().unwrap();
+        refusal(
+            root,
+            &[
+                "google",
+                "confirm",
+                id,
+                "--intent",
+                intent,
+                "--remote-id",
+                ODD,
+            ],
+        )
+    }
+
+    // The commands a recovery prints, applied branch or release branch.
+    fn commands(text: &str, applied: bool) -> Vec<String> {
+        let all: Vec<String> = text
+            .split('`')
+            .skip(1)
+            .step_by(2)
+            .map(|c| c.replace("<ID of that item>", "evt-found"))
+            .collect();
+        // `google confirm` and the drain after it settle an applied effect.
+        let at = all.iter().position(|c| c.contains(" google confirm "));
+        all.into_iter()
+            .enumerate()
+            .filter(|(i, _)| at.is_some_and(|at| *i == at || *i == at + 1) == applied)
+            .map(|(_, c)| c)
+            .collect()
+    }
+
+    fn table(op: &str) {
+        let stub = Stub::new();
+        let (template, id) = pending(op, &stub);
+        let file = record_path(&id);
+        let retry = ["google", "retry", &id];
+        let confirmable = op.ends_with("insert") || op.ends_with("delete");
+        for (status, attempts) in STATES.iter().flat_map(|s| [(s, 0), (s, 1)]) {
+            let released = if *status == "ready" { 1 } else { 2 };
+            let stuck = |error: &str| {
+                let (outer, root) = copy(template.path());
+                let mut record = get(&root, &file);
+                record["status"] = json!(status);
+                record["attempts"] = json!(attempts);
+                record["lastError"] = json!(error);
+                save(&root, &file, &record);
+                (outer, root)
+            };
+            let run = |root: &Path, commands: &[String], calls: usize, at: &str| {
+                let before = stub.calls().len();
+                for command in commands {
+                    shell(root, command);
+                }
+                assert_eq!(get(root, &file)["status"], "synced", "{at}");
+                assert_eq!(stub.calls().len() - before, calls, "{at}");
+                if op == "calendar delete" {
+                    assert_eq!(get(root, LEDGER)["events"], json!({}), "{at}");
+                }
+            };
+            let clear = |root: &Path| {
+                let mut record = get(root, &file);
+                record.as_object_mut().unwrap().remove("lastError");
+                save(root, &file, &record);
+            };
+            for marker in MARKERS {
+                let at = format!("{op}, {status}, {attempts} attempts, {marker}");
+                let (_outer, root) = stuck(marker);
+                let text = refusal(&root, &retry);
+                if op == "calendar unbound" {
+                    let before = snapshot(&root);
+                    assert!(confirm(&root, &id).contains("no ledger binding"), "{at}");
+                    assert_eq!(snapshot(&root), before, "{at}");
+                    // Q1: a failed write-back whose event one live note links
+                    // is released by the drain its own guidance names.
+                    if *status == "retryNeeded" && marker.starts_with("write_back") {
+                        assert!(text.contains("and run google drain again"), "{at}: {text}");
+                        run(&root, &["atask --workspace . google drain".into()], 1, &at);
+                    } else {
+                        assert!(text.contains("Q1") && !text.contains('`'), "{at}: {text}");
+                    }
+                    continue;
+                }
+                let applied = commands(&text, true);
+                assert_eq!(
+                    applied.len(),
+                    if confirmable { 2 } else { 0 },
+                    "{at}: {text}"
+                );
+                if confirmable {
+                    run(&root, &applied, 0, &at);
+                }
+                let (_outer, root) = stuck(marker);
+                let release = commands(&refusal(&root, &retry), false);
+                assert_eq!(release.len(), released, "{at}: {release:?}");
+                clear(&root);
+                run(&root, &release, 1, &at);
+            }
+            if op == "calendar unbound" {
+                continue;
+            }
+            // Nothing says an unrecognized error had an effect, so it cannot
+            // be confirmed. Its plain-text steps must work as well.
+            let at = format!("{op}, {status}, {attempts} attempts, unrecognized");
+            let (_outer, root) = stuck("something unrecognized");
+            assert!(
+                confirm(&root, &id).contains("not held with an unrecorded"),
+                "{at}"
+            );
+            let steps = [format!("google retry {id}"), "google drain".to_owned()];
+            let steps = &steps[2 - released..];
+            let text = refusal(&root, &retry);
+            let next = format!("clear lastError and run {}. If", steps.join(", then "));
+            assert!(text.contains(&next), "{at}: {text}");
+            clear(&root);
+            let steps: Vec<String> = steps
+                .iter()
+                .map(|s| format!("atask --workspace . {s}"))
+                .collect();
+            run(&root, &steps, 1, &at);
+        }
+    }
+
+    // One test per operation, so they run side by side.
+    macro_rules! tables {
+        ($($name:ident: $op:literal,)*) => {
+            $(#[test]
+            fn $name() {
+                table($op);
+            })*
+        };
+    }
+    tables! {
+        calendar_insert: "calendar insert",
+        calendar_patch: "calendar patch",
+        calendar_delete: "calendar delete",
+        calendar_unbound: "calendar unbound",
+        task_insert: "task insert",
+        task_patch: "task patch",
+        task_complete: "task complete",
+        task_delete: "task delete",
+    }
+}
+
+// A signal can land at any point of a drain, not only while a call runs. A
+// helper waits for the client's end of a pipe to close, so each signal is
+// sent just after the client is gone.
+#[cfg(unix)]
+mod gws_signals {
+    use super::{gws_stub::*, *};
+    use std::os::unix::process::ExitStatusExt;
+
+    // Drains a calendar insert and an unrelated task insert. The first call
+    // runs in `mode`, and `then` runs in sh, with $PID, once its client ends.
+    fn drain(mode: &str, then: &str) -> (Stub, TempDir, std::process::ExitStatus) {
+        let stub = Stub::new();
+        let tmp = live(
+            &json!({"notes":{(ONE):TIMED,(TWO):"---\ntitle: T\n---\n"}}),
+            &stub,
+        );
+        let root = tmp.path();
+        ok(root, PUBLISH);
+        save(
+            root,
+            &record_path("zz-task"),
+            &insert_record(false, "zz-task", TWO),
+        );
+        stub.mode(mode);
+        let fifo = stub.dir.path().join("fifo");
+        assert!(
+            Command::new("mkfifo")
+                .arg(&fifo)
+                .status()
+                .unwrap()
+                .success()
+        );
+        let mut drain = cli(root, DRAIN)
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        let mut helper = Command::new("sh")
+            .args(["-c", &format!("read -r _ < \"$FIFO\"; {then}")])
+            .env("FIFO", &fifo)
+            .env("PID", drain.id().to_string())
+            .spawn()
+            .unwrap();
+        let status = drain.wait().unwrap();
+        helper.kill().unwrap();
+        helper.wait().unwrap();
+        (stub, tmp, status)
+    }
+
+    fn records(root: &Path) -> (Value, Value) {
+        let of = |note| {
+            ok(root, STATUS)
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|r| get(root, &record_path(r["id"].as_str().unwrap())))
+                .find(|r| r["taskPath"] == note)
+                .unwrap()
+        };
+        (of(ONE), of(TWO))
+    }
+
+    #[test]
+    fn interrupt_during_timeout_cleanup_ends_the_drain() {
+        // Without the signal the drain goes on to the second record.
+        let (stub, _tmp, status) = drain("hold", ":");
+        assert!(status.success());
+        assert_eq!(stub.calls().len(), 2);
+
+        let (stub, tmp, status) = drain("hold", "kill -INT $PID");
+        assert_eq!(status.signal(), Some(2), "{status}");
+        assert_eq!(stub.calls().len(), 1, "{:?}", stub.calls());
+        let (first, second) = records(tmp.path());
+        assert!(
+            first["lastError"]
+                .as_str()
+                .unwrap()
+                .starts_with("provider_outcome_unknown:"),
+            "{first}"
+        );
+        assert_eq!(second, insert_record(false, "zz-task", TWO));
+    }
+
+    #[test]
+    fn a_result_that_arrives_with_the_interrupt_is_kept() {
+        // The client stops atask before it prints, so its exit and the
+        // signal are both waiting when atask continues.
+        let (stub, tmp, status) = drain("late", "sleep 0.2; kill -INT $PID; kill -CONT $PID");
+        assert_eq!(status.signal(), Some(2), "{status}");
+        assert_eq!(stub.calls().len(), 1, "{:?}", stub.calls());
+        let (first, second) = records(tmp.path());
+        assert_eq!(first["status"], "synced", "{first}");
+        assert_eq!(first["googleTaskId"], "evt-late");
+        assert_eq!(second, insert_record(false, "zz-task", TWO));
+    }
+}
+
+// The desktop would send a blank list ID as is. atask never redirects it to
+// the default list: the record is held before any call.
+#[cfg(unix)]
+#[test]
+fn gws_blank_task_list_is_held_without_a_call() {
+    use gws_stub::*;
+    let stub = Stub::new();
+    let tmp = live(&json!({"notes":{(ONE):"---\ntitle: T\n---\n"}}), &stub);
+    let root = tmp.path();
+    for list in ["", " ", " resolved"] {
+        let mut record = insert_record(false, "rec", ONE);
+        record["googleTaskListId"] = json!(list);
+        save(root, &record_path("rec"), &record);
+        held(root, "rec", "invalid ready task list");
+    }
+    assert!(stub.calls().is_empty());
 }
