@@ -127,8 +127,7 @@ impl Record {
                 || sim.has_receipt(self.id())
                 || (r["status"] == "prepared" && !self.preparation_conflicts(sim).is_empty());
         }
-        ledger.unbound(r)
-            || (r["op"] == "upsert" && !ws.task_linked(r["googleTaskId"].as_str().unwrap()))
+        ledger.unbound(r) || self.unlinked_task(ws)
     }
 
     fn missing_calendar_note(&self, ws: &Workspace) -> Option<String> {
@@ -196,7 +195,7 @@ impl Record {
     // `google confirm`, bound to the record's intent and every replay guard;
     // otherwise the next step is a fresh call. Every command in backticks runs
     // as printed.
-    fn live_recovery(&self, ledger: &Ledger) -> String {
+    fn live_recovery(&self, ws: &Workspace, ledger: &Ledger) -> String {
         let id = self.id();
         let file = self.path.display();
         // .maru/today/outbox/<id>.json -> workspace root
@@ -206,8 +205,9 @@ impl Record {
             .nth(4)
             .map(|p| p.display().to_string())
             .unwrap_or_else(|| ".".into());
-        let ws = format!("atask --workspace {}", quoted(&root));
         let r = &self.data;
+        let unlinked = self.unlinked_task(ws);
+        let ws = format!("atask --workspace {}", quoted(&root));
         let op = r["op"].as_str().unwrap_or_default();
         let calendar = op.starts_with("calendar");
         let place = if calendar {
@@ -222,9 +222,14 @@ impl Record {
         };
         let release = format!("remove lastError from {file} and run {retry}`{ws} google drain`");
         let step = match (op, self.new_insert()) {
-            _ if !self.new_insert() && ledger.unbound(r) => format!(
-                "Its saved ID has no ledger binding, so retry cannot release it. Keep lastError in {file}. Confirm the item with that ID belongs to {} and reconcile ownership as docs/outbox-recovery.md Q1 describes before any replay",
-                r["taskPath"].as_str().unwrap_or("its note")
+            _ if !self.new_insert() && ledger.unbound(r) => self.unbound_step(),
+            // The desktop saves a new task's ID before it links the note, so
+            // the call may have been the insert that created the item.
+            _ if unlinked => format!(
+                "Its saved googleTaskId is not linked on a live note, so retry cannot release it yet. Look in {place} for the item with that ID. If it exists and matches the record (its fields are in {file}), run `{ws} google confirm {id} --intent {intent} --remote-id {remote}`, then `{ws} google drain` to link it without another call. If it exists but does not match, first put its ID on {note} as googleTaskId. If neither it nor another item for this record exists, first empty googleTaskId in {file}. In both of these cases then {release}",
+                intent = crate::simulation::intent(r),
+                remote = quoted(r["googleTaskId"].as_str().unwrap_or_default()),
+                note = r["taskPath"].as_str().unwrap_or("its note")
             ),
             (_, true) => format!(
                 "Look in {place} for an item created for this record (its fields are in {file}). If one exists and matches the record, run `{ws} google confirm {id} --intent {intent} --remote-id <ID of that item>`, then `{ws} google drain` to link it without another call. If none exists, {release}. Replay inserts it once",
@@ -239,8 +244,33 @@ impl Record {
                 "Replaying this record sends the same fields again to the item with its googleTaskId, so it is safe whether or not the first call was applied. To release it, {release}"
             ),
         };
+        // A client that is still running could apply the call after the check.
+        let first = if r["lastError"]
+            .as_str()
+            .is_some_and(|e| e.contains(crate::provider::STRAY))
+        {
+            "First make sure no gws or node process from that call is still running. "
+        } else {
+            ""
+        };
         format!(
-            "uncertain or interrupted record {id} has no matching receipt, so the gws call may or may not have changed {place}. {step}"
+            "uncertain or interrupted record {id} has no matching receipt, so the gws call may or may not have changed {place}. {first}{step}"
+        )
+    }
+
+    // A saved task ID that no live note carries. Replay is held until the
+    // note is linked or the ID is cleared.
+    fn unlinked_task(&self, ws: &Workspace) -> bool {
+        self.data["op"] == "upsert"
+            && !self.new_insert()
+            && !ws.task_linked(self.data["googleTaskId"].as_str().unwrap())
+    }
+
+    fn unbound_step(&self) -> String {
+        format!(
+            "Its saved ID has no ledger binding, so retry cannot release it. Keep lastError in {}. Confirm the item with that ID belongs to {} and reconcile ownership as docs/outbox-recovery.md Q1 describes before any replay",
+            self.path.display(),
+            self.data["taskPath"].as_str().unwrap_or("its note")
         )
     }
 
@@ -270,6 +300,7 @@ impl Record {
     // an unmarked interruption after the operator has checked the fixture.
     pub fn check_replay(
         &self,
+        ws: &Workspace,
         sim: &Simulation,
         ledger: &Ledger,
         retry: bool,
@@ -310,7 +341,7 @@ impl Record {
         if self.uncertain() {
             if self.effect_unrecorded() {
                 if sim.live() {
-                    bail!("{}", self.live_recovery(ledger));
+                    bail!("{}", self.live_recovery(ws, ledger));
                 }
                 bail!(
                     "uncertain or interrupted record {id} has no matching receipt. Reconcile the original fixture and restore its receipt before running google drain"
@@ -323,8 +354,19 @@ impl Record {
             } else {
                 "google drain".to_owned()
             };
+            if !self.new_insert() && ledger.unbound(r) {
+                bail!(
+                    "record {id} has an unrecognized lastError and an uncertain outcome. Inspect it with google status. {}",
+                    self.unbound_step()
+                );
+            }
+            let link = if self.unlinked_task(ws) {
+                "put its googleTaskId back on the note, "
+            } else {
+                ""
+            };
             bail!(
-                "record {id} has an unrecognized lastError and an uncertain outcome. Inspect it with google status. Verify nothing was sent for this record, then clear lastError and run {next}. If you cannot verify that, keep the record held"
+                "record {id} has an unrecognized lastError and an uncertain outcome. Inspect it with google status. Verify nothing was sent for this record, then {link}clear lastError and run {next}. If you cannot verify that, keep the record held"
             );
         }
         ensure!(
@@ -445,7 +487,7 @@ impl Holds {
                         r["googleTaskId"]
                     )
                 } else {
-                    match record.check_replay(sim, ledger, false) {
+                    match record.check_replay(ws, sim, ledger, false) {
                         Err(error) => error.to_string(),
                         Ok(Some(_)) => format!(
                             "Check the receipt and note at {path:?}, then run google drain to finish binding"
@@ -712,10 +754,15 @@ impl Workspace {
             r["status"] != "synced" && !sim.has_receipt(id),
             "record {id} already has a receipt or is synced. Run google drain"
         );
-        ensure!(
-            record.effect_unrecorded(),
-            "record {id} is not held with an unrecorded provider outcome. Only such a record can be confirmed"
-        );
+        if !record.effect_unrecorded() {
+            let next = match record.check_replay(self, &sim, &ledger, false) {
+                Err(reason) => format!("{reason:#}"),
+                Ok(_) => "Run google drain to send it".into(),
+            };
+            bail!(
+                "record {id} is not held with an unrecorded provider outcome, so it cannot be confirmed. {next}"
+            );
+        }
         ensure!(
             crate::simulation::intent(r) == expected_intent,
             "record {id} changed since its intent was shown. Run google status again and check the provider before confirming"
@@ -748,7 +795,7 @@ impl Workspace {
             .into_iter()
             .find(|r| r.id() == id)
             .context("unknown outbox id. Run google status")?;
-        record.check_replay(&sim, &ledger, true)?;
+        record.check_replay(self, &sim, &ledger, true)?;
         // An explicit retry can release an empty-ID interruption, but
         // cannot erase the evidence of a saved ID awaiting its binding.
         if record.new_insert() && record.data["status"] == "syncing" {
@@ -914,7 +961,7 @@ impl Workspace {
             );
             return Ok(Replay::LinkedPatch(owner));
         }
-        let receipt = record.check_replay(sim, ledger, false)?;
+        let receipt = record.check_replay(self, sim, ledger, false)?;
         self.fixture_note(note)?;
         if record.calendar() {
             ledger.authorize(sim, data, receipt.as_deref())?;
@@ -1003,7 +1050,14 @@ impl Workspace {
                     report.held.insert(id, reason.to_owned());
                     continue;
                 }
-                let (receipt, targets) = match self.preflight(&sim, &ledger, record) {
+                let replay = self.preflight(&sim, &ledger, record);
+                // A signal during an earlier call or its saves ends the run
+                // before this record changes in any way. Every outcome so far
+                // is saved. Dropping `sim` then delivers the signal.
+                if sim.interrupted() {
+                    return Ok(report);
+                }
+                let (receipt, targets) = match replay {
                     Ok(Replay::Discard) => {
                         record.discard_unsent()?;
                         report.discarded.push(id);
@@ -1030,15 +1084,10 @@ impl Workspace {
                 let result = if receipt.is_some() {
                     receipt
                 } else {
-                    // Ctrl-C during an earlier call ends the run here, with
-                    // every outcome saved and nothing further dispatched.
-                    // Dropping `sim` then delivers the signal.
-                    if sim.interrupted() {
-                        return Ok(report);
-                    }
                     // A real client has no atomic receipt. Leave durable
                     // evidence of the attempt first, so a crash during the
                     // call is held as an unknown outcome, never resent.
+                    let unsent = record.data.clone();
                     if sim.live() {
                         record.data["status"] = json!("syncing");
                         record.data["lastError"] = json!(
@@ -1049,6 +1098,13 @@ impl Workspace {
                     }
                     let result = match sim.call(&record.data) {
                         Ok(Called::Done(id)) => Some(id),
+                        // Interrupted before the client started: take the
+                        // marker back, since nothing was sent.
+                        Ok(Called::NotSent) => {
+                            record.data = unsent;
+                            record.save()?;
+                            return Ok(report);
+                        }
                         Ok(Called::Failed { status, error }) => {
                             record.data["status"] = json!(status);
                             record.data["lastError"] = json!(error);

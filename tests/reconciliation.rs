@@ -3297,6 +3297,7 @@ case "$mode" in
       *) printf '{{}}\n' ;;
     esac ;;
   bad) printf '{{"error":{{"code":400,"message":"Invalid argument"}}}}\n' >&2; exit 1 ;;
+  disabled) printf '{{"error":{{"code":403,"errors":[{{"reason":"accessNotConfigured"}}]}}}}\n' >&2; exit 1 ;;
   auth) printf '{{"error":{{"code":401,"message":"token {SECRET} expired"}}}}\n' >&2; exit 1 ;;
   gone) printf '{{"error":{{"code":404,"message":"Not Found"}}}}\n' >&2; exit 1 ;;
   plain404) printf 'HTTP 404\n' >&2; exit 1 ;;
@@ -3316,6 +3317,7 @@ case "$mode" in
   garbled) printf 'not json {SECRET}\n' ;;
   say) cat "$here/say" ;;
   hold) exec 9>"$here/fifo"; sleep 30 ;;
+  behind) exec 9>"$here/fifo"; sleep 30 9>&- >/dev/null & printf '{{"id":"evt-behind"}}\n' ;;
   late) exec 9>"$here/fifo"; kill -STOP $PPID; printf '{{"id":"evt-late"}}\n' ;;
 esac
 "#,
@@ -3424,7 +3426,8 @@ fn gws_failures_map_to_recognized_states_without_leaking_output() {
     use gws_stub::*;
     for (mode, status, error, failed) in [
         ("bad", "retryNeeded", "previous attempt failed", true),
-        ("auth", "authBlocked", "previous attempt failed", true),
+        ("auth", "authBlocked", "provider login expired", true),
+        ("disabled", "retryNeeded", "provider API disabled", true),
         ("gone", "retryNeeded", "provider_rejected_not_found:", false),
         (
             "plain404",
@@ -3453,12 +3456,6 @@ fn gws_failures_map_to_recognized_states_without_leaking_output() {
         ("mixed", "authBlocked", "provider_outcome_unknown:", false),
         (
             "slow",
-            "authBlocked",
-            "provider_outcome_unknown: gws did not finish within 1s",
-            false,
-        ),
-        (
-            "lingering",
             "authBlocked",
             "provider_outcome_unknown: gws did not finish within 1s",
             false,
@@ -3814,9 +3811,11 @@ fn gws_confirm_refuses_records_without_an_unknown_outcome() {
     .output()
     .unwrap();
     assert!(!out.status.success());
+    let error = String::from_utf8_lossy(&out.stderr);
     assert!(
-        String::from_utf8_lossy(&out.stderr)
-            .contains("not held with an unrecorded provider outcome")
+        error.contains("not held with an unrecorded provider outcome")
+            && error.contains("clear lastError and run google retry"),
+        "{error}"
     );
     assert!(!root.join(RECEIPTS).exists());
     let out = cli(root, &["google", "retry", &id]).output().unwrap();
@@ -3899,9 +3898,9 @@ fn gws_interrupt_stops_the_client_group() {
 mod gws_recovery {
     use super::{gws_stub::*, *};
 
-    const ODD: &str = "o'k $(touch pwned); touch pwned";
+    const ODD: &str = "-o'k $(touch pwned); touch pwned";
     const MARKERS: [&str; 3] = [
-        "provider_outcome_unknown: test",
+        "provider_outcome_unknown: test, so a client may still be running",
         "provider_succeeded_local_commit_failed: test",
         "write_back_failed: test",
     ];
@@ -3935,7 +3934,7 @@ mod gws_recovery {
             }
             return (tmp, id);
         }
-        let mut record = insert_record(false, "rec", ONE);
+        let mut record = insert_record(false, "-rec", ONE);
         let links = format!("googleTaskId: {}\ngoogleTaskListId: resolved\n", json!(ODD));
         let note = match op {
             "task insert" => "status: active\n".into(),
@@ -3952,8 +3951,8 @@ mod gws_recovery {
             "task delete" => record["op"] = json!("delete"),
             _ => {}
         }
-        save(root, &record_path("rec"), &record);
-        (tmp, "rec".into())
+        save(root, &record_path("-rec"), &record);
+        (tmp, "-rec".into())
     }
 
     fn copy(template: &Path) -> (TempDir, PathBuf) {
@@ -4029,12 +4028,25 @@ mod gws_recovery {
             .collect()
     }
 
+    // Printed commands name the copy they were printed for.
+    fn release_in(commands: &[String], root: &Path) -> Vec<String> {
+        commands
+            .iter()
+            .map(|c| {
+                let (_, args) = c.split_once(" google ").unwrap();
+                let root = root.display().to_string().replace('\'', r"'\''");
+                format!("atask --workspace '{root}' google {args}")
+            })
+            .collect()
+    }
+
     fn table(op: &str) {
         let stub = Stub::new();
         let (template, id) = pending(op, &stub);
         let file = record_path(&id);
         let retry = ["google", "retry", &id];
-        let confirmable = op.ends_with("insert") || op.ends_with("delete");
+        let unlinked = op == "task unlinked";
+        let confirmable = op.ends_with("insert") || op.ends_with("delete") || unlinked;
         for (status, attempts) in STATES.iter().flat_map(|s| [(s, 0), (s, 1)]) {
             let released = if *status == "ready" { 1 } else { 2 };
             let stuck = |error: &str| {
@@ -4062,10 +4074,20 @@ mod gws_recovery {
                 record.as_object_mut().unwrap().remove("lastError");
                 save(root, &file, &record);
             };
+            let relink = |root: &Path| {
+                let links = format!("title: Initial\ngoogleTaskId: {}", json!(ODD));
+                let note = fs::read_to_string(root.join(ONE)).unwrap();
+                put(root, ONE, &note.replace("title: Initial", &links));
+            };
             for marker in MARKERS {
                 let at = format!("{op}, {status}, {attempts} attempts, {marker}");
                 let (_outer, root) = stuck(marker);
                 let text = refusal(&root, &retry);
+                assert_eq!(
+                    text.contains("First make sure no gws or node process"),
+                    marker.contains("still be running"),
+                    "{at}: {text}"
+                );
                 if op == "calendar unbound" {
                     let before = snapshot(&root);
                     assert!(confirm(&root, &id).contains("no ledger binding"), "{at}");
@@ -4093,24 +4115,48 @@ mod gws_recovery {
                 let release = commands(&refusal(&root, &retry), false);
                 assert_eq!(release.len(), released, "{at}: {release:?}");
                 clear(&root);
+                if unlinked {
+                    assert!(text.contains("first empty googleTaskId"), "{at}: {text}");
+                    let mut record = get(&root, &file);
+                    record["googleTaskId"] = json!("");
+                    save(&root, &file, &record);
+                }
                 run(&root, &release, 1, &at);
-            }
-            if op == "calendar unbound" {
-                continue;
+                if unlinked {
+                    // The other release: the item exists and is not a match.
+                    assert!(text.contains("as googleTaskId"), "{at}: {text}");
+                    let (_outer, root) = stuck(marker);
+                    relink(&root);
+                    clear(&root);
+                    run(&root, &release_in(&release, &root), 1, &at);
+                }
             }
             // Nothing says an unrecognized error had an effect, so it cannot
             // be confirmed. Its plain-text steps must work as well.
             let at = format!("{op}, {status}, {attempts} attempts, unrecognized");
             let (_outer, root) = stuck("something unrecognized");
-            assert!(
-                confirm(&root, &id).contains("not held with an unrecorded"),
-                "{at}"
-            );
+            let refused = confirm(&root, &id);
+            assert!(refused.contains("not held with an unrecorded"), "{at}");
+            if op == "calendar unbound" {
+                for text in [refused, refusal(&root, &retry)] {
+                    assert!(
+                        text.contains("Q1") && !text.contains("clear lastError"),
+                        "{at}: {text}"
+                    );
+                }
+                continue;
+            }
             let steps = [format!("google retry {id}"), "google drain".to_owned()];
             let steps = &steps[2 - released..];
             let text = refusal(&root, &retry);
             let next = format!("clear lastError and run {}. If", steps.join(", then "));
-            assert!(text.contains(&next), "{at}: {text}");
+            for text in [&text, &refused] {
+                assert!(text.contains(&next), "{at}: {text}");
+                assert_eq!(text.contains("back on the note"), unlinked, "{at}: {text}");
+            }
+            if unlinked {
+                relink(&root);
+            }
             clear(&root);
             let steps: Vec<String> = steps
                 .iter()
@@ -4136,6 +4182,7 @@ mod gws_recovery {
         calendar_unbound: "calendar unbound",
         task_insert: "task insert",
         task_patch: "task patch",
+        task_unlinked: "task unlinked",
         task_complete: "task complete",
         task_delete: "task delete",
     }
@@ -4152,6 +4199,14 @@ mod gws_signals {
     // Drains a calendar insert and an unrelated task insert. The first call
     // runs in `mode`, and `then` runs in sh, with $PID, once its client ends.
     fn drain(mode: &str, then: &str) -> (Stub, TempDir, std::process::ExitStatus) {
+        drain_with(mode, then, &insert_record(false, "zz-task", TWO))
+    }
+
+    fn drain_with(
+        mode: &str,
+        then: &str,
+        second: &Value,
+    ) -> (Stub, TempDir, std::process::ExitStatus) {
         let stub = Stub::new();
         let tmp = live(
             &json!({"notes":{(ONE):TIMED,(TWO):"---\ntitle: T\n---\n"}}),
@@ -4159,11 +4214,12 @@ mod gws_signals {
         );
         let root = tmp.path();
         ok(root, PUBLISH);
-        save(
-            root,
-            &record_path("zz-task"),
-            &insert_record(false, "zz-task", TWO),
-        );
+        save(root, &record_path("zz-task"), second);
+        if second["googleTaskId"] != "" {
+            let note =
+                "---\ntitle: T\nstatus: active\ngoogleTaskId: t\ngoogleTaskListId: list\n---\n";
+            put(root, TWO, note);
+        }
         stub.mode(mode);
         let fifo = stub.dir.path().join("fifo");
         assert!(
@@ -4222,6 +4278,65 @@ mod gws_signals {
             "{first}"
         );
         assert_eq!(second, insert_record(false, "zz-task", TWO));
+    }
+
+    #[test]
+    fn interrupt_keeps_a_record_that_would_be_discarded() {
+        let mut second = task_delete("zz-task", "t");
+        second["op"] = json!("complete");
+        second["status"] = json!("prepared");
+        second["taskPath"] = json!(TWO);
+        let file = record_path("zz-task");
+        // The note is still active, so an undisturbed drain discards it.
+        let (_stub, tmp, status) = drain_with("hold", ":", &second);
+        assert!(status.success());
+        assert!(!tmp.path().join(&file).exists());
+
+        let (_stub, tmp, status) = drain_with("hold", "kill -INT $PID", &second);
+        assert_eq!(status.signal(), Some(2), "{status}");
+        assert_eq!(get(tmp.path(), &file), second);
+    }
+
+    #[test]
+    fn a_result_survives_a_process_the_client_left_behind() {
+        // The client exits with an ID, but its child keeps stderr open until
+        // the signal or the timeout ends the call.
+        for (then, signal) in [("kill -INT $PID", Some(2)), (":", None)] {
+            let (_stub, tmp, status) = drain("behind", then);
+            assert_eq!(status.signal(), signal, "{status}");
+            let (first, _) = records(tmp.path());
+            assert_eq!(first["status"], "synced", "{first}");
+            assert_eq!(first["googleTaskId"], "evt-behind");
+        }
+    }
+
+    #[test]
+    fn a_patch_without_its_id_stays_unknown_after_a_timeout() {
+        let stub = Stub::new();
+        let tmp = live(&json!({"notes":{(ONE):TIMED}}), &stub);
+        let root = tmp.path();
+        ok(root, PUBLISH);
+        ok(root, DRAIN);
+        put(
+            root,
+            ONE,
+            &fs::read_to_string(root.join(ONE))
+                .unwrap()
+                .replace("Initial", "Edited"),
+        );
+        ok(root, PUBLISH);
+        let id = pending_for(root, ONE)["id"].as_str().unwrap().to_owned();
+        // This client exits with success and names another event.
+        stub.mode("lingering");
+        ok(root, DRAIN);
+        let record = get(root, &record_path(&id));
+        assert!(
+            record["lastError"]
+                .as_str()
+                .unwrap()
+                .starts_with("provider_outcome_unknown: gws did not finish within 1s"),
+            "{record}"
+        );
     }
 
     #[test]

@@ -16,6 +16,7 @@ use std::{
     io::Read,
     path::PathBuf,
     process::{Command, Stdio},
+    sync::{Arc, Mutex},
     thread,
     time::{Duration, Instant},
 };
@@ -35,6 +36,8 @@ pub(crate) enum Called {
     /// explicit `google retry` may release. A `provider_outcome_unknown:`
     /// error keeps the record held until a person reconciles it.
     Failed { status: &'static str, error: String },
+    /// A signal arrived before the client was started. Nothing was sent.
+    NotSent,
 }
 
 /// Recognized lastError values a gws call can leave (outbox.rs `uncertain`
@@ -42,8 +45,9 @@ pub(crate) enum Called {
 ///
 /// - `NO_EFFECT`: the request was rejected before any change. A person fixes
 ///   the cause, then `google retry ID` releases it.
-/// - `RATE_LIMITED`: a rate or quota limit refused the request. Nothing was
-///   applied; `google retry ID` later releases it.
+/// - `RATE_LIMITED`, `API_DISABLED`, `SIGN_IN`, `NOT_STARTED`: the same, for a
+///   cause with its own remedy. Nothing was applied; `google retry ID` later
+///   releases it.
 ///
 /// Deliberately unrecognized, so the record stays held for a person:
 /// `provider_outcome_unknown:`, `NOT_FOUND` and `PERMISSION_DENIED`.
@@ -51,10 +55,20 @@ pub(crate) const NO_EFFECT: &str = "previous attempt failed";
 pub(crate) const RATE_LIMITED: &str =
     "provider rate limited. Nothing was applied. Wait, then run google retry with this id";
 
+const API_DISABLED: &str = "provider API disabled. Nothing was applied. Enable the Google Calendar or Tasks API for the gws project, wait a few minutes, then run google retry with this id";
+const SIGN_IN: &str = "provider login expired. Nothing was applied. Sign in to gws again, then run google retry with this id";
+const NOT_STARTED: &str = "gws could not be started. Nothing was applied. Check task_management.gws_binary, then run google retry with this id";
+
 /// Whether a lastError value is a recognized no-effect failure.
 pub(crate) fn no_effect(error: &str) -> bool {
-    matches!(error, NO_EFFECT | RATE_LIMITED)
+    matches!(
+        error,
+        NO_EFFECT | RATE_LIMITED | API_DISABLED | SIGN_IN | NOT_STARTED
+    )
 }
+/// In an unknown outcome: the client was not confirmed stopped, so recovery
+/// starts by checking for it.
+pub(crate) const STRAY: &str = "a client may still be running";
 const UNKNOWN: &str = "provider_outcome_unknown:";
 /// Not recognized on purpose: retrying cannot fix a missing permission.
 const PERMISSION_DENIED: &str = "provider_permission_denied: the signed-in account may not change this event or calendar. Ask the calendar owner for edit access (\"Make changes to events\"), or for an event you do not organize, change it from the organizer's account. Then reconcile the record";
@@ -159,23 +173,36 @@ impl Gws {
         // record already holds the unknown outcome on disk.
         #[cfg(unix)]
         self.guard.get_or_insert_with(interrupt::Guard::install);
+        // The signal may have arrived while the caller saved its marker.
+        if self.interrupted() {
+            return Called::NotSent;
+        }
         let outcome = self.run(&args(record));
         let called = match outcome {
             Run::Spawn => Called::Failed {
                 status: "retryNeeded",
-                error: NO_EFFECT.into(),
+                error: NOT_STARTED.into(),
             },
-            Run::Timeout { stopped: true } if self.interrupted() => {
-                unknown("gws was interrupted and it and its child processes were stopped".into())
+            Run::Timeout { stopped, stdout } => {
+                let cause = if self.interrupted() {
+                    "gws was interrupted".to_owned()
+                } else {
+                    format!("gws did not finish within {}s", self.timeout.as_secs())
+                };
+                // The client succeeded and named the item, but a process it
+                // left behind kept a pipe open. That ID proves the effect; a
+                // bare success does not, since the call may have still been
+                // running in the process that was stopped.
+                match created_id(&stdout) {
+                    Some(id) if existing.is_empty() || id == existing => Called::Done(id),
+                    _ if stopped => unknown(format!(
+                        "{cause} and it and its child processes were stopped"
+                    )),
+                    _ => unknown(format!(
+                        "{cause} and stopping its child processes could not be confirmed, so {STRAY}. Check for gws or node processes before any recovery"
+                    )),
+                }
             }
-            Run::Timeout { stopped: true } => unknown(format!(
-                "gws did not finish within {}s and it and its child processes were stopped",
-                self.timeout.as_secs()
-            )),
-            Run::Timeout { stopped: false } => unknown(format!(
-                "gws did not finish within {}s and stopping its child processes could not be confirmed, so a client may still be running. Check for gws or node processes before any recovery",
-                self.timeout.as_secs()
-            )),
             Run::Exit {
                 code: Some(0),
                 stdout,
@@ -248,7 +275,7 @@ impl Gws {
             }
         };
         // Drain both pipes so a chatty client cannot block on a full pipe.
-        let mut readers = [
+        let readers = [
             child.stdout.take().map(drain),
             child.stderr.take().map(drain),
         ];
@@ -273,13 +300,14 @@ impl Gws {
                     #[cfg(windows)]
                     &job,
                 ),
+                stdout: Vec::new(),
             };
         };
         // A descendant can keep a pipe open after gws exits. The same
         // deadline bounds collecting its output, plus a moment to read what
         // the finished client already wrote.
         let mut last = None;
-        while readers.iter().flatten().any(|h| !h.is_finished()) {
+        while readers.iter().flatten().any(|(h, _)| !h.is_finished()) {
             let now = Instant::now();
             if (now >= deadline || self.interrupted())
                 && now >= *last.get_or_insert(now + Duration::from_millis(500))
@@ -290,64 +318,44 @@ impl Gws {
                         #[cfg(windows)]
                         &job,
                     ),
+                    stdout: if status.success() {
+                        seen(&readers[0])
+                    } else {
+                        Vec::new()
+                    },
                 };
             }
             thread::sleep(Duration::from_millis(20));
         }
-        let [stdout, stderr] = readers.each_mut().map(|reader| {
-            reader
-                .take()
-                .and_then(|handle| handle.join().ok())
-                .unwrap_or_default()
-        });
         Run::Exit {
             code: status.code(),
-            stdout,
-            stderr,
+            stdout: seen(&readers[0]),
+            stderr: seen(&readers[1]),
         }
     }
 }
 
 /// Stop the client and everything it started, and report whether that is
-/// confirmed. Unix signals the process group created at spawn through the
-/// absolute `/bin/kill` (no PATH lookup), waits a bounded time for it and
-/// checks that the group is gone. Windows terminates the job object.
+/// confirmed. Unix signals the process group created at spawn and checks
+/// that it is gone. Windows terminates the job object.
 fn kill_tree(child: &mut std::process::Child, #[cfg(windows)] job: &Option<job::Job>) -> bool {
     #[cfg(unix)]
     let stopped = {
-        let group = format!("-{}", child.id());
-        let signal = |args: &[&str]| {
-            let Ok(mut helper) = Command::new("/bin/kill")
-                .args(args)
-                .stdin(Stdio::null())
-                .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .spawn()
-            else {
-                return None;
-            };
-            let status = wait_bounded(&mut helper);
-            if status.is_none() {
-                let _ = helper.kill();
-                let _ = wait_bounded(&mut helper);
-            }
-            status.map(|s| s.success())
-        };
-        let sent = signal(&["-KILL", "--", &group]) == Some(true);
+        let group = -(child.id() as libc::pid_t);
+        // SAFETY: plain signal delivery to the group this call created.
+        let signal = |number| unsafe { libc::kill(group, number) } == 0;
+        let sent = signal(libc::SIGKILL)
+            || std::io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH);
         let _ = child.kill();
         let reaped = reap(child);
-        // `kill -0` on the group fails once no member is left.
+        // Signal 0 to the group fails once no member is left.
         let deadline = Instant::now() + Duration::from_secs(2);
-        sent && reaped
-            && loop {
-                match signal(&["-0", "--", &group]) {
-                    Some(false) => break true,
-                    Some(true) if Instant::now() < deadline => {
-                        thread::sleep(Duration::from_millis(20))
-                    }
-                    _ => break false,
-                }
-            }
+        let mut left = signal(0);
+        while left && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(20));
+            left = signal(0);
+        }
+        sent && reaped && !left
     };
     #[cfg(windows)]
     let stopped = {
@@ -545,8 +553,10 @@ mod job {
 
 enum Run {
     Spawn,
+    /// `stdout` is what a client that exited with success had printed.
     Timeout {
         stopped: bool,
+        stdout: Vec<u8>,
     },
     Exit {
         code: Option<i32>,
@@ -555,12 +565,30 @@ enum Run {
     },
 }
 
-fn drain(mut pipe: impl Read + Send + 'static) -> thread::JoinHandle<Vec<u8>> {
-    thread::spawn(move || {
-        let mut buf = Vec::new();
-        let _ = pipe.read_to_end(&mut buf);
-        buf
-    })
+type Reader = (thread::JoinHandle<()>, Arc<Mutex<Vec<u8>>>);
+
+/// Collect a pipe where it can be read before the pipe closes.
+fn drain(mut pipe: impl Read + Send + 'static) -> Reader {
+    let out = Arc::new(Mutex::new(Vec::new()));
+    let sink = Arc::clone(&out);
+    let handle = thread::spawn(move || {
+        let mut chunk = [0; 8192];
+        loop {
+            match pipe.read(&mut chunk) {
+                Ok(n) if n > 0 => sink.lock().unwrap().extend_from_slice(&chunk[..n]),
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+                _ => break,
+            }
+        }
+    });
+    (handle, out)
+}
+
+fn seen(reader: &Option<Reader>) -> Vec<u8> {
+    reader
+        .as_ref()
+        .map(|(_, out)| out.lock().unwrap().clone())
+        .unwrap_or_default()
 }
 
 fn unknown(detail: String) -> Called {
@@ -610,6 +638,12 @@ fn classify(code: Option<i32>, streams: &[&[u8]], calendar: bool) -> Called {
         status,
         error: error.into(),
     };
+    // A result beside a failure contradicts it.
+    if streams.iter().any(|out| created_id(out).is_some()) {
+        return unknown(format!(
+            "gws printed a result ID and exited with status {exit}"
+        ));
+    }
     let Some(error) = errors.first() else {
         // Plain-text 404s are held either way. Name the likelier cause, as
         // the desktop's is_terminal_error does.
@@ -623,6 +657,19 @@ fn classify(code: Option<i32>, streams: &[&[u8]], calendar: bool) -> Called {
             unknown(format!("gws exited with status {exit}"))
         };
     };
+    // Several errors that disagree prove no single rejection.
+    let verdict = rejection(error, calendar);
+    match verdict {
+        Some((status, text)) if errors.iter().all(|e| rejection(e, calendar) == verdict) => {
+            failed(status, text)
+        }
+        _ => unknown(format!("gws exited with status {exit}")),
+    }
+}
+
+/// The status and lastError one structured error stands for, or None when it
+/// does not say that the request was refused.
+fn rejection(error: &Value, calendar: bool) -> Option<(&'static str, &'static str)> {
     let nested = error["errors"].as_array().into_iter().flatten();
     let reasons: Vec<&str> = std::iter::once(error)
         .chain(nested)
@@ -630,8 +677,8 @@ fn classify(code: Option<i32>, streams: &[&[u8]], calendar: bool) -> Called {
         .collect();
     let reason = |names: &[&str]| reasons.iter().any(|r| names.contains(r));
     let message = error["message"].as_str().unwrap_or_default().to_lowercase();
-    match code(error) {
-        429 => failed("retryNeeded", RATE_LIMITED),
+    Some(match error["code"].as_u64()? {
+        429 => ("retryNeeded", RATE_LIMITED),
         403 if reason(&[
             "rateLimitExceeded",
             "userRateLimitExceeded",
@@ -639,24 +686,24 @@ fn classify(code: Option<i32>, streams: &[&[u8]], calendar: bool) -> Called {
             "dailyLimitExceeded",
         ]) =>
         {
-            failed("retryNeeded", RATE_LIMITED)
+            ("retryNeeded", RATE_LIMITED)
         }
         // A disabled API is a 403 that signing in cannot fix.
-        403 if reason(&["accessNotConfigured"]) => failed("retryNeeded", NO_EFFECT),
+        403 if reason(&["accessNotConfigured"]) => ("retryNeeded", API_DISABLED),
         // Any other 403 is a permission the login or the account lacks.
-        403 if !calendar => failed("retryNeeded", TASKS_PERMISSION_DENIED),
+        403 if !calendar => ("retryNeeded", TASKS_PERMISSION_DENIED),
         403 if reason(&["insufficientPermissions", "ACCESS_TOKEN_SCOPE_INSUFFICIENT"])
             || message.contains("insufficient authentication scopes") =>
         {
-            failed("retryNeeded", CALENDAR_SCOPE_DENIED)
+            ("retryNeeded", CALENDAR_SCOPE_DENIED)
         }
-        403 => failed("retryNeeded", PERMISSION_DENIED),
-        401 => failed("authBlocked", NO_EFFECT),
-        404 | 410 => failed("retryNeeded", NOT_FOUND),
-        400 if message.contains("invalid_grant") => failed("authBlocked", NO_EFFECT),
-        400 => failed("retryNeeded", NO_EFFECT),
-        _ => unknown(format!("gws exited with status {exit}")),
-    }
+        403 => ("retryNeeded", PERMISSION_DENIED),
+        401 => ("authBlocked", SIGN_IN),
+        404 | 410 => ("retryNeeded", NOT_FOUND),
+        400 if message.contains("invalid_grant") => ("authBlocked", SIGN_IN),
+        400 => ("retryNeeded", NO_EFFECT),
+        _ => return None,
+    })
 }
 
 fn created_id(out: &[u8]) -> Option<String> {
@@ -793,7 +840,7 @@ mod tests {
                 r#"{ "error" : { "code" : 401, "reason" : "authError" } }"#,
                 "error: expired",
                 "authBlocked",
-                NO_EFFECT,
+                SIGN_IN,
             ),
             (
                 true,
@@ -807,7 +854,44 @@ mod tests {
                 "",
                 r#"{"error":{"code":403,"reason":"accessNotConfigured"}}"#,
                 "retryNeeded",
-                NO_EFFECT,
+                API_DISABLED,
+            ),
+            (
+                true,
+                "",
+                r#"{"error":{"code":400,"message":"invalid_grant"}}"#,
+                "authBlocked",
+                SIGN_IN,
+            ),
+            // The same rejection on both streams is still one rejection.
+            (
+                true,
+                r#"{"error":{"code":429}}"#,
+                r#"{"error":{"code":429}}"#,
+                "retryNeeded",
+                RATE_LIMITED,
+            ),
+            // Results that contradict each other prove nothing, in any order.
+            (
+                true,
+                r#"{"error":{"code":429}}"#,
+                r#"{"error":{"code":409}}"#,
+                "authBlocked",
+                UNKNOWN,
+            ),
+            (
+                true,
+                r#"{"error":{"code":409}}"#,
+                r#"{"error":{"code":429}}"#,
+                "authBlocked",
+                UNKNOWN,
+            ),
+            (
+                true,
+                r#"{"id":"evt"}"#,
+                r#"{"error":{"code":429}}"#,
+                "authBlocked",
+                UNKNOWN,
             ),
             (
                 true,
@@ -893,5 +977,41 @@ mod tests {
         }
         let killed = classify(None, &[br#"{"error":{"code":400}}"#], true);
         assert!(matches!(killed, Called::Failed { error, .. } if error.starts_with(UNKNOWN)));
+    }
+
+    // The signal state belongs to the process, so this test runs in its own.
+    #[cfg(unix)]
+    #[test]
+    fn a_call_after_an_interrupt_is_never_started() {
+        const CHILD: &str = "ATASK_TEST_INTERRUPTED_CALL";
+        if std::env::var_os(CHILD).is_none() {
+            let status = Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "provider::tests::a_call_after_an_interrupt_is_never_started",
+                ])
+                .env(CHILD, "1")
+                .status()
+                .unwrap();
+            assert!(status.success(), "{status}");
+            return;
+        }
+        // Starting this client would report NOT_STARTED instead.
+        let mut gws = Gws {
+            bin: "/nonexistent/gws".into(),
+            timeout: Duration::from_secs(1),
+            file: PathBuf::new(),
+            receipts: BTreeMap::new(),
+            guard: Some(interrupt::Guard::install()),
+        };
+        let record = json!({"id":"a","op":"delete","googleTaskId":"t"});
+        let before = gws.call(&record, String::new());
+        // SAFETY: a signal to this thread, caught by the guard above.
+        unsafe { libc::raise(libc::SIGTERM) };
+        let after = gws.call(&record, String::new());
+        // Dropping it would deliver the signal and hide the result.
+        std::mem::forget(gws);
+        assert!(matches!(before, Called::Failed { error, .. } if error == NOT_STARTED));
+        assert_eq!(after, Called::NotSent);
     }
 }

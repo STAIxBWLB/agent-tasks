@@ -659,7 +659,7 @@ fn plan_sync(
                         .insert(record.id().into(), format!("{error:#}"));
                 }
             }
-        } else if let Err(error) = record.check_replay(sim, ledger, false) {
+        } else if let Err(error) = record.check_replay(ws, sim, ledger, false) {
             holds
                 .reasons
                 .entry(record.id().into())
