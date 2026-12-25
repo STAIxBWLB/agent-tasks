@@ -2967,7 +2967,7 @@ fn recovery_case(row: [&str; 11]) {
             }
             if matches!(case, "S04" | "S31") {
                 assert!(
-                    reason.contains("Confirm the event")
+                    reason.contains("confirm the event")
                         && reason.contains("link it")
                         && reason.contains("Only clear the record's ID if the event does not belong to that note, because replay then creates a new event")
                         && !reason.contains("write_back_failed:")
@@ -3399,6 +3399,8 @@ case "$mode" in
   garbled) printf 'not json {SECRET}\n' ;;
   say) cat "$here/say" ;;
   behind) sleep 30 >/dev/null & printf '{{"id":"evt-behind"}}\n' ;;
+  other) printf '{{"id":"evt-other"}}\n' ;;
+  othersoon) (sleep 1.2) & printf '{{"id":"evt-other"}}\n' ;;
   torn) (sleep 5) & printf '{{"id":"evt-torn"}}\n'; printf '{{"error":{{"code":500}}}}\n' >&2 ;;
   tornsoon) (sleep 1.2) & printf '{{"id":"evt-torn"}}\n'; printf '{{"error":{{"code":500}}}}\n' >&2 ;;
   tornnow) printf '{{"id":"evt-torn"}}\n'; printf '{{"error":{{"code":500}}}}\n' >&2 ;;
@@ -3529,13 +3531,13 @@ fn gws_failures_map_to_recognized_states_without_leaking_output() {
         ("quota", "retryNeeded", "provider rate limited", true),
         (
             "organizer",
-            "retryNeeded",
+            "authBlocked",
             "provider_permission_denied:",
             false,
         ),
         (
             "denied",
-            "retryNeeded",
+            "authBlocked",
             "provider_permission_denied:",
             false,
         ),
@@ -4021,47 +4023,35 @@ fn gws_error_beside_an_id_stays_unknown() {
         assert!(held.starts_with(reason), "{mode}: {report}");
         assert!(get(root, RECEIPTS)["receipts"][&id].is_null(), "{mode}");
     }
-    // A saved ID does not make the same output a success.
-    let stub = Stub::new();
-    let tmp = live(&json!({"notes":{(ONE):TIMED}}), &stub);
-    let root = tmp.path();
-    ok(root, PUBLISH);
-    ok(root, DRAIN);
-    let note = fs::read_to_string(root.join(ONE)).unwrap();
-    put(root, ONE, &note.replace("Initial", "Edited"));
-    ok(root, PUBLISH);
-    let id = pending_for(root, ONE)["id"].as_str().unwrap().to_owned();
-    stub.mode("tornnow");
-    let report = run(root, DRAIN);
-    let held = report["held"][&id].as_str().unwrap();
-    assert!(held.starts_with(EXITED), "{report}");
-    assert!(get(root, RECEIPTS)["receipts"][&id].is_null());
-}
-
-#[cfg(unix)]
-#[test]
-fn gws_patch_without_its_id_stays_unknown_after_a_timeout() {
-    use gws_stub::*;
-    let stub = Stub::new();
-    let tmp = live(&json!({"notes":{(ONE):TIMED}}), &stub);
-    let root = tmp.path();
-    ok(root, PUBLISH);
-    ok(root, DRAIN);
-    let note = fs::read_to_string(root.join(ONE)).unwrap();
-    put(root, ONE, &note.replace("Initial", "Edited"));
-    ok(root, PUBLISH);
-    let id = pending_for(root, ONE)["id"].as_str().unwrap().to_owned();
-    // This client exits with success and names another event.
-    stub.mode("lingering");
-    run(root, DRAIN);
-    let record = get(root, &record_path(&id));
-    assert!(
-        record["lastError"]
-            .as_str()
-            .unwrap()
-            .starts_with("provider_outcome_unknown: gws did not finish within 1s"),
-        "{record}"
-    );
+    // A saved ID does not make the same output, or another item's ID, a
+    // success. The client may exit at once or leave the pipe open past the
+    // timeout.
+    const OTHER: &str =
+        "provider_outcome_unknown: gws succeeded but named another item than the saved ID";
+    for (mode, reason) in [
+        ("tornnow", EXITED),
+        ("other", OTHER),
+        ("othersoon", OTHER),
+        (
+            "lingering",
+            "provider_outcome_unknown: gws did not finish within 1s",
+        ),
+    ] {
+        let stub = Stub::new();
+        let tmp = live(&json!({"notes":{(ONE):TIMED}}), &stub);
+        let root = tmp.path();
+        ok(root, PUBLISH);
+        ok(root, DRAIN);
+        let note = fs::read_to_string(root.join(ONE)).unwrap();
+        put(root, ONE, &note.replace("Initial", "Edited"));
+        ok(root, PUBLISH);
+        let id = pending_for(root, ONE)["id"].as_str().unwrap().to_owned();
+        stub.mode(mode);
+        let report = run(root, DRAIN);
+        let held = report["held"][&id].as_str().unwrap();
+        assert!(held.starts_with(reason), "{mode}: {report}");
+        assert!(get(root, RECEIPTS)["receipts"][&id].is_null(), "{mode}");
+    }
 }
 
 // Issue #19: every held live record prints the same recovery. One table runs
@@ -4472,6 +4462,10 @@ mod gws_recovery {
             let text = refusal(root, &["google", "retry", "--", &id]);
             for text in [report["held"][&id].as_str().unwrap(), &text] {
                 assert!(
+                    linked || text.contains("carries another calendarEventId, stop"),
+                    "{text}"
+                );
+                assert!(
                     text.contains("no gws or node process from that call is still running")
                         && text.contains("google confirm --intent")
                         && text.contains("docs/live-run.md"),
@@ -4482,25 +4476,117 @@ mod gws_recovery {
         }
     }
 
-    // `--remote-id -- ID` would otherwise save the separator as the ID.
+    // `--remote-id -- ID` would otherwise save the separator as the ID, even
+    // for a malformed record that already holds it.
     #[test]
     fn a_separator_is_not_a_remote_id() {
-        let stub = Stub::new();
-        let (tmp, id) = pending("calendar insert", &stub);
-        let root = tmp.path();
-        let mut record = get(root, &record_path(&id));
-        record["status"] = json!("authBlocked");
-        record["attempts"] = json!(1);
-        record["lastError"] = json!(MARKERS[0]);
-        save(root, &record_path(&id), &record);
-        let before = snapshot(root);
-        let command = format!(
-            "atask --workspace . google confirm --intent {} --remote-id -- {id}",
-            intent(root)
-        );
-        let error = shell(root, &command, "").unwrap_err();
-        assert!(error.contains("remote ID for"), "{error}");
-        assert_eq!(snapshot(root), before);
+        for op in ["calendar insert", "task delete"] {
+            let stub = Stub::new();
+            let (tmp, id) = pending(op, &stub);
+            let root = tmp.path();
+            let mut record = get(root, &record_path(&id));
+            record["status"] = json!("authBlocked");
+            record["attempts"] = json!(1);
+            record["lastError"] = json!(MARKERS[0]);
+            if op == "task delete" {
+                record["googleTaskId"] = json!("--");
+            }
+            save(root, &record_path(&id), &record);
+            let before = snapshot(root);
+            let error = if op == "task delete" {
+                confirm(root, &id, "--").unwrap_err()
+            } else {
+                let command = format!(
+                    "atask --workspace . google confirm --intent {} --remote-id -- {id}",
+                    intent(root)
+                );
+                shell(root, &command, "").unwrap_err()
+            };
+            assert!(error.contains("remote ID for"), "{op}: {error}");
+            assert_eq!(snapshot(root), before, "{op}");
+        }
+    }
+
+    // A missing list and `@default` name the same list for a transition, in
+    // confirmation and in replay. A named list stays distinct from both.
+    #[test]
+    fn a_missing_list_is_the_default_list() {
+        let list = |value: Option<&str>| match value {
+            Some(v) => format!("googleTaskListId: '{v}'\n"),
+            None => String::new(),
+        };
+        for (recorded, noted) in [
+            (None, Some("@default")),
+            (Some("@default"), None),
+            (None, None),
+        ] {
+            let stub = Stub::new();
+            let (template, id) = pending("task complete", &stub);
+            let note = |value| {
+                format!(
+                    "---\ntitle: Initial\nstatus: done\ngoogleTaskId: {}\n{}---\n",
+                    json!(ODD),
+                    list(value)
+                )
+            };
+            let prepare = |error: Option<&str>| {
+                let (outer, root) = copy(template.path());
+                put(&root, ONE, &note(noted));
+                let mut record = get(&root, &record_path(&id));
+                record["status"] = json!(if error.is_some() {
+                    "authBlocked"
+                } else {
+                    "ready"
+                });
+                let fields = record.as_object_mut().unwrap();
+                fields.remove("googleTaskListId");
+                fields.remove("lastError");
+                if let Some(v) = recorded {
+                    record["googleTaskListId"] = json!(v);
+                }
+                if let Some(error) = error {
+                    record["attempts"] = json!(1);
+                    record["lastError"] = json!(error);
+                }
+                save(&root, &record_path(&id), &record);
+                (outer, root)
+            };
+            let at = format!("{recorded:?}, {noted:?}");
+            // One note settles the confirmation, and one replays the call.
+            let (_outer, root) = prepare(Some(MARKERS[0]));
+            confirm(&root, &id, ODD).unwrap_or_else(|e| panic!("{at}: {e}"));
+            assert_eq!(ok(&root, DRAIN)["synced"], json!([id]), "{at}");
+            assert_eq!(stub.calls().len(), 0, "{at}");
+            let (_outer, root) = prepare(None);
+            assert_eq!(ok(&root, DRAIN)["synced"], json!([id]), "{at}");
+            assert_eq!(stub.calls().len(), 1, "{at}");
+
+            // A second note under either spelling is ambiguous. One on a
+            // named list is another task.
+            for (second, clash) in [
+                (None, true),
+                (Some("@default"), true),
+                (Some("named"), false),
+            ] {
+                let at = format!("{at}, second {second:?}");
+                let (_outer, root) = prepare(Some(MARKERS[0]));
+                put(&root, TWO, &note(second));
+                let confirmed = confirm(&root, &id, ODD);
+                assert_eq!(confirmed.is_err(), clash, "{at}: {confirmed:?}");
+                if let Err(error) = confirmed {
+                    assert!(error.contains("2 notes carry"), "{at}: {error}");
+                }
+                let (_outer, root) = prepare(None);
+                put(&root, TWO, &note(second));
+                let before = stub.calls().len();
+                if clash {
+                    held(&root, &id, "ambiguous task");
+                } else {
+                    assert_eq!(ok(&root, DRAIN)["synced"], json!([id]), "{at}");
+                }
+                assert_eq!(stub.calls().len() - before, usize::from(!clash), "{at}");
+            }
+        }
     }
 
     // One test per operation, so they run side by side.

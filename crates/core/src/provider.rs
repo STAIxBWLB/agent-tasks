@@ -194,16 +194,14 @@ impl Gws {
                 code: Some(0),
                 stdout,
                 ..
-            } => {
-                if existing.is_empty() {
-                    match created_id(&stdout) {
-                        Some(id) => Called::Done(id),
-                        None => unknown("gws succeeded without a readable result ID".into()),
-                    }
-                } else {
-                    Called::Done(existing)
+            } => match created_id(&stdout) {
+                Some(id) if existing.is_empty() || id == existing => Called::Done(id),
+                Some(_) => unknown("gws succeeded but named another item than the saved ID".into()),
+                None if existing.is_empty() => {
+                    unknown("gws succeeded without a readable result ID".into())
                 }
-            }
+                None => Called::Done(existing),
+            },
             Run::Exit {
                 code,
                 stdout,
@@ -617,14 +615,16 @@ fn rejection(error: &Value, calendar: bool) -> Option<(&'static str, &'static st
         }
         // A disabled API is a 403 that signing in cannot fix.
         403 if reason(&["accessNotConfigured"]) => ("retryNeeded", API_DISABLED),
-        // Any other 403 is a permission the login or the account lacks.
-        403 if !calendar => ("retryNeeded", TASKS_PERMISSION_DENIED),
+        // Any other 403 is a permission the login or the account lacks. The
+        // desktop resends a retryNeeded record on its own, so this waits in
+        // authBlocked, which both writers hold.
+        403 if !calendar => ("authBlocked", TASKS_PERMISSION_DENIED),
         403 if reason(&["insufficientPermissions", "ACCESS_TOKEN_SCOPE_INSUFFICIENT"])
             || message.contains("insufficient authentication scopes") =>
         {
-            ("retryNeeded", CALENDAR_SCOPE_DENIED)
+            ("authBlocked", CALENDAR_SCOPE_DENIED)
         }
-        403 => ("retryNeeded", PERMISSION_DENIED),
+        403 => ("authBlocked", PERMISSION_DENIED),
         401 => ("authBlocked", SIGN_IN),
         404 | 410 => ("retryNeeded", NOT_FOUND),
         400 if message.contains("invalid_grant") => ("authBlocked", SIGN_IN),
@@ -876,28 +876,28 @@ mod tests {
                 true,
                 "",
                 r#"{"error":{"code":403,"reason":"insufficientPermissions"}}"#,
-                "retryNeeded",
+                "authBlocked",
                 CALENDAR_SCOPE_DENIED,
             ),
             (
                 true,
                 "",
                 r#"{"error":{"code":403,"message":"Request had insufficient authentication scopes."}}"#,
-                "retryNeeded",
+                "authBlocked",
                 CALENDAR_SCOPE_DENIED,
             ),
             (
                 false,
                 "",
                 r#"{"error":{"code":403,"reason":"insufficientPermissions"}}"#,
-                "retryNeeded",
+                "authBlocked",
                 TASKS_PERMISSION_DENIED,
             ),
             (
                 true,
                 "",
                 r#"{"error":{"code":403,"reason":"forbiddenForNonOrganizer"}}"#,
-                "retryNeeded",
+                "authBlocked",
                 PERMISSION_DENIED,
             ),
             (

@@ -31,6 +31,12 @@ fn distinct_task_lists(a: Option<&str>, b: Option<&str>) -> bool {
         .is_some_and(|(a, b)| a != b)
 }
 
+// A call without a list goes to the default list, so both name one task. A
+// blank list is not a name and matches nothing.
+fn task_list(list: Option<&str>) -> &str {
+    list.unwrap_or("@default")
+}
+
 pub(crate) struct Record {
     path: PathBuf,
     pub data: Value,
@@ -241,7 +247,7 @@ impl Record {
             )
         };
         format!(
-            "Confirm the event belongs to the note, then link it on exactly one live note with calendarEventId and run google drain again. {unowned}"
+            "If the note already carries another calendarEventId, stop: keep the record held and reconcile both events by hand, never replacing that link. Otherwise confirm the event belongs to the note, then link it on exactly one live note with calendarEventId and run google drain again. {unowned}"
         )
     }
 
@@ -311,7 +317,7 @@ impl Record {
             }
             // Replay of a saved task ID also needs its live note link.
             let link = if r["op"] == "upsert" && !self.new_insert() {
-                "check that its note carries the record's googleTaskId (add it if the note has none; if it has a different one, stop and reconcile both), "
+                "check that its note carries the record's googleTaskId (look for the original note, which may have moved; add the ID to it only if no note carries that ID and it has none; if it has a different one, or another note carries the ID, stop and reconcile both), "
             } else {
                 ""
             };
@@ -742,16 +748,16 @@ impl Workspace {
         );
         // Google IDs use these characters only, so an unset variable, a quote
         // copied from JSON output or a stray `--` never becomes a saved ID.
-        let shaped = remote_id.bytes().any(|b| b.is_ascii_alphanumeric())
-            && remote_id
-                .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'));
+        let shaped = remote_id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'));
         ensure!(
-            if record.new_insert() {
-                shaped
-            } else {
-                !remote_id.is_empty() && r["googleTaskId"] == remote_id
-            },
+            remote_id.bytes().any(|b| b.is_ascii_alphanumeric())
+                && if record.new_insert() {
+                    shaped
+                } else {
+                    r["googleTaskId"] == remote_id
+                },
             "remote ID for {id} must be the ID of the item this record created, or exactly its saved googleTaskId"
         );
         // A receipt settles these without the ownership checks a new call
@@ -769,8 +775,8 @@ impl Workspace {
                 .filter_map(|path| self.task_note(path).ok())
                 .filter(|doc| {
                     text(doc, "googleTaskId").as_deref() == Some(saved)
-                        && text(doc, "googleTaskListId").as_deref()
-                            == r["googleTaskListId"].as_str()
+                        && task_list(text(doc, "googleTaskListId").as_deref())
+                            == task_list(r["googleTaskListId"].as_str())
                 })
                 .count();
             ensure!(
@@ -855,7 +861,7 @@ impl Workspace {
                     distinct_task_lists(recorded, text(&doc, "googleTaskListId").as_deref()),
                     "task is still linked at {path:?}. Reconcile the task and list links before deleting"
                 );
-            } else if text(&doc, "googleTaskListId").as_deref() == recorded {
+            } else if task_list(text(&doc, "googleTaskListId").as_deref()) == task_list(recorded) {
                 ensure!(
                     found.is_none(),
                     "ambiguous task. Reconcile duplicate Google task links before replay"
