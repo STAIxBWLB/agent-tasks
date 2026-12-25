@@ -1,7 +1,7 @@
 //! Plan from a complete synthetic note scan. Only simulation enqueues work.
 use crate::{
     Workspace,
-    outbox::{Holds, Record},
+    outbox::{Holds, Record, Replay, settlement_failed},
     simulation::Simulation,
     storage::atomic,
     text,
@@ -31,6 +31,9 @@ fn require_parent(ws: &Workspace, path: &str) -> Result<()> {
 
 #[derive(Clone)]
 pub(crate) struct Ledger(Value);
+
+// Path, current text and new text.
+type NoteEdit = (String, String, String);
 impl Ledger {
     pub fn load(ws: &Workspace) -> Result<Self> {
         let path = ws.checked(LEDGER)?;
@@ -246,21 +249,22 @@ impl Ledger {
         Ok(vec![path.to_owned()])
     }
 
-    pub fn settle(
-        &mut self,
+    // The ledger and note edits that finish a completed call. Writes nothing.
+    fn plan_settlement(
+        &self,
         ws: &Workspace,
         r: &Value,
         id: &str,
         dest: &str,
         paths: &[String],
-    ) -> Result<()> {
+    ) -> Result<(Self, Vec<NoteEdit>)> {
+        let mut edits = Vec::new();
         let deleting = r["op"] == "calendarDelete";
         for path in paths {
             if !deleting && r["taskPath"] != *path {
                 // The moved note already owns the event. Only the ledger moves.
                 continue;
             }
-            let file = ws.checked(path)?;
             let mut doc = read_replay_note(ws, path)?;
             let raw = doc.raw().to_owned();
             if deleting && backref(&doc).as_deref() == Some(id) {
@@ -281,14 +285,9 @@ impl Ledger {
                 }
             }
             if raw != doc.raw() {
-                ensure!(
-                    fs::read_to_string(&file)? == raw,
-                    "calendar note changed. Inspect its event ID before replay"
-                );
-                atomic(&file, doc.raw().as_bytes(), false)?;
+                edits.push((path.clone(), raw, doc.raw().to_owned()));
             }
         }
-        // Only publish a new in-memory binding after the durable write succeeds.
         let mut next = self.clone();
         if deleting {
             next.0["events"].as_object_mut().unwrap().remove(id);
@@ -300,6 +299,27 @@ impl Ledger {
             };
             next.bind(id, owner, dest, &r["calendar"]);
         }
+        Ok((next, edits))
+    }
+
+    pub fn settle(
+        &mut self,
+        ws: &Workspace,
+        r: &Value,
+        id: &str,
+        dest: &str,
+        paths: &[String],
+    ) -> Result<()> {
+        let (next, edits) = self.plan_settlement(ws, r, id, dest, paths)?;
+        for (path, raw, text) in edits {
+            let file = ws.checked(&path)?;
+            ensure!(
+                fs::read_to_string(&file)? == raw,
+                "calendar note changed. Inspect its event ID before replay"
+            );
+            atomic(&file, text.as_bytes(), false)?;
+        }
+        // Only publish a new in-memory binding after the durable write succeeds.
         next.save(ws)?;
         *self = next;
         Ok(())
@@ -370,7 +390,7 @@ fn all_day_hold(id: &str, path: &str) -> String {
     } else {
         (
             format!("event {id} is synced"),
-            ". To delete the event instead, set status: cancelled and keep the note at this path until google drain has sent any queued update, then run calendar sync and google drain",
+            ". To delete the event instead, set status: cancelled and keep the note at this path until google drain has sent any queued update, then run calendar sync --simulate and google drain",
         )
     };
     format!(
@@ -569,9 +589,12 @@ fn read_replay_note(ws: &Workspace, path: &str) -> Result<Document> {
 }
 
 fn calendar_note(ws: &Workspace, path: &str, next_step: &str) -> Result<Document> {
-    let raw = fs::read_to_string(ws.checked(path)?).with_context(|| {
-        format!("incomplete calendar scan. Check permissions and encoding of {path:?}")
-    })?;
+    let raw = match ws.projected.get(path) {
+        Some(text) => text.clone(),
+        None => fs::read_to_string(ws.checked(path)?).with_context(|| {
+            format!("incomplete calendar scan. Check permissions and encoding of {path:?}")
+        })?,
+    };
     let doc = Document::parse(&raw)
         .with_context(|| format!("Repair the frontmatter in {path:?}, then {next_step}"))?;
     validate_links(&doc).with_context(|| format!("check calendar fields in {path:?}"))?;
@@ -660,7 +683,11 @@ type Links = BTreeMap<String, Vec<String>>;
 
 // The event a note names, even if its other calendar fields are invalid.
 fn readable_link(ws: &Workspace, path: &str) -> Option<String> {
-    let doc = Document::parse(&fs::read_to_string(ws.checked(path).ok()?).ok()?).ok()?;
+    let raw = match ws.projected.get(path) {
+        Some(text) => text.clone(),
+        None => fs::read_to_string(ws.checked(path).ok()?).ok()?,
+    };
+    let doc = Document::parse(&raw).ok()?;
     validate_field(&doc, "calendarEventId", "calendar_event_id").ok()?;
     backref(&doc)
 }
@@ -703,6 +730,29 @@ fn check_other_backrefs(
     Ok(())
 }
 
+// What drain does with a receipt, on the preview's copies.
+fn project_receipt(
+    view: &mut Workspace,
+    sim: &Simulation,
+    ledger: &mut Ledger,
+    record: &Record,
+) -> Result<()> {
+    if let Replay::Apply {
+        receipt: Some(id),
+        targets,
+    } = view.preflight(sim, ledger, record)?
+    {
+        let (_, dest) = sim.destination(None)?;
+        let (next, edits) = ledger
+            .plan_settlement(view, &record.data, &id, dest, &targets)
+            .map_err(|error| anyhow::anyhow!(settlement_failed(&error)))?;
+        *ledger = next;
+        view.projected
+            .extend(edits.into_iter().map(|(path, _, text)| (path, text)));
+    }
+    Ok(())
+}
+
 fn plan_sync(
     ws: &Workspace,
     sim: &Simulation,
@@ -712,37 +762,45 @@ fn plan_sync(
 ) -> Result<CalendarPlan> {
     let ignore = Ignore::load(ws)?;
     let paths = all_note_paths(ws)?;
-    let mut holds = Holds::inspect(ws, sim, ledger, records);
     let mut superseded = BTreeSet::new();
     let pending: Vec<_> = records
         .iter()
         .filter(|r| r.calendar() && r.data["status"] != "synced")
         .collect();
     // Drain settles receipts first and then decides which records to hold.
+    // Follow it on copies, because sync must not publish these bindings.
+    let mut after = ledger.clone();
+    let mut view = Workspace {
+        root: ws.root.clone(),
+        projected: BTreeMap::new(),
+    };
     let mut settled = BTreeSet::new();
+    let mut failed = BTreeMap::new();
     for record in &pending {
         let id = record.id();
-        if !sim.has_receipt(id) || record.link_retry(sim, ledger) {
+        if !sim.has_receipt(id) {
             continue;
         }
-        match ws.preflight(sim, ledger, record) {
-            Ok(_) => {
-                holds.reasons.remove(id);
+        match project_receipt(&mut view, sim, &mut after, record) {
+            Ok(()) => {
                 settled.insert(id);
             }
             Err(error) => {
-                holds.reasons.insert(id.into(), format!("{error:#}"));
+                failed.insert(id.to_owned(), format!("{error:#}"));
             }
         }
     }
-    let unsettled = (!settled.is_empty()).then(|| {
-        let left = records.iter().filter(|r| !settled.contains(r.id()));
-        Holds::inspect(ws, sim, ledger, left)
-    });
+    let left = records.iter().filter(|r| !settled.contains(r.id()));
+    let mut holds = Holds::inspect(&view, sim, &after, left);
+    holds.reasons.extend(failed);
+    // New work still waits for every unfinished insert, settled or not.
+    let insert_waits = Holds::inspect(ws, sim, ledger, records)
+        .calendar_insert
+        .is_some();
     let mut receipt_ids = BTreeSet::new();
     let mut replays = Vec::new();
     for record in &pending {
-        if record.link_retry(sim, ledger) {
+        if record.link_retry(sim, &after) {
             // Holds::inspect already projected the linked retry and reserved
             // the original path and event ID through pending.
             continue;
@@ -759,16 +817,15 @@ fn plan_sync(
             continue;
         }
         // An unresolved insert also holds every other new insert.
-        let reason = unsettled.as_ref().unwrap_or(&holds).reason(record);
-        if let Some(reason) = reason.map(str::to_owned) {
+        if let Some(reason) = holds.reason(record).map(str::to_owned) {
             holds.reasons.insert(record.id().into(), reason);
         } else if record.data["status"] == "prepared" {
-            if let Err(error) = ws.preflight(sim, ledger, record) {
+            if let Err(error) = view.preflight(sim, &after, record) {
                 holds
                     .reasons
                     .insert(record.id().into(), format!("{error:#}"));
             }
-        } else if let Err(error) = record.check_replay(sim, ledger, false) {
+        } else if let Err(error) = record.check_replay(sim, &after, false) {
             holds
                 .reasons
                 .entry(record.id().into())
@@ -943,9 +1000,7 @@ fn plan_sync(
                 }
             }
         }
-        let action = if busy(&path, id.as_deref(), &superseded)
-            || (id.is_none() && holds.calendar_insert.is_some())
-        {
+        let action = if busy(&path, id.as_deref(), &superseded) || (id.is_none() && insert_waits) {
             "pending"
         } else if let Some(id) = &id {
             live.insert(id.clone());
@@ -977,11 +1032,11 @@ fn plan_sync(
             continue;
         }
         let r = &record.data;
-        // A delete needs every link. Reread the notes if the scan missed any.
-        let links = (r["op"] != "calendarDelete" || unreadable.is_none()).then_some(&links);
-        let checked = ledger
+        // Reread the notes if the scan missed a link or a receipt changes one.
+        let links = (unreadable.is_none() && view.projected.is_empty()).then_some(&links);
+        let checked = after
             .authorize(sim, r, None)
-            .and_then(|()| ledger.validate_note(ws, sim, r, None, links));
+            .and_then(|()| after.validate_note(&view, sim, r, None, links));
         if let Err(error) = checked {
             holds
                 .reasons

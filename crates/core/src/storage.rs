@@ -1,5 +1,6 @@
 use anyhow::{Context, Result, bail, ensure};
 use std::{
+    collections::BTreeMap,
     fs::{self, File},
     io::{ErrorKind, Write},
     path::{Component, Path, PathBuf},
@@ -8,6 +9,9 @@ use tempfile::NamedTempFile;
 
 pub struct Workspace {
     pub(crate) root: PathBuf,
+    /// Note text a preview reads in place of the file, because replay would
+    /// write it first. Always empty outside a preview.
+    pub(crate) projected: BTreeMap<String, String>,
 }
 
 impl Workspace {
@@ -35,6 +39,7 @@ impl Workspace {
             root: root.canonicalize().with_context(|| {
                 format!("workspace {} not found. Check --workspace", root.display())
             })?,
+            projected: BTreeMap::new(),
         };
         for name in dirs {
             ensure!(

@@ -284,6 +284,12 @@ pub struct DrainReport {
     held: BTreeMap<String, String>,
 }
 
+pub(crate) fn settlement_failed(error: &anyhow::Error) -> String {
+    format!(
+        "receipt saved but local settlement failed: {error:#}. Repair the fixture and run google drain to finish without another call"
+    )
+}
+
 #[derive(Default)]
 pub(crate) struct Holds {
     pub reasons: BTreeMap<String, String>,
@@ -969,9 +975,7 @@ impl Workspace {
                         Ok(())
                     };
                     if let Err(error) = settled {
-                        let reason = format!(
-                            "receipt saved but local settlement failed: {error:#}. Repair the fixture and run google drain to finish without another call"
-                        );
+                        let reason = settlement_failed(&error);
                         if !settle_only && record.unfinished_insert(self, &sim, &ledger) {
                             holds.block_kind(record, &reason);
                         }

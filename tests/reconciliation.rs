@@ -89,7 +89,36 @@ fn cli(root: &Path, args: &[&str]) -> Command {
         .stderr(Stdio::piped());
     cmd
 }
+// Every drain is also a check that the preview just before it listed the same
+// holds. Use run where a call in that drain causes the hold.
 fn ok(root: &Path, args: &[&str]) -> Value {
+    if args != DRAIN {
+        return run(root, args);
+    }
+    let preview = cli(root, PREVIEW).output().unwrap();
+    let queued = snapshot(&root.join(OUTBOX));
+    let report = run(root, args);
+    if !preview.status.success() {
+        return report;
+    }
+    let plan: Value = serde_json::from_slice(&preview.stdout).unwrap();
+    for raw in queued.values() {
+        let Ok(r) = serde_json::from_slice::<Value>(raw) else {
+            continue;
+        };
+        // The next sync drops a superseded delete, so the preview plans past it.
+        if r["op"].as_str().unwrap().starts_with("calendar")
+            && r["status"] != "synced"
+            && !plan["superseded"].as_array().unwrap().contains(&r["id"])
+        {
+            let id = r["id"].as_str().unwrap();
+            assert_eq!(plan["held"][id], report["held"][id], "{r}");
+        }
+    }
+    report
+}
+
+fn run(root: &Path, args: &[&str]) -> Value {
     let out = cli(root, args).output().unwrap();
     assert!(
         out.status.success(),
@@ -1802,7 +1831,15 @@ fn receipt_resumes_failed_task_and_calendar_binding_without_repeating_the_effect
         // The later delete must still run after the binding fails.
         save(root, &record_path("c"), &task_delete("c", "independent"));
         let before = fs::read(root.join(record_path("b"))).unwrap();
-        let report = held(root, "a", "google drain");
+        // The call succeeds in this drain and only then the binding fails.
+        let report = run(root, DRAIN);
+        assert!(
+            report["held"]["a"]
+                .as_str()
+                .unwrap()
+                .contains("google drain"),
+            "{report}"
+        );
         assert_eq!(report["synced"], json!(["c"]));
         assert!(report["held"]["b"].as_str().unwrap().contains("insert a"));
         assert_eq!(fs::read(root.join(record_path("b"))).unwrap(), before);
@@ -3582,7 +3619,7 @@ fn gws_unknown_insert_holds_later_inserts_in_the_same_drain() {
     let root = tmp.path();
     ok(root, PUBLISH);
     stub.mode("serveronce");
-    let report = ok(root, DRAIN);
+    let report = run(root, DRAIN);
     assert_eq!(report["synced"], json!([]), "{report}");
     assert_eq!(stub.calls().len(), 1, "{report}");
     let held = report["held"].as_object().unwrap();
@@ -3945,7 +3982,7 @@ fn cancelling_an_all_day_note_sends_the_queued_update_and_then_deletes() {
     held(
         root,
         &queued,
-        "until google drain has sent any queued update",
+        "set status: cancelled and keep the note at this path until google drain has sent any queued update, then run calendar sync --simulate and google drain",
     );
     put(
         root,
@@ -3976,17 +4013,17 @@ fn preview_lists_inserts_that_wait_for_a_duplicated_owner() {
             retry["status"] = json!("retryNeeded");
             retry["googleTaskId"] = json!("U");
             retry["attempts"] = json!(1);
-            retry["lastError"] = json!("calendar_writeback_failed: simulated");
+            retry["lastError"] = json!("write_back_failed: simulated");
             retry["nextRetryAt"] = json!("2000-01-01T00:00:00Z");
             save(root, &record_path(first), &retry);
             save(root, &record_path(other), &insert_record(true, other, TWO));
-            let plan = ok(root, PREVIEW);
-            let report = held(root, other, "remains unresolved");
-            for id in [first, other] {
-                assert!(report["held"][id].is_string(), "{report}");
-                assert_eq!(plan["held"][id], report["held"][id], "{plan}");
-            }
+            assert!(ok(root, PREVIEW)["held"][other].is_string());
+            held(root, first, "duplicate backref for U");
+            held(root, other, "remains unresolved");
             assert_eq!(get(root, STATE)["calls"], json!([]));
+            // Only the duplicate holds the retry.
+            fs::remove_file(root.join("calendar/copy.md")).unwrap();
+            assert_eq!(ok(root, DRAIN)["held"][first], Value::Null);
         }
     }
 }
@@ -4031,4 +4068,45 @@ fn a_receipt_settles_on_a_moved_all_day_note_without_a_call() {
     let plan = ok(root, PREVIEW);
     assert!(plan["held"][format!("calendarEvent:{event}")].is_string());
     assert_eq!(plan["counts"]["deletes"], 0);
+}
+
+#[test]
+fn an_unlinked_queued_patch_names_the_unreadable_note_in_preview_and_drain() {
+    let tmp = fixture(&json!({"notes":{(ONE):TIMED}}));
+    let root = tmp.path();
+    ok(root, PUBLISH);
+    ok(root, DRAIN);
+    let synced = fs::read_to_string(root.join(ONE)).unwrap();
+    put(root, ONE, &synced.replace("Initial", "Edited"));
+    ok(root, PUBLISH);
+    let id = pending_for(root, ONE)["id"].as_str().unwrap().to_owned();
+    put(root, ONE, TIMED);
+    put(root, ".maruignore", "calendar/broken.md");
+    put(root, "calendar/broken.md", "---\ntitle: [\n---\n");
+    assert!(ok(root, PREVIEW)["held"][&id].is_string());
+    held(root, &id, "calendar/broken.md");
+}
+
+#[test]
+fn preview_reads_the_links_a_receipt_will_write() {
+    let tmp = fixture(&json!({"notes":{(ONE):TIMED}}));
+    let root = tmp.path();
+    let insert = insert_record(true, "aa", ONE);
+    save(root, &record_path("aa"), &insert);
+    ok(root, DRAIN);
+    let event = get(root, STATE)["receipts"]["aa"]["result"].clone();
+    // Lose the binding, then queue an update of the event it names.
+    put(root, ONE, TIMED);
+    fs::remove_file(root.join(LEDGER)).unwrap();
+    save(root, &record_path("aa"), &insert);
+    let mut patch = insert_record(true, "bb", ONE);
+    patch["googleTaskId"] = event;
+    save(root, &record_path("bb"), &patch);
+    let before = snapshot(root);
+    assert_eq!(ok(root, PREVIEW)["held"], json!({}));
+    assert_eq!(snapshot(root), before);
+    // Simulation must not publish the binding it only projected.
+    ok(root, PUBLISH);
+    assert_eq!(snapshot(root), before);
+    assert_eq!(ok(root, DRAIN)["synced"], json!(["aa", "bb"]));
 }
