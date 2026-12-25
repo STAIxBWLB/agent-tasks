@@ -1,184 +1,164 @@
 # Desktop and CLI adoption
 
-**Decision for the pinned build.** Use one writer at a time per workspace.
-Keep Maru as the sole consumer of web actions and the only place for human
-acceptance of protected completions. A CLI edit is safe to attempt only
-after other writers have stopped. Do not enable concurrent desktop writes
-on the strength of the CLI tests.
+**Decision for the pinned pair.** Maru and atask share one workspace lock
+for task edits. Both check the displayed revision under that lock, and the
+loser of a race gets an explicit conflict. Keep Maru as the only consumer of
+web actions and the only place where a person accepts a protected
+completion. The CLI does not touch web receipts.
 
-This assessment pins Maru to `6c66d26823f3139b99a7d4be9be34e6aebd096fa`
-and atask 0.1.0 to `efa5f77780091ef1e1d44380e56c2fee7d03dbc9`.
-Maru references below are under `src-tauri/src/` at that commit. CLI
-references are under `crates/core/src/` unless otherwise qualified.
+This assessment pins Maru to `f92bb1b5fcd74f3675679b1929edbe837a7f79f1`
+(desktop spec issue 753, PRs 757, 772 and 774) and atask 0.2.0 to its
+release commit `8dbc94698de28005296babc5bcb28ccacc05b8a9` (tag `v0.2.0`).
+Maru references are under `src-tauri/src/` at that commit unless they name
+`README.md`. CLI references are under `crates/core/src/` at `v0.2.0`.
 
 ## Adoption and compatibility check (AC1)
 
-1. Identify the desktop build by full source commit from its build record.
-   Match the CLI artifact to its release checksum and source revision.
-   Run `atask manifest --json` and check the name and exact version. This
-   command runs before opening a workspace (`crates/cli/src/main.rs:108-123`).
-   A matching version alone cannot establish which build is installed.
-2. For the pinned pair above, record **single writer only**. Before using
-   the CLI, finish desktop work, close the desktop and stop other writers,
-   including sync and background edits. Read the task with `atask show`,
-   pass its revision to the mutation and inspect the resulting path and
-   revision. If the command warns of partial work, inspect the note, Today
-   and outbox before retrying. End the CLI session and refresh the desktop
-   from disk before it resumes writing. If exclusion is uncertain, keep
-   edits in the desktop.
-3. For future builds, the desktop release should publish a compatibility
-   record with its full source commit, the exact tested atask version and
-   artifact digest per platform, the lock target and revision algorithm
-   below, receipt owner and a link to the paired test run. Verify the
-   installed pair against that record. Missing evidence, a changed build,
-   unsupported locking on the workspace filesystem or a failed check keeps
-   concurrent writes disabled. Do not assume a network share or two synced
-   copies have the same lock.
-4. Before declaring a pair compatible, run the contention and receipt
-   cases below on a disposable workspace with the **actual desktop build**
-   and CLI for each supported OS. Use fake provider responses only. Record
-   the winning revision, conflict, receipt locations and effect counts.
-   Recheck after either build changes. If a check fails after adoption,
-   stop concurrent writes, reconcile the files and return to step 2.
+1. Identify the desktop build by its full source commit from its build
+   record. Match the CLI artifact to its release checksum and source
+   revision. Run `atask manifest --json` and check the name and exact
+   version. A matching version alone cannot establish which build is
+   installed.
+2. On the desktop, `make verify` checks that the atask release documented
+   in Maru's `README.md` (**atask 0.2.0**) matches the lock implementation
+   (`atask_lock.rs:12,541-548`, `README.md:665-668`). It needs no atask
+   binary.
+3. The desktop's pairing test against the released CLI is opt-in. From
+   `src-tauri/`, pass the absolute path of the checksum-verified atask
+   0.2.0 executable in the environment of the cargo process itself:
+
+   ```bash
+   ATASK_BIN=/absolute/path/to/atask cargo test --lib atask_lock -- --nocapture --test-threads=2
+   ```
+
+   A shell variable that is not exported never reaches the test, and the
+   run still passes after skipping the release binary. Before recording a
+   pass, check the output: it must not contain
+   `Skipping released atask pair` (`atask_lock.rs:579-583`). The test
+   requires `atask manifest --json` to report exactly name `atask` and
+   version `0.2.0`. It then races the desktop and the CLI in both writer
+   orders on disposable workspaces (`atask_lock.rs:555-596,341-406`,
+   `README.md:668-674`). Without `ATASK_BIN` it prints a skip for the
+   release binary, and only the desktop's own child-process peers run.
+   Desktop CI does not set `ATASK_BIN` (no workflow under
+   `.github/workflows/` and no `Makefile` target names it).
+   **No recorded run of this paired test exists yet.** R2 in agent-tasks
+   issue #20 is one recorded run of this test, without the skip line,
+   covering both writer orders against the released atask 0.2.0
+   executable. A platform with no released atask binary is not part of R2.
+   Any check on another platform is separate evidence and does not stand in
+   for R2. Until R2 is recorded, treat the pair as verified only by the
+   fixture checks below and the desktop's own tests.
+4. On the CLI side, run `cargo test --locked --test offline` (see
+   [Fixture checks](#fixture-checks)).
+5. Recheck after either build changes. If a check fails, stop concurrent
+   writes, reconcile the files and use one writer at a time until the pair
+   passes again. Do not assume a network share or two synced copies have the
+   same lock (`README.md:320-325`).
 
 For example, after verifying artifact digests, set `MARU_REVISION` and
 `ATASK_REVISION` from the two build records and point `ATASK_BIN` at the
-verified executable. The following check identifies the baseline pair.
-It never enables shared writes.
+verified executable:
 
 ```bash
 (
   set -euo pipefail
-  test "$MARU_REVISION" = 6c66d26823f3139b99a7d4be9be34e6aebd096fa
-  test "$ATASK_REVISION" = efa5f77780091ef1e1d44380e56c2fee7d03dbc9
-  "$ATASK_BIN" manifest --json | jq -e '.name == "atask" and .version == "0.1.0"'
-  echo "Pinned baseline verified. Use one writer at a time."
+  test "$MARU_REVISION" = f92bb1b5fcd74f3675679b1929edbe837a7f79f1
+  test "$ATASK_REVISION" = 8dbc94698de28005296babc5bcb28ccacc05b8a9
+  "$ATASK_BIN" manifest --json | jq -e '.name == "atask" and .version == "0.2.0"'
+  echo "Pinned pair identified. Record the ATASK_BIN pairing run (R2) before relying on it."
 )
 ```
 
 ## Writer protocol (AC2)
 
-### What the two builds do today
+### What the two builds do
 
-| Writer | Evidence | Consequence |
+| Writer | Evidence | Behavior |
 | --- | --- | --- |
-| atask | `storage.rs:29-66`, `lib.rs:270-301,356-377` | The canonical workspace must contain `tasks/` and `.maru/`. Creation and mutation take an exclusive OS lock. Unix locks the open **directory** `.maru/`. Non-Unix systems, including Windows, open or create **the file** `.maru/atask.lock` without truncating it and lock that handle. |
-| Maru | `atomic_file.rs:6-9,350-379,456-472`, `today_store.rs:338-359` | Path leases and Today mutexes coordinate threads inside one desktop process. They do not acquire either CLI lock. In particular this desktop does not honor `.maru/atask.lock`. |
-| Maru execution claims | `task_execution_claims.rs:1863-1877,1941-1949,2038-2058` | Identity locks cover opted-in tasks. Ordinary notes can acquire no claim lock at all. The CLI refuses tasks with detected desktop claims (`lib.rs:304-322`). |
+| atask 0.2.0 | `storage.rs:48-70` | Creation and mutation take an exclusive OS lock. Unix locks the open **directory** `.maru/`. Other platforms, including Windows, open or create **the file** `.maru/atask.lock` for reading and writing without truncating it, and lock that handle. |
+| Maru | `atask_lock.rs:1-4,65-148`, `README.md:320-334` | `AtaskWorkspaceLock` takes the same lock on the same object: `.maru/` opened with `O_DIRECTORY` and `O_NOFOLLOW` on Unix, and `.maru/atask.lock` opened without truncation on other platforms. It refuses a missing, symlinked or reparse-point `.maru/`, or a lock path that is not a regular file. It is the outermost lock, taken before claim locks, path admission and the Today and event locks, and passed down instead of being reacquired. Provider calls run outside it. |
+| Maru revision checks | `atask_lock.rs:157-198`, `README.md:330-334` | Under the lock the desktop rereads the note and compares its whole-file SHA-256 with the revision the editor displayed. It also checks again right before the atomic replace. A changed, moved or deleted note, or a destination that became occupied, returns `task_conflict`. A pending edit never adopts a newer revision. |
 
 Both sides compute lowercase SHA-256 over the original UTF-8 note bytes,
-including frontmatter, line endings and trailing newline (Maru
-`document.rs:171-173`, `today_lifecycle.rs:85-101`, CLI
-`lib.rs:20-22,160-168`). The desktop compares the loaded revision and
-can report `task_conflict` (`ipc_error.rs:27`). The CLI rechecks the
-source before preparing effects (`lib.rs:452-473`). Neither atomic
-replacement alone nor an earlier hash comparison closes the gap between
-the last check and replacement by an independent writer. For example,
-Maru completion calls `write_atomic` after loading the note. Its wrapper
-passes a no-op final check (`today_lifecycle.rs:199-220`,
-`atomic_file.rs:864-887,931-937`). The CLI also stages and persists a
-temporary file (`storage.rs:120-145`).
-
-### Required desktop change
-
-- Acquire the same workspace OS lock on the same object as the CLI before
-  trusting a task read. Never replace the lock object during use. A
-  Unix desktop locking only a file inside `.maru/` would still race.
-  Refuse writes if the lock or a safe path cannot be obtained.
-- Use one outer acquisition for each local transaction, including direct
-  document saves, moves, completion, web apply and local outbox recovery
-  or write-back. Pass the guard to nested operations. Inside it preserve
-  the desktop order of claim locks, path admission, Today work lock and
-  event append lock (`today_lifecycle.rs:413-416,500-505,558-576`,
-  `web_actions.rs:1292-1309`). Do not wait on UI or network calls while
-  holding this lock. Reacquire and revalidate for a later local write-back.
-- Under lock re-resolve the workspace-relative path, read the entire note
-  again and compare its revision with the one the editor actually saw.
-  A move, deletion, changed bytes or a newly occupied chosen destination means
-  conflict. Abort before side effects, refresh the task and ask for an
-  intentional new edit. Never silently substitute the latest revision.
-  Preserve claim and protected-completion checks (`lib.rs:304-354`,
-  `today_lifecycle.rs:578-591`).
-- Keep the lock through note publication, outbox promotion, moves and
-  local Today and event updates. A linked completion prepares its record
-  first, saves the note, marks the record ready and then moves the note
-  (`today_lifecycle.rs:199-257`, `lib.rs:467-500`). This is a sequence
-  of durable steps. A crash can leave partial work for recovery.
+including frontmatter, line endings and the trailing newline. The CLI
+rechecks the source under its lock before preparing effects. Claim checks
+and protected-completion checks stay with each writer: the CLI refuses tasks
+with detected desktop claims, and only the desktop accepts a protected
+completion.
 
 ### Fixture checks
 
-Run `cargo test --locked --test offline`. The existing
-`two_processes_block_then_one_conflicts` races two CLI processes.
-`desktop_lock_holder_wins_and_cli_reports_conflict` and
-`cli_wins_and_a_locked_desktop_peer_rejects_stale_revision` model the
-proposed desktop peer on disposable files. Both writers start with the
-same revision. Check both orders, exactly one saved edit, an explicit
-conflict for the loser and unchanged unrelated records. These are CLI
-contract tests. The paired desktop run in step 4 remains required.
+Run `cargo test --locked --test offline`.
+
+- `two_processes_block_then_one_conflicts` races two CLI processes.
+- `desktop_lock_holder_wins_and_cli_reports_conflict` and
+  `cli_wins_and_a_locked_desktop_peer_rejects_stale_revision` model a
+  desktop peer that holds the same lock object on disposable files.
+
+Both writers start from the same revision. The tests check both orders,
+exactly one saved edit, an explicit conflict for the loser and unchanged
+unrelated records. These are CLI contract tests. The desktop's matching
+tests are `both_orders_share_one_lock_and_one_starting_revision` (always
+run) and `released_atask_manifest_and_paired_race` (opt-in, see step 3
+above) in `atask_lock.rs:550-596`.
 
 ## Web receipts (AC3)
 
-**Keep a single desktop consumer per workspace.** Headless processing
-would shorten the wait while the desktop is closed, but it would also
-need a second implementation of claim locking, human review, replay and
-recovery. Run the desktop's explicit local apply after sync. Let receipts
-wait when the desktop is unavailable. The CLI must leave pending and
-applied receipts, retry markers and the applied ledger alone. A lock on
-one machine cannot deduplicate independent consumers on synced copies.
+**Keep a single desktop consumer per workspace.** Run the desktop's explicit
+local apply after sync, and let receipts wait while the desktop is closed.
+The CLI must leave pending and applied receipts, retry markers, receipt
+intents and the applied ledger alone. atask 0.2.0 has no code that reads or
+writes `shared/web/` or `.maru/today/web-actions/`. A lock on one machine
+cannot deduplicate independent consumers on synced copies.
 
-### Pinned behavior
+### Facts the CLI depends on
 
-1. Maru loads `maru.web-task-action.v1` from
-   `shared/web/task-actions/pending/`. It validates the UUID, operation
-   (`complete` or `upsert`), requester, timestamp, expected blob and task
-   path. It rejects unsafe paths, hidden segments, sensitive names and
-   unknown buckets. Invalid receipts stay in place
-   (`web_actions.rs:60-63,158-236,695-714,1378-1388`).
-2. A known ID in the local `.maru/today/web-actions/applied.jsonl` ledger
-   or a readable outbox record skips the effect **before** checking the
-   blob. For a new ID the note must resolve inside the workspace and its
-   bytes must match `expectedTaskBlobSha` using
-   `git hash-object --no-filters --stdin`. This is a Git blob ID, distinct
-   from the CLI revision (`web_actions.rs:550-578,602-651,838-851`,
-   `today_outbox.rs:447-454`).
-3. Upsert queues one ready operation carrying the web ID. Completion uses
-   the desktop transition, the note's completion dates when present and
-   its own freshly computed task revision. Protected completions still
-   require desktop acceptance. The ledger append follows the effect,
-   then the receipt moves to `applied/` with the retry marker removed.
-   Skips also finish the move. Missing or changed notes and other apply
-   errors leave a pending `retry-needed` receipt. This marker permits later
-   validation and is not proof that no effect occurred
-   (`web_actions.rs:119-139,522-598,736-784,852-895,1391-1423`).
+These are the only desktop facts this guide relies on, each at Maru
+f92bb1b5:
 
-### Conditions for exactly-once local application
+1. The desktop is the single consumer of web receipts. It applies them
+   explicitly on one desktop per workspace (`README.md:336-340`,
+   `web_actions.rs:1-22`).
+2. atask 0.2.0 reads and writes none of the web receipt files: the
+   receipts under `shared/web/task-actions/`, their `retry-needed` marker,
+   the receipt intents under `.maru/today/web-actions/` and the applied
+   ledger `.maru/today/web-actions/applied.jsonl`. No code in the atask
+   crates names any of these paths.
+3. The desktop holds a ready outbox row that carries a web action ID until
+   its receipt is acknowledged, and does not send it while held
+   (`today_outbox.rs:1433-1447`, `README.md:345-346`).
+4. That ready row lives in the shared outbox directory
+   `.maru/today/outbox/` (`today_outbox.rs:203-204`). The intent keeps only
+   a fingerprint of it, not the row (`README.md:341-343`).
 
-The pinned build does **not** prove this guarantee across crashes.
-The Git blob check and subsequent reads are separate. A prepared record
-can match the ID even before the note changes, and recovery can later drop
-that record. Unreadable records and malformed ledger lines may be missed.
-Without a provider ID a completion can archive the note before appending
-its only acknowledgement. The existing replay test starts after that
-acknowledgement (`web_actions.rs:563-577,744,845-855,887,2632-2665`,
-`today_outbox.rs:300-319,450-454,511-526`).
+How the desktop replays, retries and recovers a receipt is described in
+the desktop's own README at the pinned revision (`README.md:339-370`,
+"Web actions are applied explicitly ..."). That text governs. This guide
+does not restate it.
 
-In the proposed desktop follow-up, hold the shared lock from duplicate
-and blob checks through acknowledgement. Bind the ID to the receipt
-contents and record durable intent before effects, including completions
-without a provider ID. Recover interrupted work from the recorded before
-and after states. Only a proven committed effect may finish the move
-without reapplying. Hold conflicting IDs, unreadable evidence and
-ambiguous outcomes for desktop review. Never apply a new effect on a
-stale blob or automatically retarget a stale receipt to newer bytes.
+### Draining with atask
 
-Test valid upsert and completion twice, including reintroducing a receipt
-after acknowledgement. Require one local effect and one applied ID.
-Inject a stop after preparation, note write, archive and ledger append.
-Check that recovery finishes once or explicitly holds ambiguity. Change
-the blob before apply, remove the note, corrupt evidence and reuse an ID
-with different contents. Require zero new effects and no false success.
-These checks concern local acceptance, not delivery to an external service.
+`atask google drain` sends every row in `.maru/today/outbox/` that it finds
+eligible. It does not check whether a row is waiting for a web receipt to
+be acknowledged (crates/core `outbox.rs:414,902,977` at v0.2.0). A drain
+can exit with status 0 while leaving rows unsent: the command prints its
+report as JSON with the lists `synced`, `held`, `failed` and `discarded`
+(`outbox.rs:280-285`, crates/cli `main.rs:185`). Read all four before
+concluding what changed.
 
-The shared lock, receipt recovery and paired desktop tests are proposed
-Maru work. They require explicit approval for a multi-repository change
-and a separate handoff. This change edits no desktop sources.
+**Warning: let the desktop reconcile interrupted web actions before
+running `atask google drain`.** If atask sends a row the desktop is holding
+for an unacknowledged web action, the desktop can no longer match the row
+to its intent and holds the receipt for review. If Maru reports an
+unacknowledged or held web action, apply or review it in the desktop
+first, and drain with atask only after it is resolved. The behavior change
+is tracked in issue #38 (Refs #38).
+
+## Remaining work
+
+The shared lock, receipt intents and recovery have landed in the desktop at
+the pinned revision. What remains is R2 in issue #20: one recorded run of
+`released_atask_manifest_and_paired_race`, without the skip line, covering
+both writer orders against the released atask 0.2.0 executable. This
+document does not claim that run has happened.
