@@ -32,26 +32,24 @@ pub(crate) enum Called {
     /// The provider confirmed the effect. Carries the remote ID.
     Done(String),
     /// Not settled. `status` and `error` are written to the record as is.
-    /// `previous attempt failed` is the recognized no-effect value that an
-    /// explicit `google retry` may release. A `provider_outcome_unknown:`
-    /// error keeps the record held until a person reconciles it.
+    /// An explicit `google retry` may release the values `no_effect` lists.
+    /// A `provider_outcome_unknown:` error keeps the record held until a
+    /// person reconciles it.
     Failed { status: &'static str, error: String },
-    /// A signal arrived before the client was started. Nothing was sent.
-    NotSent,
 }
 
 /// Recognized lastError values a gws call can leave (outbox.rs `uncertain`
 /// accepts exactly these as "nothing was applied"; every other value holds):
 ///
-/// - `NO_EFFECT`: the request was rejected before any change. A person fixes
-///   the cause, then `google retry ID` releases it.
+/// - `BAD_REQUEST`: the request was rejected before any change. The queued
+///   payload has to be inspected, since a retry sends it again unchanged.
 /// - `RATE_LIMITED`, `API_DISABLED`, `SIGN_IN`, `NOT_STARTED`: the same, for a
-///   cause with its own remedy. Nothing was applied; `google retry ID` later
+///   cause whose remedy lies outside the record. `google retry ID` later
 ///   releases it.
 ///
 /// Deliberately unrecognized, so the record stays held for a person:
 /// `provider_outcome_unknown:`, `NOT_FOUND` and `PERMISSION_DENIED`.
-pub(crate) const NO_EFFECT: &str = "previous attempt failed";
+pub(crate) const BAD_REQUEST: &str = "provider rejected the request as invalid. Nothing was applied. Inspect the queued payload in the record file, since google retry sends it again unchanged";
 pub(crate) const RATE_LIMITED: &str =
     "provider rate limited. Nothing was applied. Wait, then run google retry with this id";
 
@@ -63,11 +61,11 @@ const NOT_STARTED: &str = "gws could not be started. Nothing was applied. Check 
 pub(crate) fn no_effect(error: &str) -> bool {
     matches!(
         error,
-        NO_EFFECT | RATE_LIMITED | API_DISABLED | SIGN_IN | NOT_STARTED
+        BAD_REQUEST | RATE_LIMITED | API_DISABLED | SIGN_IN | NOT_STARTED
     )
 }
 /// In an unknown outcome: the client was not confirmed stopped, so recovery
-/// starts by checking for it.
+/// starts by checking for it. The marker saved before a call says so too.
 pub(crate) const STRAY: &str = "a client may still be running";
 const UNKNOWN: &str = "provider_outcome_unknown:";
 /// Not recognized on purpose: retrying cannot fix a missing permission.
@@ -86,11 +84,6 @@ pub(crate) struct Gws {
     timeout: Duration,
     file: PathBuf,
     receipts: BTreeMap<String, Value>,
-    /// Installed by the first call and kept until the drain ends, so a
-    /// signal during any call, its cleanup or the local saves after it is
-    /// never lost. Dropping it delivers the signal.
-    #[cfg(unix)]
-    guard: Option<interrupt::Guard>,
 }
 
 impl Gws {
@@ -128,26 +121,7 @@ impl Gws {
             timeout: Duration::from_secs(secs),
             file,
             receipts,
-            #[cfg(unix)]
-            guard: None,
         })
-    }
-
-    /// Hold signals from here to the end of the drain. Call it before the
-    /// marker of a call is saved, so that an interrupt between the two cannot
-    /// leave a marker for a call that never started.
-    pub(crate) fn arm(&mut self) {
-        #[cfg(unix)]
-        self.guard.get_or_insert_with(interrupt::Guard::install);
-    }
-
-    /// Whether a signal arrived since the first call. The drain must save
-    /// what it knows and stop before dispatching anything else.
-    pub(crate) fn interrupted(&self) -> bool {
-        #[cfg(unix)]
-        return self.guard.is_some() && interrupt::pending();
-        #[cfg(not(unix))]
-        false
     }
 
     pub(crate) fn receipt(&self, id: &str) -> Option<&Value> {
@@ -176,14 +150,6 @@ impl Gws {
             .as_str()
             .unwrap_or_default()
             .to_owned();
-        // Ctrl-C reaches only the terminal's foreground group, which the
-        // client leaves. Catch it so the client group is stopped too; the
-        // record already holds the unknown outcome on disk.
-        self.arm();
-        // The signal may have arrived while the caller saved its marker.
-        if self.interrupted() {
-            return Called::NotSent;
-        }
         let outcome = self.run(&args(record));
         let called = match outcome {
             Run::Spawn => Called::Failed {
@@ -191,11 +157,7 @@ impl Gws {
                 error: NOT_STARTED.into(),
             },
             Run::Timeout { stopped, stdout } => {
-                let cause = if self.interrupted() {
-                    "gws was interrupted".to_owned()
-                } else {
-                    format!("gws did not finish within {}s", self.timeout.as_secs())
-                };
+                let cause = format!("gws did not finish within {}s", self.timeout.as_secs());
                 // The client succeeded and named the item, but a process it
                 // left behind kept a pipe open. That ID proves the effect; a
                 // bare success does not, since the call may have still been
@@ -288,13 +250,9 @@ impl Gws {
         ];
         let deadline = Instant::now() + self.timeout;
         let status = loop {
-            // Decide to stop before polling: a client that finished by then
-            // is still read, so an interrupt that arrives with its result
-            // does not discard that result.
-            let stop = Instant::now() >= deadline || self.interrupted();
             match child.try_wait() {
                 Ok(Some(status)) => break Some(status),
-                Ok(None) if !stop => thread::sleep(Duration::from_millis(20)),
+                Ok(None) if Instant::now() < deadline => thread::sleep(Duration::from_millis(20)),
                 _ => break None,
             }
         };
@@ -316,9 +274,7 @@ impl Gws {
         let mut last = None;
         while readers.iter().flatten().any(|(h, _)| !h.is_finished()) {
             let now = Instant::now();
-            if (now >= deadline || self.interrupted())
-                && now >= *last.get_or_insert(now + Duration::from_millis(500))
-            {
+            if now >= deadline && now >= *last.get_or_insert(now + Duration::from_millis(500)) {
                 return Run::Timeout {
                     stopped: kill_tree(
                         &mut child,
@@ -394,79 +350,6 @@ fn wait_bounded(child: &mut std::process::Child) -> Option<std::process::ExitSta
 
 fn reap(child: &mut std::process::Child) -> bool {
     wait_bounded(child).is_some()
-}
-
-#[cfg(unix)]
-mod interrupt {
-    //! SIGINT, SIGTERM and SIGHUP from the first gws marker of a drain to
-    //! its end. The handler only stores the signal number (async-signal-safe).
-    //! The polling loop then stops the client group, the drain saves the
-    //! outcome and stops, and dropping the guard re-delivers the signal with
-    //! the previous disposition restored, so atask still ends as asked.
-    use std::sync::atomic::{AtomicI32, Ordering};
-
-    const SIGNALS: [libc::c_int; 3] = [libc::SIGINT, libc::SIGTERM, libc::SIGHUP];
-    static PENDING: AtomicI32 = AtomicI32::new(0);
-
-    extern "C" fn record(signal: libc::c_int) {
-        PENDING.store(signal, Ordering::SeqCst);
-    }
-
-    pub(super) fn pending() -> bool {
-        PENDING.load(Ordering::SeqCst) != 0
-    }
-
-    #[cfg(test)]
-    pub(super) fn reset() {
-        PENDING.store(0, Ordering::SeqCst);
-    }
-
-    pub(super) struct Guard {
-        previous: Vec<(libc::c_int, libc::sigaction)>,
-    }
-
-    impl Guard {
-        pub(super) fn install() -> Self {
-            let mut previous = Vec::new();
-            for signal in SIGNALS {
-                // SAFETY: sigaction with a zeroed, then filled struct and a
-                // handler that only performs an atomic store.
-                unsafe {
-                    let mut action: libc::sigaction = std::mem::zeroed();
-                    action.sa_sigaction = record as extern "C" fn(libc::c_int) as usize;
-                    libc::sigemptyset(&mut action.sa_mask);
-                    let mut old: libc::sigaction = std::mem::zeroed();
-                    if libc::sigaction(signal, &action, &mut old) == 0 {
-                        // A signal ignored before (nohup) stays ignored.
-                        if old.sa_sigaction == libc::SIG_IGN {
-                            libc::sigaction(signal, &old, std::ptr::null_mut());
-                        } else {
-                            previous.push((signal, old));
-                        }
-                    }
-                }
-            }
-            Self { previous }
-        }
-    }
-
-    impl Drop for Guard {
-        fn drop(&mut self) {
-            for (signal, old) in &self.previous {
-                // SAFETY: restoring the disposition saved at install.
-                unsafe {
-                    libc::sigaction(*signal, old, std::ptr::null_mut());
-                }
-            }
-            let signal = PENDING.swap(0, Ordering::SeqCst);
-            if signal != 0 {
-                // SAFETY: plain signal delivery to this process.
-                unsafe {
-                    libc::raise(signal);
-                }
-            }
-        }
-    }
 }
 
 #[cfg(windows)]
@@ -610,8 +493,8 @@ fn unknown(detail: String) -> Called {
     }
 }
 
-/// Every `{"error": {...}}` object in one output stream, wherever it starts.
-fn errors(out: &[u8]) -> Vec<Value> {
+/// Every JSON object in one output stream, wherever it starts.
+fn objects(out: &[u8]) -> Vec<Value> {
     let mut found = Vec::new();
     let mut at = 0;
     while let Some(open) = out[at..].iter().position(|b| *b == b'{') {
@@ -620,9 +503,7 @@ fn errors(out: &[u8]) -> Vec<Value> {
         match stream.next() {
             Some(Ok(value)) => {
                 at += stream.byte_offset();
-                if value["error"].is_object() {
-                    found.push(value["error"].clone());
-                }
+                found.push(value);
             }
             _ => at += 1,
         }
@@ -638,7 +519,12 @@ fn classify(code: Option<i32>, streams: &[&[u8]], calendar: bool) -> Called {
     let Some(exit) = code else {
         return unknown("gws was terminated by a signal".into());
     };
-    let errors: Vec<Value> = streams.iter().flat_map(|out| errors(out)).collect();
+    let printed: Vec<Value> = streams.iter().flat_map(|out| objects(out)).collect();
+    let errors: Vec<&Value> = printed
+        .iter()
+        .map(|value| &value["error"])
+        .filter(|error| error.is_object())
+        .collect();
     let code = |e: &Value| e["code"].as_u64().unwrap_or(0);
     // A server error may have been applied, whatever else was printed.
     if errors.iter().any(|e| (500..600).contains(&code(e))) {
@@ -650,8 +536,8 @@ fn classify(code: Option<i32>, streams: &[&[u8]], calendar: bool) -> Called {
         status,
         error: error.into(),
     };
-    // A result beside a failure contradicts it.
-    if streams.iter().any(|out| created_id(out).is_some()) {
+    // A result beside a failure contradicts it, in any order.
+    if printed.iter().any(|value| result_id(value).is_some()) {
         return unknown(format!(
             "gws printed a result ID and exited with status {exit}"
         ));
@@ -713,14 +599,17 @@ fn rejection(error: &Value, calendar: bool) -> Option<(&'static str, &'static st
         401 => ("authBlocked", SIGN_IN),
         404 | 410 => ("retryNeeded", NOT_FOUND),
         400 if message.contains("invalid_grant") => ("authBlocked", SIGN_IN),
-        400 => ("retryNeeded", NO_EFFECT),
+        400 => ("retryNeeded", BAD_REQUEST),
         _ => return None,
     })
 }
 
 fn created_id(out: &[u8]) -> Option<String> {
     let mut stream = serde_json::Deserializer::from_slice(out).into_iter::<Value>();
-    let value = stream.next()?.ok()?;
+    result_id(&stream.next()?.ok()?)
+}
+
+fn result_id(value: &Value) -> Option<String> {
     value["id"]
         .as_str()
         .map(str::trim)
@@ -859,7 +748,7 @@ mod tests {
                 "",
                 r#"{"error":{"code":400,"reason":"validationError"}}"#,
                 "retryNeeded",
-                NO_EFFECT,
+                BAD_REQUEST,
             ),
             (
                 true,
@@ -902,6 +791,20 @@ mod tests {
                 true,
                 r#"{"id":"evt"}"#,
                 r#"{"error":{"code":429}}"#,
+                "authBlocked",
+                UNKNOWN,
+            ),
+            (
+                true,
+                r#"{"error":{"code":429}}{"id":"evt"}"#,
+                "",
+                "authBlocked",
+                UNKNOWN,
+            ),
+            (
+                true,
+                "",
+                r#"note: sent {"id":"evt"} {"error":{"code":400}}"#,
                 "authBlocked",
                 UNKNOWN,
             ),
@@ -989,72 +892,5 @@ mod tests {
         }
         let killed = classify(None, &[br#"{"error":{"code":400}}"#], true);
         assert!(matches!(killed, Called::Failed { error, .. } if error.starts_with(UNKNOWN)));
-    }
-
-    // An interrupt between a saved marker and its client takes the marker
-    // back. The signal state belongs to the process, so this test runs in its
-    // own.
-    #[cfg(unix)]
-    #[test]
-    fn a_call_after_an_interrupt_is_never_started() {
-        const CHILD: &str = "ATASK_TEST_INTERRUPTED_CALL";
-        if std::env::var_os(CHILD).is_none() {
-            let status = Command::new(std::env::current_exe().unwrap())
-                .args([
-                    "--exact",
-                    "provider::tests::a_call_after_an_interrupt_is_never_started",
-                ])
-                .env(CHILD, "1")
-                .status()
-                .unwrap();
-            assert!(status.success(), "{status}");
-            return;
-        }
-        let tmp = tempfile::tempdir().unwrap();
-        let root = tmp.path();
-        for dir in ["tasks/active", ".maru/today/outbox"] {
-            fs::create_dir_all(root.join(dir)).unwrap();
-        }
-        // It cannot be executed, so an attempted start is recorded as such.
-        let bin = root.join("gws");
-        fs::write(&bin, "").unwrap();
-        let config = include_str!("../../../tests/fixtures/calendar/workspace.config.yaml")
-            .replacen(
-                "task_management:",
-                &format!(
-                    "task_management:\n  provider: gws\n  gws_binary: {}",
-                    bin.display()
-                ),
-                1,
-            );
-        fs::write(root.join("workspace.config.yaml"), config).unwrap();
-        fs::write(root.join(".maru/atask.lock"), "").unwrap();
-        fs::write(root.join("tasks/active/a.md"), "---\ntitle: A\n---\n").unwrap();
-        let file = root.join(".maru/today/outbox/a.json");
-        let record = json!({"id":"a","op":"upsert","status":"ready","attempts":0,
-            "taskPath":"tasks/active/a.md","googleTaskId":"","googleTaskListId":"list",
-            "payload":{"title":"A"}});
-        fs::write(&file, record.to_string()).unwrap();
-        let saved = || serde_json::from_slice::<Value>(&fs::read(&file).unwrap()).unwrap();
-        let ws = crate::Workspace::open(root).unwrap();
-
-        // The signal is already waiting when the drain starts its first call.
-        let outer = interrupt::Guard::install();
-        // SAFETY: a signal to this thread, caught by the guard above.
-        unsafe { libc::raise(libc::SIGTERM) };
-        let report = ws.drain().unwrap();
-        let report = serde_json::to_value(report).unwrap();
-        assert_eq!(
-            (&report["failed"], &report["held"]),
-            (&json!([]), &json!({}))
-        );
-        assert_eq!(saved(), record);
-        // Dropping it would deliver the signal and hide the result.
-        std::mem::forget(outer);
-
-        // Without a signal the same drain tries to start the client.
-        interrupt::reset();
-        ws.drain().unwrap();
-        assert_eq!(saved()["lastError"], NOT_STARTED);
     }
 }

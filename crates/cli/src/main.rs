@@ -125,13 +125,9 @@ enum GoogleCommand {
     /// Settle receipts, then send due records.
     Drain,
     /// Release one record for the next drain.
-    Retry {
-        #[arg(allow_hyphen_values = true)]
-        id: String,
-    },
+    Retry { id: String },
     /// Record a gws effect found applied after an unknown outcome.
     Confirm {
-        #[arg(allow_hyphen_values = true)]
         id: String,
         /// The record's intent exactly as google status shows it.
         #[arg(long, value_name = "HASH")]
