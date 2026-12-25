@@ -202,6 +202,20 @@ impl Record {
         )
     }
 
+    // A hold for another reason still says how to settle a live call that may
+    // have landed.
+    fn with_live_recovery(&self, sim: &Simulation, reason: String) -> String {
+        if sim.live()
+            && self.data["status"] != "prepared"
+            && self.effect_unrecorded()
+            && !sim.has_receipt(self.id())
+        {
+            format!("{reason}. {}", self.live_recovery())
+        } else {
+            reason
+        }
+    }
+
     // The retry command as printed: an ID shaped like a flag goes after `--`.
     fn retry_command(&self) -> String {
         let id = self.id();
@@ -267,10 +281,11 @@ impl Record {
         }
         let error = r["lastError"].as_str().unwrap_or_default();
         if self.link_retry(sim, ledger) {
-            bail!(
+            let reason = format!(
                 "saved event ID on {id} has no ledger entry or verified receipt. {}",
                 self.link_retry_guidance()
             );
+            bail!("{}", self.with_live_recovery(sim, reason));
         }
         if self.uncertain() {
             if self.effect_unrecorded() {
@@ -405,7 +420,7 @@ impl Holds {
                 let reason = match ws.preflight(sim, ledger, record) {
                     Ok(_) => format!("Run google drain again after the event on {id} is bound"),
                     Err(error) => {
-                        let reason = format!("{error:#}");
+                        let reason = record.with_live_recovery(sim, format!("{error:#}"));
                         holds.reasons.insert(id.into(), reason.clone());
                         reason
                     }
@@ -423,14 +438,7 @@ impl Holds {
                 }
             }
             // Restoring the note is not enough when a live call may have landed.
-            if let Some(reason) = &mut missing
-                && sim.live()
-                && r["status"] != "prepared"
-                && record.effect_unrecorded()
-                && !sim.has_receipt(id)
-            {
-                *reason = format!("{reason}. {}", record.live_recovery());
-            }
+            missing = missing.map(|reason| record.with_live_recovery(sim, reason));
             if let Some(reason) = &missing {
                 holds.reasons.insert(id.into(), reason.clone());
             }
@@ -732,9 +740,9 @@ impl Workspace {
             crate::simulation::intent(r) == expected_intent,
             "record {id} changed since its intent was shown. Run google status again and check the provider before confirming"
         );
-        // Google IDs use these characters only, so an unset variable or a
-        // quote copied from JSON output never becomes a saved ID.
-        let shaped = !remote_id.is_empty()
+        // Google IDs use these characters only, so an unset variable, a quote
+        // copied from JSON output or a stray `--` never becomes a saved ID.
+        let shaped = remote_id.bytes().any(|b| b.is_ascii_alphanumeric())
             && remote_id
                 .bytes()
                 .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'));
@@ -753,20 +761,23 @@ impl Workspace {
             record.new_insert() || !record.calendar() || ledger.owns(saved),
             "saved event ID on {id} has no ledger entry. Restore its ownership as docs/outbox-recovery.md Q1 describes before confirming"
         );
-        let linked = |path: &String| {
-            self.task_note(path).is_ok_and(|doc| {
-                text(&doc, "googleTaskId").as_deref() == Some(saved)
-                    && !distinct_task_lists(
-                        r["googleTaskListId"].as_str(),
-                        text(&doc, "googleTaskListId").as_deref(),
-                    )
-            })
-        };
-        ensure!(
-            !matches!(r["op"].as_str(), Some("complete" | "reopen"))
-                || all_note_paths(self)?.iter().any(linked),
-            "no note carries the saved googleTaskId of {id}, so its note may have been linked to another task since. Reconcile both items by hand before confirming"
-        );
+        // The same match a replay needs (validate_task), so a note that only
+        // shares the ID never vouches for a transition.
+        if matches!(r["op"].as_str(), Some("complete" | "reopen")) {
+            let linked = all_note_paths(self)?
+                .iter()
+                .filter_map(|path| self.task_note(path).ok())
+                .filter(|doc| {
+                    text(doc, "googleTaskId").as_deref() == Some(saved)
+                        && text(doc, "googleTaskListId").as_deref()
+                            == r["googleTaskListId"].as_str()
+                })
+                .count();
+            ensure!(
+                linked == 1,
+                "{linked} notes carry the saved googleTaskId and task list of {id}, and confirming needs exactly one. Its note may have been linked to another task since. Reconcile the items by hand before confirming"
+            );
+        }
         sim.stage_confirmed(r, remote_id)?;
         match self.preflight(&sim, &ledger, &record)? {
             Replay::Apply {

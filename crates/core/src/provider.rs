@@ -182,6 +182,14 @@ impl Gws {
                     )),
                 }
             }
+            // The timeout path drops such output, so both agree.
+            Run::Exit {
+                code: Some(0),
+                stdout,
+                stderr,
+            } if printed_error(&[&stdout, &stderr]) => {
+                unknown("gws reported an error and exited with status 0".into())
+            }
             Run::Exit {
                 code: Some(0),
                 stdout,
@@ -292,10 +300,7 @@ impl Gws {
                         &job,
                     ),
                     stdout: if status.success()
-                        && !readers
-                            .iter()
-                            .flat_map(|r| objects(&seen(r)))
-                            .any(|v| v["error"].is_object())
+                        && !printed_error(&[&seen(&readers[0]), &seen(&readers[1])])
                     {
                         seen(&readers[0])
                     } else {
@@ -531,6 +536,14 @@ fn objects(out: &[u8]) -> Vec<Value> {
 /// as `{"error": {"code", "message", "reason"}}`; the API's own shape nests
 /// reasons in `errors`. Loose text such as a warning proves nothing, so
 /// anything else, including a signal or a server error, stays held.
+/// A structured error in either stream contradicts a successful exit.
+fn printed_error(streams: &[&[u8]]) -> bool {
+    streams
+        .iter()
+        .flat_map(|out| objects(out))
+        .any(|value| value["error"].is_object())
+}
+
 fn classify(code: Option<i32>, streams: &[&[u8]], calendar: bool) -> Called {
     let Some(exit) = code else {
         return unknown("gws was terminated by a signal".into());
@@ -731,6 +744,41 @@ pub(crate) fn args(r: &Value) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // The launcher exits at once, as gws.cmd does, and its child keeps the
+    // pipe open. Any failure to suspend, assign or resume ends as Spawn.
+    #[cfg(windows)]
+    #[test]
+    fn windows_job_stops_a_child_that_outlives_the_launcher() {
+        let dir = tempfile::tempdir().unwrap();
+        let bin = dir.path().join("gws.cmd");
+        std::fs::write(
+            &bin,
+            "@echo off\r\nstart /b \"\" cmd /c \"%~dp0child.cmd\"\r\necho {\"id\":\"evt-job\"}\r\n",
+        )
+        .unwrap();
+        std::fs::write(
+            dir.path().join("child.cmd"),
+            "@echo off\r\necho x> \"%~dp0started\"\r\nping -n 9 127.0.0.1 >nul\r\necho x> \"%~dp0late\"\r\n",
+        )
+        .unwrap();
+        let gws = Gws::open(
+            bin.to_str().unwrap(),
+            Some(4),
+            dir.path().join("receipts.json"),
+        )
+        .unwrap();
+        let start = Instant::now();
+        let Run::Timeout { stopped, stdout } = gws.run(&[]) else {
+            panic!("the child did not hold the pipe until the timeout");
+        };
+        assert!(stopped && start.elapsed() < Duration::from_secs(8));
+        assert_eq!(created_id(&stdout).as_deref(), Some("evt-job"));
+        assert!(dir.path().join("started").exists());
+        // Left alone, the child would write this about 8s after it started.
+        thread::sleep(Duration::from_secs(7));
+        assert!(!dir.path().join("late").exists());
+    }
 
     // Bodies follow gws's own error shape (code, message, reason) and the
     // nested shape of the Google APIs.

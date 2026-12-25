@@ -40,7 +40,7 @@ A record held with `provider_outcome_unknown:`, `provider_succeeded_local_commit
 5. Look in the destination and pick the first case that fits:
    - **Delete** (`op` is `delete` or `calendarDelete`): if the item is already gone, confirm it with the record's `googleTaskId`. If it still exists, release the record.
    - **New insert** (empty `googleTaskId`): if an item created for the record exists and matches it, confirm it with that item's ID. If none exists, release the record. Replay inserts once.
-   - **Calendar patch, or a task its note already carries**: release the record. Replay sends the same fields to the same ID, so it is safe whether or not the first call was applied.
+   - **Calendar patch, or a task update, completion or reopening its note already carries**: compare the item with the fields that were sent. If it has all of them, confirm it with the record's `googleTaskId`, even if the note has changed since. If it does not, and the note still asks for that change (for a completion or reopening, its status still matches the `op`), release the record. If you cannot tell, or the note has moved on, keep `lastError` and leave the record held, because a record without its marker can no longer be confirmed.
    - **Task upsert whose saved ID no note carries** (the desktop saves a new task's ID before it links the note): if the item exists and matches, confirm it with that ID, and the drain links the note. If it exists but does not match, add its ID to the note as `googleTaskId`, only when the note has none, then release the record. If neither it nor another item for the record exists, empty the record's `googleTaskId`, then release the record.
 
 **Confirm** means set `REMOTE_ID` to the item's ID, run the printed command, then `google drain`, which settles the record without another call:
@@ -49,7 +49,7 @@ A record held with `provider_outcome_unknown:`, `provider_succeeded_local_commit
 atask --workspace "$WS" google confirm --intent "$INTENT" --remote-id="$REMOTE_ID" -- "$ID"
 ```
 
-It is refused, and changes nothing, unless the record was attempted, is held with one of the three markers, has no receipt, still has that exact intent and passes every replay guard. A saved ID must equal `REMOTE_ID`. A calendar event also needs its ledger entry, and a completion or reopening a note that still carries the task's ID.
+It is refused, and changes nothing, unless the record was attempted, is held with one of the three markers, has no receipt, still has that exact intent and passes every replay guard. A saved ID must equal `REMOTE_ID`. A calendar event also needs its ledger entry, and a completion or reopening exactly one note with the task's ID and list.
 
 **Release** means remove `lastError` from the record file, run `google retry ID` (skip it for a record already in `ready`), then `google drain`. An ID that starts with `-` goes after `--`, as in `google retry -- ID`.
 

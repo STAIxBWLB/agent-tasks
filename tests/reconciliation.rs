@@ -3400,6 +3400,8 @@ case "$mode" in
   say) cat "$here/say" ;;
   behind) sleep 30 >/dev/null & printf '{{"id":"evt-behind"}}\n' ;;
   torn) (sleep 5) & printf '{{"id":"evt-torn"}}\n'; printf '{{"error":{{"code":500}}}}\n' >&2 ;;
+  tornsoon) (sleep 1.2) & printf '{{"id":"evt-torn"}}\n'; printf '{{"error":{{"code":500}}}}\n' >&2 ;;
+  tornnow) printf '{{"id":"evt-torn"}}\n'; printf '{{"error":{{"code":500}}}}\n' >&2 ;;
 esac
 "#,
                 here = dir.path().display()
@@ -3993,25 +3995,46 @@ fn gws_result_survives_a_process_the_client_left_behind() {
     }
 }
 
-// An error printed beside the ID contradicts it, so the ID is not kept.
+// An error printed beside the ID contradicts it, so the ID is not kept,
+// whether the pipes close at once, in the grace period or not in time.
 #[cfg(unix)]
 #[test]
-fn gws_error_beside_an_id_stays_unknown_after_a_timeout() {
+fn gws_error_beside_an_id_stays_unknown() {
     use gws_stub::*;
+    const EXITED: &str = "provider_outcome_unknown: gws reported an error and exited with status 0";
+    for (mode, reason) in [
+        (
+            "torn",
+            "provider_outcome_unknown: gws did not finish within 1s",
+        ),
+        ("tornsoon", EXITED),
+        ("tornnow", EXITED),
+    ] {
+        let stub = Stub::new();
+        let tmp = live(&json!({"notes":{(ONE):TIMED}}), &stub);
+        let root = tmp.path();
+        ok(root, PUBLISH);
+        let id = pending_for(root, ONE)["id"].as_str().unwrap().to_owned();
+        stub.mode(mode);
+        let report = run(root, DRAIN);
+        let held = report["held"][&id].as_str().unwrap();
+        assert!(held.starts_with(reason), "{mode}: {report}");
+        assert!(get(root, RECEIPTS)["receipts"][&id].is_null(), "{mode}");
+    }
+    // A saved ID does not make the same output a success.
     let stub = Stub::new();
     let tmp = live(&json!({"notes":{(ONE):TIMED}}), &stub);
     let root = tmp.path();
     ok(root, PUBLISH);
+    ok(root, DRAIN);
+    let note = fs::read_to_string(root.join(ONE)).unwrap();
+    put(root, ONE, &note.replace("Initial", "Edited"));
+    ok(root, PUBLISH);
     let id = pending_for(root, ONE)["id"].as_str().unwrap().to_owned();
-    stub.mode("torn");
+    stub.mode("tornnow");
     let report = run(root, DRAIN);
-    assert!(
-        report["held"][&id]
-            .as_str()
-            .unwrap()
-            .starts_with("provider_outcome_unknown: gws did not finish within 1s"),
-        "{report}"
-    );
+    let held = report["held"][&id].as_str().unwrap();
+    assert!(held.starts_with(EXITED), "{report}");
     assert!(get(root, RECEIPTS)["receipts"][&id].is_null());
 }
 
@@ -4196,6 +4219,19 @@ mod gws_recovery {
                 if op == "calendar delete" {
                     assert_eq!(get(root, LEDGER)["events"], json!({}), "{at}");
                 }
+                let status = match op {
+                    "task complete" => "completed",
+                    "task reopen" => "needsAction",
+                    _ => return,
+                };
+                if calls > 0 {
+                    let sent = format!(
+                        "tasks tasks update --params {} --json {} --format json",
+                        json!({"tasklist":"resolved","task":ODD}),
+                        json!({"status":status})
+                    );
+                    assert_eq!(stub.calls().last(), Some(&sent), "{at}");
+                }
             };
             let refused = |root: &Path, remote: &str, at: &str| {
                 let before = snapshot(root);
@@ -4222,17 +4258,6 @@ mod gws_recovery {
                 let at = format!("{op}, {status}, {attempts} attempts, {marker}");
                 let (_outer, root) = stuck(status, marker);
                 let text = refusal(&root, &retry);
-                // Q1: a failed write-back whose event one live note links is
-                // released by the drain its own guidance names.
-                if op == "calendar unbound"
-                    && *status == "retryNeeded"
-                    && marker.starts_with("write_back")
-                {
-                    assert!(text.contains("and run google drain again"), "{at}: {text}");
-                    assert!(refused(&root, ODD, &at).contains("Q1"), "{at}");
-                    run(&root, &["google drain".into()], 1, &at);
-                    continue;
-                }
                 let place = root.canonicalize().unwrap().display().to_string();
                 let command = format!(
                     "atask --workspace '{}' google confirm --intent {} --remote-id=\"$REMOTE_ID\" -- {id}",
@@ -4244,6 +4269,17 @@ mod gws_recovery {
                 );
                 assert!(text.contains(&expected), "{at}: {text}");
 
+                // Q1: a failed write-back whose event one live note links is
+                // released by the drain its own guidance names.
+                if op == "calendar unbound"
+                    && *status == "retryNeeded"
+                    && marker.starts_with("write_back")
+                {
+                    assert!(text.contains("and run google drain again"), "{at}: {text}");
+                    assert!(refused(&root, ODD, &at).contains("Q1"), "{at}");
+                    run(&root, &["google drain".into()], 1, &at);
+                    continue;
+                }
                 // An unset variable, and quotes copied from JSON output.
                 refused(&root, "", &at);
                 refused(&root, &format!("\"{remote}\""), &at);
@@ -4280,9 +4316,36 @@ mod gws_recovery {
                     let note = fs::read(root.join(ONE)).unwrap();
                     refused(&root, remote, &at);
                     assert_eq!(fs::read(root.join(ONE)).unwrap(), note, "{at}");
+                    // Another note sharing the ID on no named list does not
+                    // stand in for the relinked one.
+                    if matches!(op, "task complete" | "task reopen") {
+                        let other =
+                            format!("---\ntitle: Other\ngoogleTaskId: {}\n---\n", json!(ODD));
+                        put(&root, TWO, &other);
+                        let error = refused(&root, remote, &at);
+                        assert!(error.contains("0 notes carry"), "{at}: {error}");
+                    }
                 }
                 // A completion or reopening follows its note across a move.
                 if matches!(op, "task complete" | "task reopen") {
+                    let (_outer, root) = stuck(status, marker);
+                    fs::create_dir_all(root.join(TWO).parent().unwrap()).unwrap();
+                    fs::copy(root.join(ONE), root.join(TWO)).unwrap();
+                    let error = refused(&root, remote, &at);
+                    assert!(error.contains("2 notes carry"), "{at}: {error}");
+
+                    // The effect still counts after the note has changed.
+                    let (_outer, root) = stuck(status, marker);
+                    let note = fs::read_to_string(root.join(ONE)).unwrap();
+                    let (from, to) = if op == "task complete" {
+                        ("status: done", "status: active")
+                    } else {
+                        ("status: active", "status: done")
+                    };
+                    put(&root, ONE, &note.replace(from, to));
+                    confirm(&root, &id, remote).unwrap_or_else(|e| panic!("{at}: {e}"));
+                    run(&root, &["google drain".into()], 0, &at);
+
                     let (_outer, root) = stuck(status, marker);
                     fs::create_dir_all(root.join(MOVED).parent().unwrap()).unwrap();
                     fs::rename(root.join(ONE), root.join(MOVED)).unwrap();
@@ -4381,6 +4444,63 @@ mod gws_recovery {
             assert!(reason.ends_with(steps), "{op}: {reason}");
             assert!(steps.contains("google confirm --intent"), "{op}: {steps}");
         }
+    }
+
+    // A failed write-back of an unbound event waits for its link or its due
+    // time (Q1). Until then the hold names the live check as well.
+    #[test]
+    fn held_write_back_keeps_the_recovery_steps() {
+        for (linked, reason) in [
+            (false, "has no ledger entry or verified receipt"),
+            (true, "confirmed update is not due"),
+        ] {
+            let stub = Stub::new();
+            let (tmp, id) = pending("calendar unbound", &stub);
+            let root = tmp.path();
+            let mut record = get(root, &record_path(&id));
+            record["status"] = json!("retryNeeded");
+            record["attempts"] = json!(1);
+            record["lastError"] = json!(MARKERS[2]);
+            if linked {
+                record["nextRetryAt"] = json!("2999-01-01T00:00:00Z");
+            } else {
+                put(root, ONE, TIMED);
+            }
+            save(root, &record_path(&id), &record);
+            let calls = stub.calls().len();
+            let report = held(root, &id, reason);
+            let text = refusal(root, &["google", "retry", "--", &id]);
+            for text in [report["held"][&id].as_str().unwrap(), &text] {
+                assert!(
+                    text.contains("no gws or node process from that call is still running")
+                        && text.contains("google confirm --intent")
+                        && text.contains("docs/live-run.md"),
+                    "{text}"
+                );
+            }
+            assert_eq!(stub.calls().len(), calls);
+        }
+    }
+
+    // `--remote-id -- ID` would otherwise save the separator as the ID.
+    #[test]
+    fn a_separator_is_not_a_remote_id() {
+        let stub = Stub::new();
+        let (tmp, id) = pending("calendar insert", &stub);
+        let root = tmp.path();
+        let mut record = get(root, &record_path(&id));
+        record["status"] = json!("authBlocked");
+        record["attempts"] = json!(1);
+        record["lastError"] = json!(MARKERS[0]);
+        save(root, &record_path(&id), &record);
+        let before = snapshot(root);
+        let command = format!(
+            "atask --workspace . google confirm --intent {} --remote-id -- {id}",
+            intent(root)
+        );
+        let error = shell(root, &command, "").unwrap_err();
+        assert!(error.contains("remote ID for"), "{error}");
+        assert_eq!(snapshot(root), before);
     }
 
     // One test per operation, so they run side by side.
