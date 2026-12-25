@@ -202,7 +202,7 @@ impl Record {
         // .maru/today/outbox/<id>.json -> workspace root
         let root = self.path.ancestors().nth(4).unwrap_or(Path::new("."));
         format!(
-            "uncertain or interrupted record {id} has no matching receipt, so the gws call may or may not have been applied. First make sure no gws or node process from that call is still running. If the effect was applied, set REMOTE_ID to the ID of the item it changed and run `atask --workspace {root} google confirm --intent {intent} --remote-id=\"$REMOTE_ID\" -- {id}`, then google drain. Otherwise keep the record held and follow \"Recovering an uncertain live call\" in docs/live-run.md",
+            "uncertain or interrupted record {id} has no matching receipt, so the gws call may or may not have been applied. First follow steps 1 to 4 of \"Recovering an uncertain live call\" in docs/live-run.md: keep the desktop app closed, make sure no gws or node process from that call is still running and check the original note. If the effect was applied, set REMOTE_ID to the ID of the item it changed and run `atask --workspace {root} google confirm --intent {intent} --remote-id=\"$REMOTE_ID\" -- {id}`, then google drain. Otherwise keep the record held and follow step 5 there",
             root = quoted(&root.display().to_string()),
             intent = crate::simulation::intent(&self.data)
         )
@@ -315,8 +315,11 @@ impl Record {
                     self.path.display()
                 );
             }
-            // Replay of a saved task ID also needs its live note link.
-            let link = if r["op"] == "upsert" && !self.new_insert() {
+            // An insert links whatever note is at its path. Replay of a saved
+            // task ID also needs its live note link.
+            let link = if self.new_insert() {
+                "check that its original note is at the record's taskPath (put it back if it moved; if another note is there, keep the record held), "
+            } else if r["op"] == "upsert" {
                 "check that its note carries the record's googleTaskId (look for the original note, which may have moved, and put it back at the record's taskPath; if another note is there, keep the record held; add the ID to the original only if no note carries that ID and it has none; if it has a different one, or another note carries the ID, stop and reconcile both), "
             } else {
                 ""
@@ -641,6 +644,7 @@ impl Workspace {
         id: &str,
         recorded: Option<&str>,
         current: Option<&str>,
+        distinct: fn(Option<&str>, Option<&str>) -> bool,
     ) -> Result<()> {
         for other in all_note_paths(self)? {
             if other == path {
@@ -653,9 +657,8 @@ impl Workspace {
             // Check the recorded list and any newer list the note will keep.
             let other_list = text(&doc, "googleTaskListId");
             ensure!(
-                distinct_task_lists(recorded, other_list.as_deref())
-                    && current
-                        .is_none_or(|list| distinct_task_lists(Some(list), other_list.as_deref())),
+                distinct(recorded, other_list.as_deref())
+                    && current.is_none_or(|list| distinct(Some(list), other_list.as_deref())),
                 "task {id} is linked at {other:?}. Reconcile that link or restore the original note at {path:?} before replay"
             );
         }
@@ -681,6 +684,7 @@ impl Workspace {
                 expected,
                 data["googleTaskListId"].as_str(),
                 current_list.as_deref(),
+                distinct_task_lists,
             )?;
         }
         if bind {
@@ -933,7 +937,12 @@ impl Workspace {
             "prepared task links changed at {path:?}. Restore the original task and list links before replay"
         );
         if !id.is_empty() {
-            self.check_other_task_links(path, id, list, current.as_deref())?;
+            // A transition matches its note as validate_task does.
+            let distinct: fn(Option<&str>, Option<&str>) -> bool = match op {
+                "complete" | "reopen" => |a, b| task_list(a) != task_list(b),
+                _ => distinct_task_lists,
+            };
+            self.check_other_task_links(path, id, list, current.as_deref(), distinct)?;
         }
         match op {
             "upsert" => Ok(true),

@@ -166,13 +166,13 @@ impl Gws {
                 status: "retryNeeded",
                 error: NOT_STARTED.into(),
             },
-            Run::Timeout { stopped, stdout } => {
+            Run::Timeout { stopped, streams } => {
                 let cause = format!("gws did not finish within {}s", self.timeout.as_secs());
                 // The client succeeded and named the item, but a process it
                 // left behind kept a pipe open. That ID proves the effect; a
                 // bare success does not, since the call may have still been
                 // running in the process that was stopped.
-                match named_id(&stdout, &existing) {
+                match named_id(&streams, &existing) {
                     Ok(Some(id)) => Called::Done(id),
                     _ if stopped => unknown(format!(
                         "{cause} and it and its child processes were stopped"
@@ -182,19 +182,21 @@ impl Gws {
                     )),
                 }
             }
-            // The timeout path drops such output, so both agree.
+            // The timeout path drops the output of these two, so both agree.
+            Run::Exit { streams, .. } if overflowed(&streams) => unknown(format!(
+                "gws printed more than {} MiB, so its result was not read",
+                OUTPUT_LIMIT >> 20
+            )),
             Run::Exit {
                 code: Some(0),
-                stdout,
-                stderr,
-            } if printed_error(&[&stdout, &stderr]) => {
+                streams,
+            } if printed_error(&streams) => {
                 unknown("gws reported an error and exited with status 0".into())
             }
             Run::Exit {
                 code: Some(0),
-                stdout,
-                ..
-            } => match named_id(&stdout, &existing) {
+                streams,
+            } => match named_id(&streams, &existing) {
                 Ok(Some(id)) => Called::Done(id),
                 Ok(None) if existing.is_empty() => {
                     unknown("gws succeeded without a readable result ID".into())
@@ -202,13 +204,9 @@ impl Gws {
                 Ok(None) => Called::Done(existing),
                 Err(conflict) => unknown(format!("gws succeeded but named {conflict}")),
             },
-            Run::Exit {
+            Run::Exit { code, streams } => classify(
                 code,
-                stdout,
-                stderr,
-            } => classify(
-                code,
-                &[&stdout, &stderr],
+                &streams,
                 record["op"]
                     .as_str()
                     .unwrap_or_default()
@@ -281,7 +279,7 @@ impl Gws {
                     #[cfg(windows)]
                     &job,
                 ),
-                stdout: Vec::new(),
+                streams: Default::default(),
             };
         };
         // A descendant can keep a pipe open after gws exits. The same
@@ -291,27 +289,23 @@ impl Gws {
         while readers.iter().flatten().any(|(h, _)| !h.is_finished()) {
             let now = Instant::now();
             if now >= deadline && now >= *last.get_or_insert(now + Duration::from_millis(500)) {
+                let stopped = kill_tree(
+                    &mut child,
+                    #[cfg(windows)]
+                    &job,
+                );
+                let streams = [seen(&readers[0]), seen(&readers[1])];
+                let settled = status.success() && !overflowed(&streams) && !printed_error(&streams);
                 return Run::Timeout {
-                    stopped: kill_tree(
-                        &mut child,
-                        #[cfg(windows)]
-                        &job,
-                    ),
-                    stdout: if status.success()
-                        && !printed_error(&[&seen(&readers[0]), &seen(&readers[1])])
-                    {
-                        seen(&readers[0])
-                    } else {
-                        Vec::new()
-                    },
+                    stopped,
+                    streams: if settled { streams } else { Default::default() },
                 };
             }
             thread::sleep(Duration::from_millis(20));
         }
         Run::Exit {
             code: status.code(),
-            stdout: seen(&readers[0]),
-            stderr: seen(&readers[1]),
+            streams: [seen(&readers[0]), seen(&readers[1])],
         }
     }
 }
@@ -466,22 +460,35 @@ mod job {
 
 enum Run {
     Spawn,
-    /// `stdout` is what a client that exited with success had printed. It is
-    /// empty when the client also printed an error, which contradicts it.
+    /// `streams` is what a client that exited with success had printed. It is
+    /// empty when the client also printed an error, which contradicts it, or
+    /// more than the limit.
     Timeout {
         stopped: bool,
-        stdout: Vec<u8>,
+        streams: Streams,
     },
     Exit {
         code: Option<i32>,
-        stdout: Vec<u8>,
-        stderr: Vec<u8>,
+        streams: Streams,
     },
+}
+
+/// What a call printed on stdout and stderr.
+type Streams = [Vec<u8>; 2];
+
+/// The most of one stream that is read as a result. A result is one event or
+/// task, far smaller than this.
+const OUTPUT_LIMIT: usize = 1 << 20;
+
+/// A cut stream may hide an error or another ID, so it settles nothing.
+fn overflowed(streams: &Streams) -> bool {
+    streams.iter().any(|out| out.len() > OUTPUT_LIMIT)
 }
 
 type Reader = (thread::JoinHandle<()>, Arc<Mutex<Vec<u8>>>);
 
-/// Collect a pipe where it can be read before the pipe closes.
+/// Collect a pipe where it can be read before the pipe closes. Past the limit
+/// it is still read, so the client never blocks, but no longer kept.
 fn drain(mut pipe: impl Read + Send + 'static) -> Reader {
     let out = Arc::new(Mutex::new(Vec::new()));
     let sink = Arc::clone(&out);
@@ -489,7 +496,12 @@ fn drain(mut pipe: impl Read + Send + 'static) -> Reader {
         let mut chunk = [0; 8192];
         loop {
             match pipe.read(&mut chunk) {
-                Ok(n) if n > 0 => sink.lock().unwrap().extend_from_slice(&chunk[..n]),
+                Ok(n) if n > 0 => {
+                    let mut kept = sink.lock().unwrap();
+                    if kept.len() <= OUTPUT_LIMIT {
+                        kept.extend_from_slice(&chunk[..n]);
+                    }
+                }
                 Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
                 _ => break,
             }
@@ -535,14 +547,14 @@ fn objects(out: &[u8]) -> Vec<Value> {
 /// reasons in `errors`. Loose text such as a warning proves nothing, so
 /// anything else, including a signal or a server error, stays held.
 /// A structured error in either stream contradicts a successful exit.
-fn printed_error(streams: &[&[u8]]) -> bool {
+fn printed_error(streams: &Streams) -> bool {
     streams
         .iter()
         .flat_map(|out| objects(out))
         .any(|value| value["error"].is_object())
 }
 
-fn classify(code: Option<i32>, streams: &[&[u8]], calendar: bool) -> Called {
+fn classify(code: Option<i32>, streams: &Streams, calendar: bool) -> Called {
     let Some(exit) = code else {
         return unknown("gws was terminated by a signal".into());
     };
@@ -624,26 +636,32 @@ fn rejection(error: &Value, calendar: bool) -> Option<(&'static str, &'static st
 }
 
 /// The item a successful client named, or why its results settle nothing.
-/// Every result must agree with the saved ID, or with the first one printed
-/// when the record has none.
-fn named_id(out: &[u8], existing: &str) -> Result<Option<String>, &'static str> {
-    let first = created_id(out);
+/// The result is read from stdout. Every ID on either stream must agree with
+/// the saved ID, or with that result when the record has none.
+fn named_id(streams: &Streams, existing: &str) -> Result<Option<String>, &'static str> {
+    let first = created_id(&streams[0]);
     let (expected, conflict) = if existing.is_empty() {
         (first.as_deref(), "more than one item")
     } else {
         (Some(existing), "another item than the saved ID")
     };
     let agree = |id: String| expected.is_none_or(|e| e == id);
-    if objects(out).iter().filter_map(result_id).all(agree) {
+    let mut printed = streams.iter().flat_map(|out| objects(out));
+    if printed.all(|value| result_id(&value).is_none_or(agree)) {
         Ok(first)
     } else {
         Err(conflict)
     }
 }
 
+/// The first ID among the whole JSON values a client printed, so a progress
+/// object may come first. Reading stops at anything else: past it, an object
+/// may be a part of a broken result, such as an attendee with an ID.
 fn created_id(out: &[u8]) -> Option<String> {
-    let mut stream = serde_json::Deserializer::from_slice(out).into_iter::<Value>();
-    result_id(&stream.next()?.ok()?)
+    serde_json::Deserializer::from_slice(out)
+        .into_iter::<Value>()
+        .map_while(Result::ok)
+        .find_map(|value| result_id(&value))
 }
 
 fn result_id(value: &Value) -> Option<String> {
@@ -779,11 +797,11 @@ mod tests {
         )
         .unwrap();
         let start = Instant::now();
-        let Run::Timeout { stopped, stdout } = gws.run(&[]) else {
+        let Run::Timeout { stopped, streams } = gws.run(&[]) else {
             panic!("the child did not hold the pipe until the timeout");
         };
         assert!(stopped && start.elapsed() < Duration::from_secs(8));
-        assert_eq!(created_id(&stdout).as_deref(), Some("evt-job"));
+        assert_eq!(created_id(&streams[0]).as_deref(), Some("evt-job"));
         assert!(dir.path().join("started").exists());
         // Left alone, the child would write this about 8s after it started.
         thread::sleep(Duration::from_secs(7));
@@ -958,13 +976,17 @@ mod tests {
             let Called::Failed {
                 status: s,
                 error: e,
-            } = classify(Some(1), &[out.as_bytes(), err.as_bytes()], calendar)
+            } = classify(Some(1), &[out.into(), err.into()], calendar)
             else {
                 panic!("{out} {err}");
             };
             assert!(s == status && e.starts_with(error), "{out} {err}: {s} {e}");
         }
-        let killed = classify(None, &[br#"{"error":{"code":400}}"#], true);
+        let killed = classify(
+            None,
+            &[br#"{"error":{"code":400}}"#.to_vec(), Vec::new()],
+            true,
+        );
         assert!(matches!(killed, Called::Failed { error, .. } if error.starts_with(UNKNOWN)));
     }
 }

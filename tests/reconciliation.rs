@@ -1754,9 +1754,9 @@ fn unrecognized_errors_require_verification_before_manual_retry() {
             "{reason}"
         );
         let next = if status == "ready" {
-            "Verify nothing was applied for this record, then clear lastError and run google drain"
+            "Verify nothing was applied for this record, then check that its original note is at the record's taskPath (put it back if it moved; if another note is there, keep the record held), clear lastError and run google drain"
         } else {
-            "Verify nothing was applied for this record, then clear lastError and run google retry pending"
+            "Verify nothing was applied for this record, then check that its original note is at the record's taskPath (put it back if it moved; if another note is there, keep the record held), clear lastError and run google retry pending"
         };
         assert!(reason.contains(next), "{reason}");
         refused(root, &["google", "retry", "pending"], next);
@@ -3401,7 +3401,9 @@ case "$mode" in
   slow) sleep 5; printf '{{"id":"late"}}\n' ;;
   garbled) printf 'not json {SECRET}\n' ;;
   say) cat "$here/say" ;;
-  saylate) (sleep 5) & cat "$here/say" ;;
+  tell) cat "$here/say"; cat "$here/tell" >&2 ;;
+  telllate) (sleep 5) & cat "$here/say"; cat "$here/tell" >&2 ;;
+  flood) cat "$here/say"; head -c 3000000 /dev/zero | tr '\0' ' ' ;;
   behind) sleep 30 >/dev/null & printf '{{"id":"evt-behind"}}\n' ;;
   other) printf '{{"id":"evt-other"}}\n' ;;
   othersoon) (sleep 1.2) & printf '{{"id":"evt-other"}}\n' ;;
@@ -3635,7 +3637,7 @@ fn gws_failures_map_to_recognized_states_without_leaking_output() {
         if error.starts_with("provider_permission_denied:") {
             let text = refusal(root, &["google", "retry", &id]);
             let steps = format!(
-                "so nothing was applied. Restore the access that lastError in google status names, then clear lastError and run google retry {id}, then google drain"
+                "so nothing was applied. Restore the access that lastError in google status names, then check that its original note is at the record's taskPath (put it back if it moved; if another note is there, keep the record held), clear lastError and run google retry {id}, then google drain"
             );
             assert!(text.contains(&steps), "{mode}: {text}");
             let mut record = record;
@@ -4071,15 +4073,26 @@ fn gws_results_that_disagree_stay_unknown() {
         "provider_outcome_unknown: gws succeeded but named another item than the saved ID";
     // The first insert of the stub is evt-1, which the patch then saves.
     let (same, other) = (r#"{"id":"evt-1"}"#, r#"{"id":"evt-2"}"#);
-    for (patch, say, reason) in [
-        (false, format!("{same}{other}"), Some(MANY)),
-        (false, format!("{same}\n{same}"), None),
-        (true, format!("{same}{other}"), Some(OTHER)),
-        (true, format!("{{}}\n{other}"), Some(OTHER)),
-        (true, format!("{same}{same}"), None),
+    const NONE: &str = "provider_outcome_unknown: gws succeeded without a readable result ID";
+    // A result cut off inside an attendee names no item.
+    let torn = r#"{"attendees":[{"id":"evt-2"}"#;
+    for (patch, say, tell, reason) in [
+        (false, format!("{same}{other}"), "", Some(MANY)),
+        (false, format!("{same}\n{same}"), "", None),
+        (false, format!("{{}}\n{same}"), "", None),
+        (false, format!("{{}}\n{same}{other}"), "", Some(MANY)),
+        (false, torn.into(), "", Some(NONE)),
+        (false, same.into(), other, Some(MANY)),
+        (false, same.into(), same, None),
+        (false, String::new(), other, Some(NONE)),
+        (true, format!("{same}{other}"), "", Some(OTHER)),
+        (true, format!("{{}}\n{other}"), "", Some(OTHER)),
+        (true, format!("{same}{same}"), "", None),
+        (true, same.into(), other, Some(OTHER)),
+        (true, "{}".into(), other, Some(OTHER)),
     ] {
-        for mode in ["say", "saylate"] {
-            let at = format!("{mode}, patch {patch}, {say}");
+        for mode in ["tell", "telllate"] {
+            let at = format!("{mode}, patch {patch}, {say}, {tell}");
             let stub = Stub::new();
             let tmp = live(&json!({"notes":{(ONE):TIMED}}), &stub);
             let root = tmp.path();
@@ -4092,13 +4105,14 @@ fn gws_results_that_disagree_stay_unknown() {
             }
             let id = pending_for(root, ONE)["id"].as_str().unwrap().to_owned();
             fs::write(stub.dir.path().join("say"), &say).unwrap();
+            fs::write(stub.dir.path().join("tell"), tell).unwrap();
             stub.mode(mode);
             let report = run(root, DRAIN);
             let Some(reason) = reason else {
                 assert_eq!(report["synced"], json!([id]), "{at}: {report}");
                 continue;
             };
-            let reason = if mode == "say" { reason } else { LATE };
+            let reason = if mode == "tell" { reason } else { LATE };
             let held = report["held"][&id].as_str().unwrap();
             assert!(held.starts_with(reason), "{at}: {report}");
             assert!(
@@ -4107,6 +4121,32 @@ fn gws_results_that_disagree_stay_unknown() {
             );
         }
     }
+}
+
+// Output past the limit may hide an error or another ID, so nothing before it
+// settles the call. The client is still read to the end.
+#[cfg(unix)]
+#[test]
+fn gws_output_past_the_limit_is_not_a_result() {
+    use gws_stub::*;
+    let stub = Stub::new();
+    let tmp = live(&json!({"notes":{(ONE):TIMED}}), &stub);
+    let root = tmp.path();
+    ok(root, PUBLISH);
+    let id = pending_for(root, ONE)["id"].as_str().unwrap().to_owned();
+    fs::write(stub.dir.path().join("say"), r#"{"id":"evt-1"}"#).unwrap();
+    stub.mode("flood");
+    assert_eq!(run(root, DRAIN)["synced"], json!([]));
+    let error = get(root, &record_path(&id))["lastError"].clone();
+    assert!(
+        error
+            .as_str()
+            .unwrap()
+            .starts_with("provider_outcome_unknown: gws printed more than 1 MiB"),
+        "{error}"
+    );
+    assert_eq!(ok(root, DRAIN)["synced"], json!([]));
+    assert_eq!(stub.calls().len(), 1);
 }
 
 // Issue #19: every held live record prints the same recovery. One table runs
@@ -4310,7 +4350,7 @@ mod gws_recovery {
                     intent(&root)
                 );
                 let expected = format!(
-                    "uncertain or interrupted record {id} has no matching receipt, so the gws call may or may not have been applied. First make sure no gws or node process from that call is still running. If the effect was applied, set REMOTE_ID to the ID of the item it changed and run `{command}`, then google drain. Otherwise keep the record held and follow \"Recovering an uncertain live call\" in docs/live-run.md"
+                    "uncertain or interrupted record {id} has no matching receipt, so the gws call may or may not have been applied. First follow steps 1 to 4 of \"Recovering an uncertain live call\" in docs/live-run.md: keep the desktop app closed, make sure no gws or node process from that call is still running and check the original note. If the effect was applied, set REMOTE_ID to the ID of the item it changed and run `{command}`, then google drain. Otherwise keep the record held and follow step 5 there"
                 );
                 assert!(text.contains(&expected), "{at}: {text}");
 
@@ -4373,7 +4413,7 @@ mod gws_recovery {
                 }
                 // An upsert needs its note back at the recorded path, both
                 // to confirm and to release.
-                if matches!(op, "task patch" | "task unlinked") {
+                if matches!(op, "task insert" | "task patch" | "task unlinked") {
                     let moved = |root: &Path| {
                         fs::create_dir_all(root.join(MOVED).parent().unwrap()).unwrap();
                         fs::rename(root.join(ONE), root.join(MOVED)).unwrap();
@@ -4391,7 +4431,9 @@ mod gws_recovery {
                     run(&root, &["google drain".into()], 0, &at);
 
                     let (_outer, root) = stuck(status, marker);
-                    relink(&root, ODD);
+                    if !insert {
+                        relink(&root, ODD);
+                    }
                     moved(&root);
                     clear(&root);
                     let before = stub.calls().len();
@@ -4458,6 +4500,11 @@ mod gws_recovery {
                 assert_eq!(
                     text.contains("check that its note carries"),
                     unlinked || op == "task patch",
+                    "{at}: {text}"
+                );
+                assert_eq!(
+                    text.contains("check that its original note is at"),
+                    insert,
                     "{at}: {text}"
                 );
             }
@@ -4676,15 +4723,22 @@ mod gws_recovery {
                 if let Err(error) = confirmed {
                     assert!(error.contains("2 notes carry"), "{at}: {error}");
                 }
-                let (_outer, root) = prepare(None);
-                put(&root, TWO, &note(second));
-                let before = stub.calls().len();
-                if clash {
-                    held(&root, &id, "ambiguous task");
-                } else {
-                    assert_eq!(ok(&root, DRAIN)["synced"], json!([id]), "{at}");
+                // A preparation decides the same way as a ready record.
+                for (state, reason) in [("ready", "ambiguous task"), ("prepared", "is linked at")] {
+                    let (_outer, root) = prepare(None);
+                    let mut record = get(&root, &record_path(&id));
+                    record["status"] = json!(state);
+                    save(&root, &record_path(&id), &record);
+                    put(&root, TWO, &note(second));
+                    let before = stub.calls().len();
+                    if clash {
+                        held(&root, &id, reason);
+                    } else {
+                        assert_eq!(ok(&root, DRAIN)["synced"], json!([id]), "{at}, {state}");
+                    }
+                    let sent = stub.calls().len() - before;
+                    assert_eq!(sent, usize::from(!clash), "{at}, {state}");
                 }
-                assert_eq!(stub.calls().len() - before, usize::from(!clash), "{at}");
             }
         }
     }
