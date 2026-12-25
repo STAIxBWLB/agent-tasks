@@ -302,7 +302,7 @@ impl Holds {
             .get_or_insert_with(|| format!("insert {} remains unresolved. {reason}", record.id()));
     }
 
-    fn reason(&self, record: &Record) -> Option<&str> {
+    pub fn reason(&self, record: &Record) -> Option<&str> {
         if let Some(reason) = self.reasons.get(record.id()) {
             return Some(reason);
         }
@@ -316,10 +316,15 @@ impl Holds {
         }
     }
 
-    pub fn inspect(ws: &Workspace, sim: &Simulation, ledger: &Ledger, records: &[Record]) -> Self {
+    pub fn inspect<'a>(
+        ws: &Workspace,
+        sim: &Simulation,
+        ledger: &Ledger,
+        records: impl IntoIterator<Item = &'a Record>,
+    ) -> Self {
         let mut holds = Self::default();
         let mut inserts = BTreeMap::new();
-        for record in records.iter().filter(|r| r.data["status"] != "synced") {
+        for record in records.into_iter().filter(|r| r.data["status"] != "synced") {
             let r = &record.data;
             let id = record.id();
             let path = r["taskPath"].as_str().unwrap();

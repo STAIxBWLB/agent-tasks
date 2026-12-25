@@ -116,7 +116,7 @@ impl Ledger {
     pub fn confirmed_owner(&self, ws: &Workspace, sim: &Simulation, r: &Value) -> Result<String> {
         let dest = Self::destination(sim, r)?;
         let id = r["googleTaskId"].as_str().unwrap();
-        let owner = live_owner(ws, sim, id, dest)?;
+        let owner = live_owner(ws, sim, id, dest, false)?;
         self.check_insert_path(&owner, dest, Some(id))?;
         ws.ensure_unclaimed(&read_replay_note(ws, &owner)?)?;
         Ok(owner)
@@ -193,7 +193,7 @@ impl Ledger {
             })? {
                 path.to_owned()
             } else {
-                live_owner(ws, sim, id, dest)
+                live_owner(ws, sim, id, dest, true)
                     .with_context(|| format!("calendar upsert {} has no note at {path:?}. Restore the original note or reconcile its move, then run google drain", r["id"]))?
             };
             let entry = &self.0["events"][id];
@@ -370,7 +370,7 @@ fn all_day_hold(id: &str, path: &str) -> String {
     } else {
         (
             format!("event {id} is synced"),
-            ", or set status: cancelled to delete the event (an update already queued for it is sent first)",
+            ". To delete the event instead, set status: cancelled and keep the note at this path until google drain has sent any queued update, then run calendar sync and google drain",
         )
     };
     format!(
@@ -621,7 +621,14 @@ fn delete_targets(
 
 // Both a linked retry and a moved receipt need a unique, live backref.
 // Ignored files participate in this check too.
-fn live_owner(ws: &Workspace, sim: &Simulation, id: &str, dest: &str) -> Result<String> {
+// Settling a receipt changes only local files, so an all-day note may own it.
+fn live_owner(
+    ws: &Workspace,
+    sim: &Simulation,
+    id: &str,
+    dest: &str,
+    settling: bool,
+) -> Result<String> {
     let mut owner = None;
     for path in all_note_paths(ws)? {
         let doc = read_replay_note(ws, &path)?;
@@ -637,7 +644,8 @@ fn live_owner(ws: &Workspace, sim: &Simulation, id: &str, dest: &str) -> Result<
             "event {id} at {path:?} targets another calendar. Check the destination before replay"
         );
         ensure!(
-            !cancelled(&doc) && payload(&doc, &path, sim)?.is_some(),
+            !cancelled(&doc)
+                && ((settling && all_day(&doc, &path)?) || payload(&doc, &path, sim)?.is_some()),
             "event {id} at {path:?} is inactive. Reconcile the timed note before replay"
         );
         owner = Some(path);
@@ -710,6 +718,27 @@ fn plan_sync(
         .iter()
         .filter(|r| r.calendar() && r.data["status"] != "synced")
         .collect();
+    // Drain settles receipts first and then decides which records to hold.
+    let mut settled = BTreeSet::new();
+    for record in &pending {
+        let id = record.id();
+        if !sim.has_receipt(id) || record.link_retry(sim, ledger) {
+            continue;
+        }
+        match ws.preflight(sim, ledger, record) {
+            Ok(_) => {
+                holds.reasons.remove(id);
+                settled.insert(id);
+            }
+            Err(error) => {
+                holds.reasons.insert(id.into(), format!("{error:#}"));
+            }
+        }
+    }
+    let unsettled = (!settled.is_empty()).then(|| {
+        let left = records.iter().filter(|r| !settled.contains(r.id()));
+        Holds::inspect(ws, sim, ledger, left)
+    });
     let mut receipt_ids = BTreeSet::new();
     let mut replays = Vec::new();
     for record in &pending {
@@ -726,17 +755,18 @@ fn plan_sync(
             // independent adoption must not publish an unverified binding.
             receipt_ids.insert(format!("fake-{}", crate::revision(record.id().as_bytes())));
         }
-        if record.data["status"] == "prepared" || sim.has_receipt(record.id()) {
-            match ws.preflight(sim, ledger, record) {
-                Ok(_) if sim.has_receipt(record.id()) => {
-                    holds.reasons.remove(record.id());
-                }
-                Ok(_) => {}
-                Err(error) => {
-                    holds
-                        .reasons
-                        .insert(record.id().into(), format!("{error:#}"));
-                }
+        if sim.has_receipt(record.id()) {
+            continue;
+        }
+        // An unresolved insert also holds every other new insert.
+        let reason = unsettled.as_ref().unwrap_or(&holds).reason(record);
+        if let Some(reason) = reason.map(str::to_owned) {
+            holds.reasons.insert(record.id().into(), reason);
+        } else if record.data["status"] == "prepared" {
+            if let Err(error) = ws.preflight(sim, ledger, record) {
+                holds
+                    .reasons
+                    .insert(record.id().into(), format!("{error:#}"));
             }
         } else if let Err(error) = record.check_replay(sim, ledger, false) {
             holds
@@ -947,13 +977,11 @@ fn plan_sync(
             continue;
         }
         let r = &record.data;
-        let checked = match &unreadable {
-            Some(reason) if r["op"] == "calendarDelete" => Err(anyhow::anyhow!(reason.clone())),
-            _ => ledger
-                .authorize(sim, r, None)
-                .and_then(|()| ledger.validate_note(ws, sim, r, None, Some(&links)))
-                .map(drop),
-        };
+        // A delete needs every link. Reread the notes if the scan missed any.
+        let links = (r["op"] != "calendarDelete" || unreadable.is_none()).then_some(&links);
+        let checked = ledger
+            .authorize(sim, r, None)
+            .and_then(|()| ledger.validate_note(ws, sim, r, None, links));
         if let Err(error) = checked {
             holds
                 .reasons

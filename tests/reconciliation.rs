@@ -2706,6 +2706,38 @@ fn assert_prepared_hold(reason: &str, cause: &str) {
     );
 }
 
+// Preview must report every hold that the next drain reports, also with another
+// insert queued before or after the record.
+fn preview_matches_drain(root: &Path, case: &str, extra: Option<&str>) {
+    let tmp = TempDir::new().unwrap();
+    let copy = tmp.path();
+    for (path, raw) in snapshot(root) {
+        let target = copy.join(path.strip_prefix(root).unwrap());
+        if path.is_dir() {
+            fs::create_dir_all(target).unwrap();
+            continue;
+        }
+        fs::create_dir_all(target.parent().unwrap()).unwrap();
+        fs::write(target, raw).unwrap();
+    }
+    if let Some(id) = extra {
+        put(copy, "calendar/extra.md", TIMED);
+        save(
+            copy,
+            &record_path(id),
+            &insert_record(true, id, "calendar/extra.md"),
+        );
+    }
+    let plan = ok(copy, PREVIEW);
+    let report = ok(copy, DRAIN);
+    for id in [Some(case), extra].into_iter().flatten() {
+        assert_eq!(
+            plan["held"][id], report["held"][id],
+            "{case} with {extra:?}"
+        );
+    }
+}
+
 fn recovery_case(row: [&str; 11]) {
     let [
         case,
@@ -2863,6 +2895,11 @@ fn recovery_case(row: [&str; 11]) {
             if final_ids.starts_with("move ") || (result == "sent" && key == "U") {
                 assert!(preview["held"][case].is_null(), "{preview}");
             }
+        }
+    }
+    if calendar && result != "replaced" {
+        for extra in [None, Some("00"), Some("zz")] {
+            preview_matches_drain(root, case, extra);
         }
     }
     let report = serde_json::to_value(ws.drain().unwrap()).unwrap();
@@ -3864,6 +3901,12 @@ fn preview_and_replay_hold_the_same_queued_deletes() {
         assert!(reason.contains(TWO), "{case} {plan}");
         assert_eq!(held(root, &queued, TWO)["held"][&queued], reason, "{case}");
         assert_eq!(get(root, STATE), before, "{case}");
+        // An unreadable note later in the scan does not change the reason.
+        let ignore = fs::read_to_string(root.join(".maruignore")).unwrap();
+        put(root, ".maruignore", &format!("{ignore}\ncalendar/zz.md"));
+        put(root, "calendar/zz.md", broken);
+        let reason = ok(root, PREVIEW)["held"][&queued].clone();
+        assert_eq!(held(root, &queued, "")["held"][&queued], reason, "{case}");
         if *copy != broken {
             let both = plan["held"]["calendarEvent:evt-a"].as_str().unwrap();
             assert!(both.contains(ONE) && both.contains(TWO), "{case} {plan}");
@@ -3899,7 +3942,11 @@ fn cancelling_an_all_day_note_sends_the_queued_update_and_then_deletes() {
     let queued = pending_for(root, ONE)["id"].as_str().unwrap().to_owned();
     let all_day = timed.replace("2026-07-21T10:00:00Z", "2026-07-21");
     put(root, ONE, &all_day);
-    held(root, &queued, "already queued for it is sent first");
+    held(
+        root,
+        &queued,
+        "until google drain has sent any queued update",
+    );
     put(
         root,
         ONE,
@@ -3909,4 +3956,79 @@ fn cancelling_an_all_day_note_sends_the_queued_update_and_then_deletes() {
     assert_eq!(ok(root, PUBLISH)["counts"]["deletes"], 1);
     ok(root, DRAIN);
     assert_eq!(get(root, LEDGER)["events"], json!({}));
+}
+
+#[test]
+fn preview_lists_inserts_that_wait_for_a_duplicated_owner() {
+    // The retry has a saved event ID, but two notes claim it.
+    for (first, other) in [("aa", "zz"), ("zz", "aa")] {
+        for (ignored, copy) in [(true, TIMED), (false, ALL_DAY)] {
+            let tmp = fixture(&json!({"notes":{
+                (ONE):linked(TIMED, "U"),
+                (TWO):TIMED,
+                "calendar/copy.md":linked(copy, "U")
+            }}));
+            let root = tmp.path();
+            if ignored {
+                put(root, ".maruignore", "calendar/copy.md");
+            }
+            let mut retry = insert_record(true, first, ONE);
+            retry["status"] = json!("retryNeeded");
+            retry["googleTaskId"] = json!("U");
+            retry["attempts"] = json!(1);
+            retry["lastError"] = json!("calendar_writeback_failed: simulated");
+            retry["nextRetryAt"] = json!("2000-01-01T00:00:00Z");
+            save(root, &record_path(first), &retry);
+            save(root, &record_path(other), &insert_record(true, other, TWO));
+            let plan = ok(root, PREVIEW);
+            let report = held(root, other, "remains unresolved");
+            for id in [first, other] {
+                assert!(report["held"][id].is_string(), "{report}");
+                assert_eq!(plan["held"][id], report["held"][id], "{plan}");
+            }
+            assert_eq!(get(root, STATE)["calls"], json!([]));
+        }
+    }
+}
+
+#[test]
+fn preview_does_not_hold_inserts_for_a_receipt_that_settles() {
+    let tmp = pair();
+    let root = tmp.path();
+    ok(root, PUBLISH);
+    let one = pending_for(root, ONE);
+    let two = pending_for(root, TWO);
+    let (one_id, two_id) = (one["id"].as_str().unwrap(), two["id"].as_str().unwrap());
+    fs::remove_file(root.join(record_path(two_id))).unwrap();
+    ok(root, DRAIN);
+    // Interrupted after the call. Its receipt settles before new inserts run.
+    save(root, &record_path(one_id), &one);
+    save(root, &record_path(two_id), &two);
+    assert_eq!(ok(root, PREVIEW)["held"], json!({}));
+    assert_eq!(ok(root, DRAIN)["synced"].as_array().unwrap().len(), 2);
+}
+
+#[test]
+fn a_receipt_settles_on_a_moved_all_day_note_without_a_call() {
+    let tmp = fixture(&json!({"notes":{(ONE):TIMED}}));
+    let root = tmp.path();
+    ok(root, PUBLISH);
+    let queued = pending_for(root, ONE);
+    let id = queued["id"].as_str().unwrap();
+    ok(root, DRAIN);
+    let state = get(root, STATE);
+    let event = state["receipts"][id]["result"].as_str().unwrap();
+    save(root, &record_path(id), &queued);
+    fs::remove_file(root.join(ONE)).unwrap();
+    let note = linked(ALL_DAY, event);
+    put(root, MOVED, &note);
+    assert!(ok(root, PREVIEW)["held"][id].is_null());
+    assert_eq!(ok(root, DRAIN)["synced"], json!([id]));
+    assert_eq!(get(root, STATE), state);
+    assert_eq!(get(root, LEDGER)["events"][event]["relPath"], MOVED);
+    assert_eq!(fs::read_to_string(root.join(MOVED)).unwrap(), note);
+    // The event itself stays held while its note is all-day.
+    let plan = ok(root, PREVIEW);
+    assert!(plan["held"][format!("calendarEvent:{event}")].is_string());
+    assert_eq!(plan["counts"]["deletes"], 0);
 }
