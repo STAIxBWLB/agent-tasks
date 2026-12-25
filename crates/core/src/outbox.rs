@@ -803,7 +803,7 @@ impl Workspace {
             {
                 bail!("{reason}");
             }
-            let targets = ledger.validate_note(self, sim, data, receipt.as_deref())?;
+            let targets = ledger.validate_note(self, sim, data, receipt.as_deref(), None)?;
             return Ok(Replay::Apply { receipt, targets });
         }
         if data["op"] == "upsert" {

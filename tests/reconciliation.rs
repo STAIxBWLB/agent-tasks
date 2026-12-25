@@ -3628,7 +3628,10 @@ fn a_synced_event_is_held_while_its_note_is_all_day() {
         }
         let state = get(root, STATE);
         let plan = preview_then_publish(root);
-        assert!(plan["held"].to_string().contains(ONE), "{plan}");
+        let event = format!("calendarEvent:{id}");
+        let reason = plan["held"][&event].as_str().unwrap();
+        assert!(reason.contains(ONE), "{plan}");
+        assert_eq!(plan["held"].as_object().unwrap().len(), 1, "{plan}");
         assert_eq!(plan["counts"]["deletes"], 0);
         assert_eq!(plan["counts"]["patches"], 0);
         assert_eq!(ok(root, DRAIN)["synced"], json!([]));
@@ -3643,6 +3646,10 @@ fn a_synced_event_is_held_while_its_note_is_all_day() {
         assert_eq!(ok(root, PUBLISH)["counts"]["deletes"], 1);
         let queued = pending_for(root, ONE)["id"].as_str().unwrap().to_owned();
         put(root, ONE, &all_day);
+        if ignored {
+            put(root, ".maruignore", ONE);
+        }
+        assert!(ok(root, PREVIEW)["held"][&event].is_string());
         held(root, &queued, ONE);
         assert_eq!(get(root, STATE), state);
         // The printed way to delete the event works.
@@ -3734,4 +3741,91 @@ fn a_duplicate_link_added_after_queueing_is_held_before_any_send() {
             assert_eq!(ok(root, DRAIN)["synced"], json!([queued]));
         }
     }
+}
+
+#[test]
+fn preview_and_replay_hold_the_same_queued_updates() {
+    let owner = linked(TIMED, "evt-x").replace("Initial", "Edited");
+    let untimed = linked("---\ntitle: Copy\n---\n", "evt-x");
+    let broken = untimed.replacen("---\n", "---\ncalendarId: [a, b]\n", 1);
+    let all_day = owner.replace("2026-07-21T10:00:00Z", "2026-07-21");
+    assert_ne!(all_day, owner);
+    let no_copy = "---\ntitle: Copy\n---\n";
+    // (owner note, other note, ignored path, path the reason must name)
+    let cases = [
+        (all_day.as_str(), no_copy, None, ONE),
+        (&all_day, no_copy, Some(ONE), ONE),
+        (&owner, &untimed, None, TWO),
+        (&owner, &untimed, Some(ONE), TWO),
+        (&owner, &untimed, Some(TWO), TWO),
+        (&owner, &broken, Some(TWO), TWO),
+    ];
+    for (i, (note, copy, ignored, named)) in cases.into_iter().enumerate() {
+        let tmp = fixture(&json!({"notes":{(ONE):linked(TIMED, "evt-x")}}));
+        let root = tmp.path();
+        ok(root, PUBLISH);
+        put(root, ONE, &owner);
+        assert_eq!(ok(root, PUBLISH)["counts"]["patches"], 1);
+        let queued = pending_for(root, ONE)["id"].as_str().unwrap().to_owned();
+        put(root, ONE, note);
+        put(root, TWO, copy);
+        put(root, ".maruignore", ignored.unwrap_or_default());
+        let plan = ok(root, PREVIEW);
+        let reason = plan["held"][&queued].as_str().unwrap_or_default();
+        assert!(reason.contains(ONE) && reason.contains(named), "{i} {plan}");
+        assert_eq!(held(root, &queued, named)["held"][&queued], reason, "{i}");
+        assert_eq!(get(root, STATE)["calls"], json!([]), "{i}");
+        // The named note is repaired: both agree that the update may run.
+        put(root, ONE, &owner);
+        put(root, TWO, no_copy);
+        assert_eq!(ok(root, PREVIEW)["held"], json!({}), "{i}");
+        assert_eq!(ok(root, DRAIN)["synced"], json!([queued]), "{i}");
+    }
+}
+
+#[test]
+fn an_all_day_note_holds_a_queued_insert_but_not_a_verified_receipt() {
+    let tmp = fixture(&json!({"notes":{(ONE):TIMED}}));
+    let root = tmp.path();
+    ok(root, PUBLISH);
+    let queued = pending_for(root, ONE)["id"].as_str().unwrap().to_owned();
+    put(root, ONE, ALL_DAY);
+    assert!(
+        ok(root, PREVIEW)["held"][&queued]
+            .as_str()
+            .unwrap()
+            .contains("all-day")
+    );
+    held(root, &queued, "all-day");
+    assert_eq!(get(root, STATE)["calls"], json!([]));
+    // A call that already succeeded still settles locally.
+    put(root, ONE, TIMED);
+    let before = get(root, &record_path(&queued));
+    ok(root, DRAIN);
+    fs::write(
+        root.join(record_path(&queued)),
+        serde_json::to_vec(&before).unwrap(),
+    )
+    .unwrap();
+    fs::remove_file(root.join(LEDGER)).unwrap();
+    put(root, ONE, ALL_DAY);
+    assert_eq!(ok(root, DRAIN)["synced"], json!([queued]));
+    assert_eq!(get(root, STATE)["calls"].as_array().unwrap().len(), 1);
+}
+
+#[test]
+fn a_held_delete_names_the_note_with_an_invalid_start() {
+    let tmp = fixture(&json!({"notes":{(ONE):linked(TIMED, "evt-x")}}));
+    let root = tmp.path();
+    ok(root, PUBLISH);
+    put(root, ONE, &linked("---\ntitle: Initial\n---\n", "evt-x"));
+    assert_eq!(ok(root, PUBLISH)["counts"]["deletes"], 1);
+    let queued = pending_for(root, ONE)["id"].as_str().unwrap().to_owned();
+    fs::remove_file(root.join(ONE)).unwrap();
+    put(
+        root,
+        MOVED,
+        &linked("---\ncalendarStart: [a, b]\n---\n", "evt-x"),
+    );
+    held(root, &queued, MOVED);
 }
