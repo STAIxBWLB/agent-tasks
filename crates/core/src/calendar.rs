@@ -84,7 +84,12 @@ impl Ledger {
         r["op"] == "calendarUpsert"
             && r["googleTaskId"]
                 .as_str()
-                .is_some_and(|id| !id.is_empty() && self.0["events"].get(id).is_none())
+                .is_some_and(|id| !id.is_empty() && !self.owns(id))
+    }
+
+    /// Whether the ledger has an entry for this event ID.
+    pub fn owns(&self, id: &str) -> bool {
+        self.0["events"].get(id).is_some()
     }
 
     fn check_insert_path(&self, path: &str, dest: &str, receipt: Option<&str>) -> Result<()> {

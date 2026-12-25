@@ -300,8 +300,13 @@ impl Record {
             } else {
                 ""
             };
+            if crate::provider::permission_denied(error) {
+                bail!(
+                    "the provider refused the request of record {id}, so nothing was applied. Restore the access that lastError in google status names, then {link}clear lastError and run {next}"
+                );
+            }
             bail!(
-                "record {id} has an unrecognized lastError and an uncertain outcome. Inspect it with google status. Verify nothing was sent for this record, then {link}clear lastError and run {next}. If you cannot verify that, keep the record held"
+                "record {id} has an unrecognized lastError and an uncertain outcome. Inspect it with google status. Verify nothing was applied for this record, then {link}clear lastError and run {next}. If you cannot verify that, keep the record held"
             );
         }
         ensure!(
@@ -416,6 +421,15 @@ impl Holds {
                     Err(error) => missing = Some(format!("{error:#}")),
                     Ok(_) => {}
                 }
+            }
+            // Restoring the note is not enough when a live call may have landed.
+            if let Some(reason) = &mut missing
+                && sim.live()
+                && r["status"] != "prepared"
+                && record.effect_unrecorded()
+                && !sim.has_receipt(id)
+            {
+                *reason = format!("{reason}. {}", record.live_recovery());
             }
             if let Some(reason) = &missing {
                 holds.reasons.insert(id.into(), reason.clone());
@@ -732,9 +746,26 @@ impl Workspace {
             },
             "remote ID for {id} must be the ID of the item this record created, or exactly its saved googleTaskId"
         );
+        // A receipt settles these without the ownership checks a new call
+        // gets, so they are made here.
+        let saved = r["googleTaskId"].as_str().unwrap();
         ensure!(
-            record.new_insert() || !ledger.unbound(r),
-            "saved ID on {id} has no ledger binding. Reconcile ownership as docs/outbox-recovery.md Q1 describes before confirming"
+            record.new_insert() || !record.calendar() || ledger.owns(saved),
+            "saved event ID on {id} has no ledger entry. Restore its ownership as docs/outbox-recovery.md Q1 describes before confirming"
+        );
+        let linked = |path: &String| {
+            self.task_note(path).is_ok_and(|doc| {
+                text(&doc, "googleTaskId").as_deref() == Some(saved)
+                    && !distinct_task_lists(
+                        r["googleTaskListId"].as_str(),
+                        text(&doc, "googleTaskListId").as_deref(),
+                    )
+            })
+        };
+        ensure!(
+            !matches!(r["op"].as_str(), Some("complete" | "reopen"))
+                || all_note_paths(self)?.iter().any(linked),
+            "no note carries the saved googleTaskId of {id}, so its note may have been linked to another task since. Reconcile both items by hand before confirming"
         );
         sim.stage_confirmed(r, remote_id)?;
         match self.preflight(&sim, &ledger, &record)? {
@@ -1061,11 +1092,16 @@ impl Workspace {
                             } else {
                                 // A newly unresolved insert blocks every later
                                 // insert of its kind in this run, as it would
-                                // on the next one.
+                                // on the next one. Say how to recover now:
+                                // the next drain would, but may never run.
+                                let reason = match record.check_replay(&sim, &ledger, false) {
+                                    Err(next) => format!("{error}. {next}"),
+                                    Ok(_) => error,
+                                };
                                 if record.unfinished_insert(self, &sim, &ledger) {
-                                    holds.block_kind(record, &error);
+                                    holds.block_kind(record, &reason);
                                 }
-                                report.held.insert(id.clone(), error);
+                                report.held.insert(id.clone(), reason);
                             }
                             None
                         }

@@ -64,17 +64,27 @@ pub(crate) fn no_effect(error: &str) -> bool {
         BAD_REQUEST | RATE_LIMITED | API_DISABLED | SIGN_IN | NOT_STARTED
     )
 }
+
+/// Whether a lastError value is a structured refusal for missing permission.
+/// Nothing was applied, but it stays held until a person restores access.
+pub(crate) fn permission_denied(error: &str) -> bool {
+    matches!(
+        error,
+        PERMISSION_DENIED | CALENDAR_SCOPE_DENIED | TASKS_PERMISSION_DENIED
+    )
+}
+
 /// In an unknown outcome: the client was not confirmed stopped, so recovery
 /// starts by checking for it. The marker saved before a call says so too.
 pub(crate) const STRAY: &str = "a client may still be running";
 const UNKNOWN: &str = "provider_outcome_unknown:";
 /// Not recognized on purpose: retrying cannot fix a missing permission.
-const PERMISSION_DENIED: &str = "provider_permission_denied: the signed-in account may not change this event or calendar. Ask the calendar owner for edit access (\"Make changes to events\"), or for an event you do not organize, change it from the organizer's account. Then reconcile the record";
+const PERMISSION_DENIED: &str = "provider_permission_denied: the signed-in account may not change this event or calendar. Ask the calendar owner for edit access (\"Make changes to events\"), or for an event you do not organize, sign in to gws with the organizer's account";
 /// The login itself lacks the Calendar write scope, whoever owns the event.
-const CALENDAR_SCOPE_DENIED: &str = "provider_permission_denied: the gws login may not write to Google Calendar. Sign in to gws again granting the Google Calendar scope (https://www.googleapis.com/auth/calendar), and check the account may edit this calendar. Then reconcile the record";
+const CALENDAR_SCOPE_DENIED: &str = "provider_permission_denied: the gws login may not write to Google Calendar. Sign in to gws again granting the Google Calendar scope (https://www.googleapis.com/auth/calendar), and check the account may edit this calendar";
 /// Tasks has no shared owner to ask: a denial means the gws login lacks the
 /// Tasks write scope or the list is not the account's own.
-const TASKS_PERMISSION_DENIED: &str = "provider_permission_denied: the signed-in account may not change this task list. Sign in to gws again granting the Google Tasks scope (https://www.googleapis.com/auth/tasks), and check googleTaskListId names one of the account's own lists. Then reconcile the record";
+const TASKS_PERMISSION_DENIED: &str = "provider_permission_denied: the signed-in account may not change this task list. Sign in to gws again granting the Google Tasks scope (https://www.googleapis.com/auth/tasks), and check googleTaskListId names one of the account's own lists";
 /// Not recognized on purpose: replaying cannot fix a missing remote object,
 /// so the record stays held for a person instead of retrying.
 const NOT_FOUND: &str = "provider_rejected_not_found: the remote object or list does not exist. Inspect it with google status and reconcile the note";
@@ -281,7 +291,12 @@ impl Gws {
                         #[cfg(windows)]
                         &job,
                     ),
-                    stdout: if status.success() {
+                    stdout: if status.success()
+                        && !readers
+                            .iter()
+                            .flat_map(|r| objects(&seen(r)))
+                            .any(|v| v["error"].is_object())
+                    {
                         seen(&readers[0])
                     } else {
                         Vec::new()
@@ -448,7 +463,8 @@ mod job {
 
 enum Run {
     Spawn,
-    /// `stdout` is what a client that exited with success had printed.
+    /// `stdout` is what a client that exited with success had printed. It is
+    /// empty when the client also printed an error, which contradicts it.
     Timeout {
         stopped: bool,
         stdout: Vec<u8>,

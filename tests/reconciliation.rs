@@ -1754,9 +1754,9 @@ fn unrecognized_errors_require_verification_before_manual_retry() {
             "{reason}"
         );
         let next = if status == "ready" {
-            "Verify nothing was sent for this record, then clear lastError and run google drain"
+            "Verify nothing was applied for this record, then clear lastError and run google drain"
         } else {
-            "Verify nothing was sent for this record, then clear lastError and run google retry pending"
+            "Verify nothing was applied for this record, then clear lastError and run google retry pending"
         };
         assert!(reason.contains(next), "{reason}");
         refused(root, &["google", "retry", "pending"], next);
@@ -3399,6 +3399,7 @@ case "$mode" in
   garbled) printf 'not json {SECRET}\n' ;;
   say) cat "$here/say" ;;
   behind) sleep 30 >/dev/null & printf '{{"id":"evt-behind"}}\n' ;;
+  torn) (sleep 5) & printf '{{"id":"evt-torn"}}\n'; printf '{{"error":{{"code":500}}}}\n' >&2 ;;
 esac
 "#,
                 here = dir.path().display()
@@ -3591,6 +3592,15 @@ fn gws_failures_map_to_recognized_states_without_leaking_output() {
         );
         no_secret(root, &text);
 
+        // The first report already says how to recover: its cause, then the
+        // text google retry prints.
+        if !failed {
+            let text = refusal(root, &["google", "retry", &id]);
+            let steps = text.trim().split_once(": ").unwrap().1;
+            let cause = record["lastError"].as_str().unwrap();
+            assert_eq!(report["held"][&id], format!("{cause}. {steps}"), "{mode}");
+        }
+
         // Nothing is resent on the next drain: no-effect failures wait for
         // google retry, unknown outcomes for a person.
         stub.mode("ok");
@@ -3610,6 +3620,21 @@ fn gws_failures_map_to_recognized_states_without_leaking_output() {
         } else {
             assert_eq!(ok(root, DRAIN)["synced"], json!([]), "{mode}");
             assert_eq!(stub.calls().len(), 1, "{mode}");
+        }
+        // A refusal for missing permission was sent but applied nothing. Its
+        // printed steps release it once access is back.
+        if error.starts_with("provider_permission_denied:") {
+            let text = refusal(root, &["google", "retry", &id]);
+            let steps = format!(
+                "so nothing was applied. Restore the access that lastError in google status names, then clear lastError and run google retry {id}, then google drain"
+            );
+            assert!(text.contains(&steps), "{mode}: {text}");
+            let mut record = record;
+            record.as_object_mut().unwrap().remove("lastError");
+            save(root, &record_path(&id), &record);
+            ok(root, &["google", "retry", &id]);
+            assert_eq!(ok(root, DRAIN)["synced"], json!([id]), "{mode}");
+            assert_eq!(stub.calls().len(), 2, "{mode}");
         }
     }
 }
@@ -3968,6 +3993,28 @@ fn gws_result_survives_a_process_the_client_left_behind() {
     }
 }
 
+// An error printed beside the ID contradicts it, so the ID is not kept.
+#[cfg(unix)]
+#[test]
+fn gws_error_beside_an_id_stays_unknown_after_a_timeout() {
+    use gws_stub::*;
+    let stub = Stub::new();
+    let tmp = live(&json!({"notes":{(ONE):TIMED}}), &stub);
+    let root = tmp.path();
+    ok(root, PUBLISH);
+    let id = pending_for(root, ONE)["id"].as_str().unwrap().to_owned();
+    stub.mode("torn");
+    let report = run(root, DRAIN);
+    assert!(
+        report["held"][&id]
+            .as_str()
+            .unwrap()
+            .starts_with("provider_outcome_unknown: gws did not finish within 1s"),
+        "{report}"
+    );
+    assert!(get(root, RECEIPTS)["receipts"][&id].is_null());
+}
+
 #[cfg(unix)]
 #[test]
 fn gws_patch_without_its_id_stays_unknown_after_a_timeout() {
@@ -4045,6 +4092,7 @@ mod gws_recovery {
         let note = match op {
             "task patch" => format!("status: active\n{links}"),
             "task complete" => format!("status: done\n{links}"),
+            "task reopen" => format!("status: active\n{links}"),
             _ => "status: active\n".into(),
         };
         put(root, ONE, &format!("---\ntitle: Initial\n{note}---\n"));
@@ -4053,6 +4101,7 @@ mod gws_recovery {
         }
         match op {
             "task complete" => record["op"] = json!("complete"),
+            "task reopen" => record["op"] = json!("reopen"),
             "task delete" => record["op"] = json!("delete"),
             _ => {}
         }
@@ -4224,19 +4273,21 @@ mod gws_recovery {
                     clear(&root);
                     run(&root, &steps(status), 1, &at);
                 }
-                // A newer link on the note is never replaced. An upsert would
-                // write the note, so it is refused. A completion writes none.
+                // A newer link on the note is never replaced or passed over.
                 if op.starts_with("task") && op != "task delete" {
                     let (_outer, root) = stuck(status, marker);
                     relink(&root, "newer");
                     let note = fs::read(root.join(ONE)).unwrap();
-                    if op == "task complete" {
-                        confirm(&root, &id, remote).unwrap_or_else(|e| panic!("{at}: {e}"));
-                        run(&root, &["google drain".into()], 0, &at);
-                    } else {
-                        refused(&root, remote, &at);
-                    }
+                    refused(&root, remote, &at);
                     assert_eq!(fs::read(root.join(ONE)).unwrap(), note, "{at}");
+                }
+                // A completion or reopening follows its note across a move.
+                if matches!(op, "task complete" | "task reopen") {
+                    let (_outer, root) = stuck(status, marker);
+                    fs::create_dir_all(root.join(MOVED).parent().unwrap()).unwrap();
+                    fs::rename(root.join(ONE), root.join(MOVED)).unwrap();
+                    confirm(&root, &id, remote).unwrap_or_else(|e| panic!("{at}: {e}"));
+                    run(&root, &["google drain".into()], 0, &at);
                 }
                 // A preparation was never sent, whatever its error says.
                 let (_outer, root) = stuck("prepared", marker);
@@ -4279,6 +4330,59 @@ mod gws_recovery {
         }
     }
 
+    // A delete whose event lost its ledger entry has no proof of ownership.
+    // Restoring the entry, as Q1 says, makes the same confirmation work.
+    #[test]
+    fn calendar_delete_without_its_ledger_entry_is_not_confirmed() {
+        let stub = Stub::new();
+        let (tmp, id) = pending("calendar delete", &stub);
+        let root = tmp.path();
+        let mut record = get(root, &record_path(&id));
+        record["status"] = json!("authBlocked");
+        record["attempts"] = json!(1);
+        record["lastError"] = json!(MARKERS[0]);
+        save(root, &record_path(&id), &record);
+        let ledger = get(root, LEDGER);
+        save(root, LEDGER, &json!({"schema":1,"events":{}}));
+        let before = snapshot(root);
+        let error = confirm(root, &id, ODD).unwrap_err();
+        assert!(
+            error.contains("no ledger entry") && error.contains("Q1"),
+            "{error}"
+        );
+        assert_eq!(snapshot(root), before);
+        save(root, LEDGER, &ledger);
+        let calls = stub.calls().len();
+        confirm(root, &id, ODD).unwrap();
+        assert_eq!(ok(root, DRAIN)["synced"], json!([id]));
+        assert_eq!(stub.calls().len(), calls);
+        assert_eq!(get(root, LEDGER)["events"], json!({}));
+    }
+
+    // A moved note must come back, and the interrupted call still has to be
+    // looked up. The hold says both.
+    #[test]
+    fn missing_note_hold_keeps_the_recovery_steps() {
+        for op in ["calendar insert", "calendar patch"] {
+            let stub = Stub::new();
+            let (tmp, id) = pending(op, &stub);
+            let root = tmp.path();
+            let mut record = get(root, &record_path(&id));
+            record["status"] = json!("syncing");
+            record["attempts"] = json!(1);
+            record["lastError"] = json!(MARKERS[0]);
+            save(root, &record_path(&id), &record);
+            fs::create_dir_all(root.join(MOVED).parent().unwrap()).unwrap();
+            fs::rename(root.join(ONE), root.join(MOVED)).unwrap();
+            let report = held(root, &id, "Put the note back at that path");
+            let text = refusal(root, &["google", "retry", "--", &id]);
+            let steps = text.trim().split_once(": ").unwrap().1;
+            let reason = report["held"][&id].as_str().unwrap();
+            assert!(reason.ends_with(steps), "{op}: {reason}");
+            assert!(steps.contains("google confirm --intent"), "{op}: {steps}");
+        }
+    }
+
     // One test per operation, so they run side by side.
     macro_rules! tables {
         ($($name:ident: $op:literal,)*) => {
@@ -4297,6 +4401,7 @@ mod gws_recovery {
         task_patch: "task patch",
         task_unlinked: "task unlinked",
         task_complete: "task complete",
+        task_reopen: "task reopen",
         task_delete: "task delete",
     }
 }

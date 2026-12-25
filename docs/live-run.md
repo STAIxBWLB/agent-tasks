@@ -20,7 +20,7 @@ This is the plan for the first live run against a real Google account. Each step
 | 403 `accessNotConfigured` (the Calendar or Tasks API is disabled) | retryNeeded | `provider API disabled. ...` (recognized, no effect) | enable the API for the gws project, wait a few minutes, then `google retry ID` and `google drain` |
 | 403 or 429 for `rateLimitExceeded`, `userRateLimitExceeded`, `quotaExceeded` or `dailyLimitExceeded` | retryNeeded | `provider rate limited. ...` (recognized, no effect) | wait for the limit to reset, then `google retry ID` and `google drain` |
 | 401, `invalid_grant` or an expired login | authBlocked | `provider login expired. ...` (recognized, no effect) | re-authenticate gws, then `google retry ID` and `google drain` |
-| any other 403, such as `forbiddenForNonOrganizer` or a missing calendar permission | retryNeeded | `provider_permission_denied: ...` (deliberately not recognized) | held. For Calendar, get edit access to the calendar or change an event you do not organize from the organizer's account. If `lastError` names a missing scope, sign in to gws again with the Calendar scope. For Tasks, sign in to gws again with the Tasks scope and check `googleTaskListId`. Then reconcile the record |
+| any other 403, such as `forbiddenForNonOrganizer` or a missing calendar permission | retryNeeded | `provider_permission_denied: ...` (deliberately not recognized) | held. For Calendar, get edit access to the calendar, or for an event you do not organize, sign in to gws with the organizer's account. If `lastError` names a missing scope, sign in to gws again with the Calendar scope. For Tasks, sign in to gws again with the Tasks scope and check `googleTaskListId`. Then clear `lastError`, `google retry ID` and `google drain` |
 | 400 or invalid argument | retryNeeded | `provider rejected the request as invalid. ...` (recognized, no effect) | inspect the queued payload in the record file. `google retry ID` sends the same request again, so editing the note does not change it. Retry only for a transient rejection, otherwise a person reconciles the record |
 | 404/410 or a plain `not found` (the desktop's terms) | retryNeeded | `provider_rejected_not_found: ...` (deliberately not recognized) | held on the same drain. `google retry` refuses it until a person reconciles the note and the outbox |
 | gws cannot be started | retryNeeded | `gws could not be started. ...` (recognized, no effect) | fix `gws_binary`, then `google retry ID` and `google drain` |
@@ -35,13 +35,13 @@ A record held with `provider_outcome_unknown:`, `provider_succeeded_local_commit
 
 1. Make sure no `gws` or `node` process from that call is still running. One that is could apply the call after you looked.
 2. Run `google status`. It lists the record's `op`, `googleTaskId`, `calendarId`, `googleTaskListId`, `taskPath`, `recordFile` and `intent`. The destination is `calendarId` for a calendar record and `googleTaskListId` (`@default` when absent) for a task. The fields that were sent are in `recordFile`.
-3. For a task record with a saved `googleTaskId`, open its note first. If the note carries a different `googleTaskId`, stop: another change linked it since. Reconcile both items by hand and never replace the ID on the note.
-4. Look in the destination and pick the case:
+3. For a task record with a saved `googleTaskId` and any `op` but `delete`, open its note first. If the note carries a different `googleTaskId`, stop: another change linked it since. Reconcile both items by hand and never replace the ID on the note.
+4. For a calendar record with a saved `googleTaskId`, check that `.maru/today/calendar-sync.json` has an entry for that ID. Without one, `google confirm` and the replay refuse the record, so follow Q1 in `docs/outbox-recovery.md` first.
+5. Look in the destination and pick the first case that fits:
+   - **Delete** (`op` is `delete` or `calendarDelete`): if the item is already gone, confirm it with the record's `googleTaskId`. If it still exists, release the record.
    - **New insert** (empty `googleTaskId`): if an item created for the record exists and matches it, confirm it with that item's ID. If none exists, release the record. Replay inserts once.
    - **Calendar patch, or a task its note already carries**: release the record. Replay sends the same fields to the same ID, so it is safe whether or not the first call was applied.
-   - **Task whose saved ID no note carries** (the desktop saves a new task's ID before it links the note): if the item exists and matches, confirm it with that ID, and the drain links the note. If it exists but does not match, add its ID to the note as `googleTaskId`, only when the note has none, then release the record. If neither it nor another item for the record exists, empty the record's `googleTaskId`, then release the record.
-   - **Delete**: if the item is already gone, confirm it with the record's `googleTaskId`. If it still exists, release the record.
-   - **Calendar record whose saved ID has no ledger entry**: `google confirm` refuses it. Follow Q1 in `docs/outbox-recovery.md`.
+   - **Task upsert whose saved ID no note carries** (the desktop saves a new task's ID before it links the note): if the item exists and matches, confirm it with that ID, and the drain links the note. If it exists but does not match, add its ID to the note as `googleTaskId`, only when the note has none, then release the record. If neither it nor another item for the record exists, empty the record's `googleTaskId`, then release the record.
 
 **Confirm** means set `REMOTE_ID` to the item's ID, run the printed command, then `google drain`, which settles the record without another call:
 
@@ -49,7 +49,7 @@ A record held with `provider_outcome_unknown:`, `provider_succeeded_local_commit
 atask --workspace "$WS" google confirm --intent "$INTENT" --remote-id="$REMOTE_ID" -- "$ID"
 ```
 
-It is refused, and changes nothing, unless the record was attempted, is held with one of the three markers, has no receipt, still has that exact intent and passes every replay guard. A saved ID must equal `REMOTE_ID`.
+It is refused, and changes nothing, unless the record was attempted, is held with one of the three markers, has no receipt, still has that exact intent and passes every replay guard. A saved ID must equal `REMOTE_ID`. A calendar event also needs its ledger entry, and a completion or reopening a note that still carries the task's ID.
 
 **Release** means remove `lastError` from the record file, run `google retry ID` (skip it for a record already in `ready`), then `google drain`. An ID that starts with `-` goes after `--`, as in `google retry -- ID`.
 
