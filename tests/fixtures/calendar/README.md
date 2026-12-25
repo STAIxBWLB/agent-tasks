@@ -35,4 +35,6 @@ An incomplete fetch plans no writes or deletes. A foreign event on a computed id
 Issue #4 is stricter than Maru and takes precedence.
 
 - Only the configured default calendar may be written, named by its key or its id. Maru's `resolve` also accepts an unconfigured literal id and other keys under `calendars`. Here both are rejected before planning with `calendar_destination_not_default` and zero writes (`read-only.json`).
+- Maru does not plan a note whose start is only a date, and its sweep then deletes the event. Here the note is a `skipAllDay` and its synced event is held (issue #41).
+- When several notes link one event, Maru gives it to the first path in scan order. Here the event is held and every path is named (issue #41).
 - Maru's sweep deletes on the ledger entry's own `calendarId`, and patches go to the current destination without comparing the two. Here a ledger entry whose `calendarId` is not the default is never patched or deleted. It is reported as `skipForeign` with its event id, and the entry stays unchanged (`foreign-ledger.json`). The drain must not send a queued record whose `calendarId` is not the default. It keeps the record and reports it (tested in task #3).

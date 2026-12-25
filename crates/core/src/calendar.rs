@@ -8,7 +8,7 @@ use crate::{
 };
 use anyhow::{Context, Result, ensure};
 use atask_frontmatter::Document;
-use chrono::{DateTime, Duration, NaiveDateTime, TimeZone, Utc};
+use chrono::{DateTime, Duration, NaiveDate, NaiveDateTime, TimeZone, Utc};
 use chrono_tz::Tz;
 use serde::Serialize;
 use serde_json::{Value, json};
@@ -222,10 +222,12 @@ impl Ledger {
                 "prepared event has no live timed note at {path:?}. Reconcile the note before replay"
             );
         }
-        if !expected.is_empty()
-            && (linked.is_none() || receipt.is_some() || r["status"] == "prepared")
-        {
-            check_other_backrefs(ws, path, expected)?;
+        if !expected.is_empty() {
+            // Checked before any send, while a duplicate link is still harmless.
+            // Creating a link needs every note readable. An update of an
+            // existing link does not.
+            let complete = linked.is_none() || receipt.is_some() || r["status"] == "prepared";
+            check_other_backrefs(ws, path, expected, complete)?;
         }
         ensure!(
             linked
@@ -346,6 +348,14 @@ fn instant(s: &str, tz: Tz) -> Result<DateTime<Tz>> {
     tz.from_local_datetime(&naive)
         .single()
         .context("ambiguous local time. Include an offset")
+}
+
+// A date without a time is an all-day note. Those are reported, not synced.
+fn all_day(doc: &Document) -> Result<bool> {
+    validate_field(doc, "calendarStart", "calendar_start")?;
+    Ok(text(doc, "calendarStart")
+        .or_else(|| text(doc, "calendar_start"))
+        .is_some_and(|s| NaiveDate::parse_from_str(&s, "%Y-%m-%d").is_ok()))
 }
 
 fn payload(doc: &Document, path: &str, sim: &Simulation) -> Result<Option<Value>> {
@@ -549,9 +559,10 @@ fn calendar_note(ws: &Workspace, path: &str, next_step: &str) -> Result<Document
 fn check_inactive(doc: &Document, path: &str, sim: &Simulation, id: &str) -> Result<()> {
     ensure!(
         cancelled(doc)
-            || payload(doc, path, sim)
-                .with_context(|| format!("check calendar fields in {path:?}"))?
-                .is_none(),
+            || (!all_day(doc)?
+                && payload(doc, path, sim)
+                    .with_context(|| format!("check calendar fields in {path:?}"))?
+                    .is_none()),
         "event {id} has a live note at {path:?}. Reconcile its calendar link and run calendar sync --dry-run before deleting"
     );
     Ok(())
@@ -605,11 +616,15 @@ fn live_owner(ws: &Workspace, sim: &Simulation, id: &str, dest: &str) -> Result<
     })
 }
 
-fn check_other_backrefs(ws: &Workspace, path: &str, id: &str) -> Result<()> {
+fn check_other_backrefs(ws: &Workspace, path: &str, id: &str, complete: bool) -> Result<()> {
     for current in all_note_paths(ws)? {
         if current != path {
+            let doc = match read_note(ws, &current) {
+                Err(_) if !complete => continue,
+                result => result?,
+            };
             ensure!(
-                backref(&read_note(ws, &current)?).as_deref() != Some(id),
+                backref(&doc).as_deref() != Some(id),
                 "event {id} is linked at {current:?}. Reconcile the moved or duplicate note with the queued path {path:?} before replay"
             );
         }
@@ -684,6 +699,9 @@ fn plan_sync(
     // processing visible notes and hold deletions until the scan is complete.
     let mut ignored_links = BTreeMap::new();
     let mut unreadable = None;
+    let mut notes = Vec::new();
+    // Every note that names an event, live or not, as the replay check counts.
+    let mut links: BTreeMap<String, Vec<String>> = BTreeMap::new();
     for path in paths {
         let ignored = ignore.matches(&path);
         let doc = match read_note(ws, &path) {
@@ -693,6 +711,12 @@ fn plan_sync(
             }
             result => result?,
         };
+        if let Some(id) = backref(&doc) {
+            links.entry(id).or_default().push(path.clone());
+        }
+        notes.push((path, ignored, doc));
+    }
+    for (path, ignored, doc) in notes {
         let id = backref(&doc);
         let calendar = calendar(&doc);
         let other = calendar
@@ -736,12 +760,50 @@ fn plan_sync(
             }
             continue;
         }
-        let Some(data) = payload(&doc, &path, sim)
-            .with_context(|| format!("check calendar fields in {path:?}"))?
-        else {
-            continue;
+        let check = || format!("check calendar fields in {path:?}");
+        let all_day = all_day(&doc).with_context(check)?;
+        let data = if all_day {
+            None
+        } else {
+            let Some(data) = payload(&doc, &path, sim).with_context(check)? else {
+                continue;
+            };
+            Some(data)
         };
         scanned += 1;
+        // Choosing an owner among several notes would be a guess, and an
+        // all-day note cannot update its event. Hold both before the sweep,
+        // which would delete an event no live note claims.
+        let hold = id.as_ref().and_then(|id| {
+            let paths = &links[id];
+            if paths.len() > 1 {
+                Some(format!(
+                    "event {id} is linked by {}. Keep its calendarEventId on one note, then run calendar sync --dry-run again",
+                    paths.iter().map(|p| format!("{p:?}")).collect::<Vec<_>>().join(" and ")
+                ))
+            } else if all_day && entry.is_some() {
+                Some(format!(
+                    "event {id} is synced, but {path:?} is now an all-day note, which is not supported. Restore a time in calendarStart, or set status: cancelled to delete the event"
+                ))
+            } else {
+                None
+            }
+        });
+        if all_day {
+            actions.push(CalendarAction {
+                rel_path: path.clone(),
+                action: "skipAllDay",
+                event_id: id.clone(),
+                payload: None,
+            });
+        }
+        if let Some(reason) = hold {
+            let id = id.unwrap();
+            holds.reasons.insert(format!("calendarEvent:{id}"), reason);
+            live.insert(id);
+            continue;
+        }
+        let Some(data) = data else { continue };
         // A live backref cancels a queued delete only if no effect was possible.
         // Ignore that delete immediately so this scan can plan the current note.
         if let Some(event) = id.as_deref() {
@@ -762,10 +824,7 @@ fn plan_sync(
         {
             "pending"
         } else if let Some(id) = &id {
-            if !live.insert(id.clone()) {
-                unchanged += 1;
-                continue;
-            }
+            live.insert(id.clone());
             match entry {
                 None => "adopt",
                 Some(e) if e["payload"] == data => {
@@ -852,7 +911,8 @@ fn plan_sync(
     let counts = json!({
         "scanned": scanned, "unchanged": unchanged, "pending": count("pending"),
         "inserts": count("insert"), "patches": count("patch"), "deletes": count("delete"),
-        "adopted": count("adopt"), "skippedForeign": count("skipForeign")
+        "adopted": count("adopt"), "skippedForeign": count("skipForeign"),
+        "skippedAllDay": count("skipAllDay")
     });
     Ok(CalendarPlan {
         destination: destination.into(),
@@ -880,7 +940,7 @@ impl Workspace {
         let mut queue = Vec::new();
         let mut ledger_changed = plan.ledger_changed;
         for a in &plan.actions {
-            if matches!(a.action, "skipForeign" | "pending") {
+            if matches!(a.action, "skipForeign" | "skipAllDay" | "pending") {
                 continue;
             }
             if a.action == "adopt" {
