@@ -56,13 +56,15 @@ pub(crate) fn no_effect(error: &str) -> bool {
     matches!(error, NO_EFFECT | RATE_LIMITED)
 }
 const UNKNOWN: &str = "provider_outcome_unknown:";
-/// Not recognized on purpose: replaying cannot fix a missing remote object,
-/// so the record stays held for a person instead of retrying.
 /// Not recognized on purpose: retrying cannot fix a missing permission.
 const PERMISSION_DENIED: &str = "provider_permission_denied: the signed-in account may not change this event or calendar. Ask the calendar owner for edit access (\"Make changes to events\"), or for an event you do not organize, change it from the organizer's account. Then reconcile the record";
+/// The login itself lacks the Calendar write scope, whoever owns the event.
+const CALENDAR_SCOPE_DENIED: &str = "provider_permission_denied: the gws login may not write to Google Calendar. Sign in to gws again granting the Google Calendar scope (https://www.googleapis.com/auth/calendar), and check the account may edit this calendar. Then reconcile the record";
 /// Tasks has no shared owner to ask: a denial means the gws login lacks the
 /// Tasks write scope or the list is not the account's own.
 const TASKS_PERMISSION_DENIED: &str = "provider_permission_denied: the signed-in account may not change this task list. Sign in to gws again granting the Google Tasks scope (https://www.googleapis.com/auth/tasks), and check googleTaskListId names one of the account's own lists. Then reconcile the record";
+/// Not recognized on purpose: replaying cannot fix a missing remote object,
+/// so the record stays held for a person instead of retrying.
 const NOT_FOUND: &str = "provider_rejected_not_found: the remote object or list does not exist. Inspect it with google status and reconcile the note";
 
 pub(crate) struct Gws {
@@ -70,6 +72,11 @@ pub(crate) struct Gws {
     timeout: Duration,
     file: PathBuf,
     receipts: BTreeMap<String, Value>,
+    /// Installed by the first call and kept until the drain ends, so a
+    /// signal during any call, its cleanup or the local saves after it is
+    /// never lost. Dropping it delivers the signal.
+    #[cfg(unix)]
+    guard: Option<interrupt::Guard>,
 }
 
 impl Gws {
@@ -107,7 +114,18 @@ impl Gws {
             timeout: Duration::from_secs(secs),
             file,
             receipts,
+            #[cfg(unix)]
+            guard: None,
         })
+    }
+
+    /// Whether a signal arrived since the first call. The drain must save
+    /// what it knows and stop before dispatching anything else.
+    pub(crate) fn interrupted(&self) -> bool {
+        #[cfg(unix)]
+        return self.guard.is_some() && interrupt::pending();
+        #[cfg(not(unix))]
+        false
     }
 
     pub(crate) fn receipt(&self, id: &str) -> Option<&Value> {
@@ -136,12 +154,20 @@ impl Gws {
             .as_str()
             .unwrap_or_default()
             .to_owned();
+        // Ctrl-C reaches only the terminal's foreground group, which the
+        // client leaves. Catch it so the client group is stopped too; the
+        // record already holds the unknown outcome on disk.
+        #[cfg(unix)]
+        self.guard.get_or_insert_with(interrupt::Guard::install);
         let outcome = self.run(&args(record));
         let called = match outcome {
             Run::Spawn => Called::Failed {
                 status: "retryNeeded",
                 error: NO_EFFECT.into(),
             },
+            Run::Timeout { stopped: true } if self.interrupted() => {
+                unknown("gws was interrupted and it and its child processes were stopped".into())
+            }
             Run::Timeout { stopped: true } => unknown(format!(
                 "gws did not finish within {}s and it and its child processes were stopped",
                 self.timeout.as_secs()
@@ -170,7 +196,7 @@ impl Gws {
                 stderr,
             } => classify(
                 code,
-                &[stdout.as_slice(), stderr.as_slice()].concat(),
+                &[&stdout, &stderr],
                 record["op"]
                     .as_str()
                     .unwrap_or_default()
@@ -202,11 +228,6 @@ impl Gws {
             &mut command,
             windows_sys::Win32::System::Threading::CREATE_SUSPENDED,
         );
-        // Ctrl-C reaches only the terminal's foreground group, which the
-        // client left. Catch it for the call so the client group is stopped
-        // too; the record already holds the unknown outcome on disk.
-        #[cfg(unix)]
-        let guard = interrupt::Guard::install();
         let Ok(mut child) = command.spawn() else {
             return Run::Spawn;
         };
@@ -222,7 +243,7 @@ impl Gws {
                     job.terminate();
                 }
                 let _ = child.kill();
-                let _ = child.wait();
+                let _ = reap(&mut child);
                 return Run::Spawn;
             }
         };
@@ -233,14 +254,13 @@ impl Gws {
         ];
         let deadline = Instant::now() + self.timeout;
         let status = loop {
-            #[cfg(unix)]
-            if let Some(signal) = interrupt::pending() {
-                kill_tree(&mut child);
-                guard.reraise(signal);
-            }
+            // Decide to stop before polling: a client that finished by then
+            // is still read, so an interrupt that arrives with its result
+            // does not discard that result.
+            let stop = Instant::now() >= deadline || self.interrupted();
             match child.try_wait() {
                 Ok(Some(status)) => break Some(status),
-                Ok(None) if Instant::now() < deadline => thread::sleep(Duration::from_millis(20)),
+                Ok(None) if !stop => thread::sleep(Duration::from_millis(20)),
                 _ => break None,
             }
         };
@@ -256,14 +276,14 @@ impl Gws {
             };
         };
         // A descendant can keep a pipe open after gws exits. The same
-        // deadline bounds collecting its output.
+        // deadline bounds collecting its output, plus a moment to read what
+        // the finished client already wrote.
+        let mut last = None;
         while readers.iter().flatten().any(|h| !h.is_finished()) {
-            #[cfg(unix)]
-            if let Some(signal) = interrupt::pending() {
-                kill_tree(&mut child);
-                guard.reraise(signal);
-            }
-            if Instant::now() >= deadline {
+            let now = Instant::now();
+            if (now >= deadline || self.interrupted())
+                && now >= *last.get_or_insert(now + Duration::from_millis(500))
+            {
                 return Run::Timeout {
                     stopped: kill_tree(
                         &mut child,
@@ -274,8 +294,6 @@ impl Gws {
             }
             thread::sleep(Duration::from_millis(20));
         }
-        #[cfg(unix)]
-        drop(guard);
         let [stdout, stderr] = readers.each_mut().map(|reader| {
             reader
                 .take()
@@ -308,56 +326,68 @@ fn kill_tree(child: &mut std::process::Child, #[cfg(windows)] job: &Option<job::
             else {
                 return None;
             };
-            let deadline = Instant::now() + Duration::from_secs(2);
-            loop {
-                match helper.try_wait() {
-                    Ok(Some(status)) => return Some(status.success()),
-                    Ok(None) if Instant::now() < deadline => {
-                        thread::sleep(Duration::from_millis(10))
-                    }
-                    _ => {
-                        let _ = helper.kill();
-                        let _ = helper.wait();
-                        return None;
-                    }
-                }
+            let status = wait_bounded(&mut helper);
+            if status.is_none() {
+                let _ = helper.kill();
+                let _ = wait_bounded(&mut helper);
             }
+            status.map(|s| s.success())
         };
         let sent = signal(&["-KILL", "--", &group]) == Some(true);
         let _ = child.kill();
-        let _ = child.wait();
+        let reaped = reap(child);
         // `kill -0` on the group fails once no member is left.
         let deadline = Instant::now() + Duration::from_secs(2);
-        sent && loop {
-            match signal(&["-0", "--", &group]) {
-                Some(false) => break true,
-                Some(true) if Instant::now() < deadline => thread::sleep(Duration::from_millis(20)),
-                _ => break false,
+        sent && reaped
+            && loop {
+                match signal(&["-0", "--", &group]) {
+                    Some(false) => break true,
+                    Some(true) if Instant::now() < deadline => {
+                        thread::sleep(Duration::from_millis(20))
+                    }
+                    _ => break false,
+                }
             }
-        }
     };
     #[cfg(windows)]
     let stopped = {
         let stopped = job.as_ref().is_some_and(job::Job::terminate);
         let _ = child.kill();
-        let _ = child.wait();
-        stopped
+        reap(child) && stopped
     };
     #[cfg(not(any(unix, windows)))]
     let stopped = {
         let _ = child.kill();
-        let _ = child.wait();
+        let _ = reap(child);
         false
     };
     stopped
 }
 
+/// Collect an exited process for at most two seconds. A process stuck in the
+/// kernel stays unreaped rather than hanging the whole run.
+fn wait_bounded(child: &mut std::process::Child) -> Option<std::process::ExitStatus> {
+    let deadline = Instant::now() + Duration::from_secs(2);
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => return Some(status),
+            Ok(None) if Instant::now() < deadline => thread::sleep(Duration::from_millis(10)),
+            _ => return None,
+        }
+    }
+}
+
+fn reap(child: &mut std::process::Child) -> bool {
+    wait_bounded(child).is_some()
+}
+
 #[cfg(unix)]
 mod interrupt {
-    //! SIGINT, SIGTERM and SIGHUP during one gws call. The handler only
-    //! stores the signal number (async-signal-safe); the polling loop then
-    //! stops the client group and re-delivers the signal with the previous
-    //! disposition restored, so atask still ends as the user asked.
+    //! SIGINT, SIGTERM and SIGHUP from the first gws call of a drain to its
+    //! end. The handler only stores the signal number (async-signal-safe).
+    //! The polling loop then stops the client group, the drain saves the
+    //! outcome and stops, and dropping the guard re-delivers the signal with
+    //! the previous disposition restored, so atask still ends as asked.
     use std::sync::atomic::{AtomicI32, Ordering};
 
     const SIGNALS: [libc::c_int; 3] = [libc::SIGINT, libc::SIGTERM, libc::SIGHUP];
@@ -367,11 +397,8 @@ mod interrupt {
         PENDING.store(signal, Ordering::SeqCst);
     }
 
-    pub(super) fn pending() -> Option<libc::c_int> {
-        match PENDING.load(Ordering::SeqCst) {
-            0 => None,
-            signal => Some(signal),
-        }
+    pub(super) fn pending() -> bool {
+        PENDING.load(Ordering::SeqCst) != 0
     }
 
     pub(super) struct Guard {
@@ -380,7 +407,6 @@ mod interrupt {
 
     impl Guard {
         pub(super) fn install() -> Self {
-            PENDING.store(0, Ordering::SeqCst);
             let mut previous = Vec::new();
             for signal in SIGNALS {
                 // SAFETY: sigaction with a zeroed, then filled struct and a
@@ -402,17 +428,6 @@ mod interrupt {
             }
             Self { previous }
         }
-
-        /// Restore the previous handlers and deliver `signal` again. Falls
-        /// back to exiting with the shell's 128+N code if it returns.
-        pub(super) fn reraise(self, signal: libc::c_int) -> ! {
-            drop(self);
-            // SAFETY: plain signal delivery to this process.
-            unsafe {
-                libc::raise(signal);
-            }
-            std::process::exit(128 + signal);
-        }
     }
 
     impl Drop for Guard {
@@ -421,6 +436,13 @@ mod interrupt {
                 // SAFETY: restoring the disposition saved at install.
                 unsafe {
                     libc::sigaction(*signal, old, std::ptr::null_mut());
+                }
+            }
+            let signal = PENDING.swap(0, Ordering::SeqCst);
+            if signal != 0 {
+                // SAFETY: plain signal delivery to this process.
+                unsafe {
+                    libc::raise(signal);
                 }
             }
         }
@@ -548,86 +570,93 @@ fn unknown(detail: String) -> Called {
     }
 }
 
-// Only definite rejections count as no effect. Anything else, including a
-// signal or a server error, may have been applied and stays held.
-fn classify(code: Option<i32>, out: &[u8], calendar: bool) -> Called {
-    let text = String::from_utf8_lossy(out).to_lowercase();
-    let has = |needle: &str| text.contains(needle);
-    let Some(code) = code else {
+/// Every `{"error": {...}}` object in one output stream, wherever it starts.
+fn errors(out: &[u8]) -> Vec<Value> {
+    let mut found = Vec::new();
+    let mut at = 0;
+    while let Some(open) = out[at..].iter().position(|b| *b == b'{') {
+        at += open;
+        let mut stream = serde_json::Deserializer::from_slice(&out[at..]).into_iter::<Value>();
+        match stream.next() {
+            Some(Ok(value)) => {
+                at += stream.byte_offset();
+                if value["error"].is_object() {
+                    found.push(value["error"].clone());
+                }
+            }
+            _ => at += 1,
+        }
+    }
+    found
+}
+
+/// Only a structured rejection counts as no effect. gws prints every failure
+/// as `{"error": {"code", "message", "reason"}}`; the API's own shape nests
+/// reasons in `errors`. Loose text such as a warning proves nothing, so
+/// anything else, including a signal or a server error, stays held.
+fn classify(code: Option<i32>, streams: &[&[u8]], calendar: bool) -> Called {
+    let Some(exit) = code else {
         return unknown("gws was terminated by a signal".into());
     };
-    // A structured server error may have been applied. It wins over any
-    // other text in the output, so a stray warning cannot release it.
-    if has("\"code\": 5") || has("\"code\":5") {
+    let errors: Vec<Value> = streams.iter().flat_map(|out| errors(out)).collect();
+    let code = |e: &Value| e["code"].as_u64().unwrap_or(0);
+    // A server error may have been applied, whatever else was printed.
+    if errors.iter().any(|e| (500..600).contains(&code(e))) {
         return unknown(format!(
-            "gws reported a server error and exited with status {code}"
+            "gws reported a server error and exited with status {exit}"
         ));
     }
-    // Classify a 403 by its reason first: only credential failures mean
-    // re-authenticate. A disabled API is a 403 that signing in cannot fix.
-    if has("accessnotconfigured") {
-        return Called::Failed {
-            status: "retryNeeded",
-            error: NO_EFFECT.into(),
+    let failed = |status, error: &str| Called::Failed {
+        status,
+        error: error.into(),
+    };
+    let Some(error) = errors.first() else {
+        // Plain-text 404s are held either way. Name the likelier cause, as
+        // the desktop's is_terminal_error does.
+        let text = String::from_utf8_lossy(&streams.concat()).to_lowercase();
+        return if ["404", "not found", "notfound", "resource has been deleted"]
+            .iter()
+            .any(|t| text.contains(t))
+        {
+            failed("retryNeeded", NOT_FOUND)
+        } else {
+            unknown(format!("gws exited with status {exit}"))
         };
+    };
+    let nested = error["errors"].as_array().into_iter().flatten();
+    let reasons: Vec<&str> = std::iter::once(error)
+        .chain(nested)
+        .filter_map(|e| e["reason"].as_str())
+        .collect();
+    let reason = |names: &[&str]| reasons.iter().any(|r| names.contains(r));
+    let message = error["message"].as_str().unwrap_or_default().to_lowercase();
+    match code(error) {
+        429 => failed("retryNeeded", RATE_LIMITED),
+        403 if reason(&[
+            "rateLimitExceeded",
+            "userRateLimitExceeded",
+            "quotaExceeded",
+            "dailyLimitExceeded",
+        ]) =>
+        {
+            failed("retryNeeded", RATE_LIMITED)
+        }
+        // A disabled API is a 403 that signing in cannot fix.
+        403 if reason(&["accessNotConfigured"]) => failed("retryNeeded", NO_EFFECT),
+        // Any other 403 is a permission the login or the account lacks.
+        403 if !calendar => failed("retryNeeded", TASKS_PERMISSION_DENIED),
+        403 if reason(&["insufficientPermissions", "ACCESS_TOKEN_SCOPE_INSUFFICIENT"])
+            || message.contains("insufficient authentication scopes") =>
+        {
+            failed("retryNeeded", CALENDAR_SCOPE_DENIED)
+        }
+        403 => failed("retryNeeded", PERMISSION_DENIED),
+        401 => failed("authBlocked", NO_EFFECT),
+        404 | 410 => failed("retryNeeded", NOT_FOUND),
+        400 if message.contains("invalid_grant") => failed("authBlocked", NO_EFFECT),
+        400 => failed("retryNeeded", NO_EFFECT),
+        _ => unknown(format!("gws exited with status {exit}")),
     }
-    if has("ratelimitexceeded")
-        || has("userratelimitexceeded")
-        || has("quotaexceeded")
-        || has("\"code\": 429")
-        || has("\"code\":429")
-    {
-        return Called::Failed {
-            status: "retryNeeded",
-            error: RATE_LIMITED.into(),
-        };
-    }
-    if has("\"code\": 401")
-        || has("\"code\":401")
-        || has("unauthenticated")
-        || has("invalid_grant")
-        || has("invalid_credentials")
-        || has("autherror")
-        || has("login required")
-        || has("auth_required")
-    {
-        return Called::Failed {
-            status: "authBlocked",
-            error: NO_EFFECT.into(),
-        };
-    }
-    // Any other 403 (forbiddenForNonOrganizer, insufficientPermissions,
-    // requiredAccessLevel, forbidden) is a permission the account lacks.
-    if has("\"code\": 403") || has("\"code\":403") || has("forbidden") {
-        return Called::Failed {
-            status: "retryNeeded",
-            error: if calendar {
-                PERMISSION_DENIED.into()
-            } else {
-                TASKS_PERMISSION_DENIED.into()
-            },
-        };
-    }
-    // Same terms as the desktop's is_terminal_error.
-    if has("404")
-        || has("not found")
-        || has("notfound")
-        || has("\"code\": 410")
-        || has("\"code\":410")
-        || has("resource has been deleted")
-    {
-        return Called::Failed {
-            status: "retryNeeded",
-            error: NOT_FOUND.into(),
-        };
-    }
-    if has("\"code\": 400") || has("\"code\":400") || has("invalid argument") {
-        return Called::Failed {
-            status: "retryNeeded",
-            error: NO_EFFECT.into(),
-        };
-    }
-    unknown(format!("gws exited with status {code}"))
 }
 
 fn created_id(out: &[u8]) -> Option<String> {
@@ -687,10 +716,8 @@ pub(crate) fn args(r: &Value) -> Vec<String> {
             ],
         };
     } else {
-        let list = r["googleTaskListId"]
-            .as_str()
-            .filter(|l| !l.trim().is_empty())
-            .unwrap_or("@default");
+        // A blank ID never reaches here: outbox preflight holds the record.
+        let list = r["googleTaskListId"].as_str().unwrap_or("@default");
         let params = json!({"tasklist": list, "task": id}).to_string();
         let p = &r["payload"];
         let body = |clear: bool| {
@@ -735,4 +762,136 @@ pub(crate) fn args(r: &Value) -> Vec<String> {
     }
     a.extend([s("--format"), s("json")]);
     a
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // Bodies follow gws's own error shape (code, message, reason) and the
+    // nested shape of the Google APIs.
+    #[test]
+    fn only_a_structured_rejection_counts_as_no_effect() {
+        const UNKNOWN: &str = "provider_outcome_unknown:";
+        for (calendar, out, err, status, error) in [
+            (
+                true,
+                "",
+                r#"{"error":{"code":403,"message":"x","reason":"rateLimitExceeded"}}"#,
+                "retryNeeded",
+                RATE_LIMITED,
+            ),
+            (
+                true,
+                "",
+                "{\n  \"error\": {\n    \"code\": 429\n  }\n}\n",
+                "retryNeeded",
+                RATE_LIMITED,
+            ),
+            (
+                true,
+                r#"{ "error" : { "code" : 401, "reason" : "authError" } }"#,
+                "error: expired",
+                "authBlocked",
+                NO_EFFECT,
+            ),
+            (
+                true,
+                "",
+                r#"{"error":{"code":400,"reason":"validationError"}}"#,
+                "retryNeeded",
+                NO_EFFECT,
+            ),
+            (
+                true,
+                "",
+                r#"{"error":{"code":403,"reason":"accessNotConfigured"}}"#,
+                "retryNeeded",
+                NO_EFFECT,
+            ),
+            (
+                true,
+                "",
+                r#"{"error":{"code":403,"reason":"insufficientPermissions"}}"#,
+                "retryNeeded",
+                CALENDAR_SCOPE_DENIED,
+            ),
+            (
+                true,
+                "",
+                r#"{"error":{"code":403,"message":"Request had insufficient authentication scopes."}}"#,
+                "retryNeeded",
+                CALENDAR_SCOPE_DENIED,
+            ),
+            (
+                false,
+                "",
+                r#"{"error":{"code":403,"reason":"insufficientPermissions"}}"#,
+                "retryNeeded",
+                TASKS_PERMISSION_DENIED,
+            ),
+            (
+                true,
+                "",
+                r#"{"error":{"code":403,"reason":"forbiddenForNonOrganizer"}}"#,
+                "retryNeeded",
+                PERMISSION_DENIED,
+            ),
+            (
+                true,
+                "",
+                r#"note {x} {"error":{"code":410}}"#,
+                "retryNeeded",
+                NOT_FOUND,
+            ),
+            // Loose text never releases a record, alone or beside an error.
+            (true, "rateLimitExceeded", "", "authBlocked", UNKNOWN),
+            (
+                true,
+                "",
+                "HTTP 400 invalid argument",
+                "authBlocked",
+                UNKNOWN,
+            ),
+            (
+                true,
+                "rateLimitExceeded",
+                r#"{"error":{"code":409}}"#,
+                "authBlocked",
+                UNKNOWN,
+            ),
+            (
+                true,
+                "rateLimitExceeded",
+                r#"{"error":{"code": 503}}"#,
+                "authBlocked",
+                UNKNOWN,
+            ),
+            (
+                true,
+                r#"{"error":{"code":400}}"#,
+                r#"{"error":{"code":500}}"#,
+                "authBlocked",
+                UNKNOWN,
+            ),
+            (
+                true,
+                "",
+                r#"{"error":"rateLimitExceeded"}"#,
+                "authBlocked",
+                UNKNOWN,
+            ),
+        ] {
+            let Called::Failed {
+                status: s,
+                error: e,
+            } = classify(Some(1), &[out.as_bytes(), err.as_bytes()], calendar)
+            else {
+                panic!("{out} {err}");
+            };
+            assert!(s == status && e.starts_with(error), "{out} {err}: {s} {e}");
+        }
+        let killed = classify(None, &[br#"{"error":{"code":400}}"#], true);
+        assert!(matches!(killed, Called::Failed { error, .. } if error.starts_with(UNKNOWN)));
+    }
 }
