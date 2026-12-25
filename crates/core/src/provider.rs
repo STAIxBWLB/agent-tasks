@@ -16,7 +16,6 @@ use std::{
     io::Read,
     path::PathBuf,
     process::{Command, Stdio},
-    sync::{Arc, Mutex},
     thread,
     time::{Duration, Instant},
 };
@@ -162,10 +161,7 @@ impl Gws {
             .to_owned();
         let outcome = self.run(&args(record));
         let called = match outcome {
-            Run::Spawn => Called::Failed {
-                status: "retryNeeded",
-                error: NOT_STARTED.into(),
-            },
+            Run::Spawn => blocked(NOT_STARTED.into()),
             Run::Timeout { stopped, streams } => {
                 let cause = format!("gws did not finish within {}s", self.timeout.as_secs());
                 // The client succeeded and named the item, but a process it
@@ -183,19 +179,19 @@ impl Gws {
                 }
             }
             // The timeout path drops the output of these two, so both agree.
-            Run::Exit { streams, .. } if overflowed(&streams) => unknown(format!(
-                "gws printed more than {} MiB, so its result was not read",
+            Run::Exit { streams: None, .. } => unknown(format!(
+                "gws printed more than {} MiB or its output could not be read to the end, so its result was not used",
                 OUTPUT_LIMIT >> 20
             )),
             Run::Exit {
                 code: Some(0),
-                streams,
+                streams: Some(streams),
             } if printed_error(&streams) => {
                 unknown("gws reported an error and exited with status 0".into())
             }
             Run::Exit {
                 code: Some(0),
-                streams,
+                streams: Some(streams),
             } => match named_id(&streams, &existing) {
                 Ok(Some(id)) => Called::Done(id),
                 Ok(None) if existing.is_empty() => {
@@ -204,7 +200,10 @@ impl Gws {
                 Ok(None) => Called::Done(existing),
                 Err(conflict) => unknown(format!("gws succeeded but named {conflict}")),
             },
-            Run::Exit { code, streams } => classify(
+            Run::Exit {
+                code,
+                streams: Some(streams),
+            } => classify(
                 code,
                 &streams,
                 record["op"]
@@ -282,30 +281,38 @@ impl Gws {
                 streams: Default::default(),
             };
         };
-        // A descendant can keep a pipe open after gws exits. The same
-        // deadline bounds collecting its output, plus a moment to read what
-        // the finished client already wrote.
-        let mut last = None;
-        while readers.iter().flatten().any(|(h, _)| !h.is_finished()) {
-            let now = Instant::now();
-            if now >= deadline && now >= *last.get_or_insert(now + Duration::from_millis(500)) {
-                let stopped = kill_tree(
+        // A descendant can keep a pipe open after gws exits. It is stopped at
+        // the same deadline, so nothing it does later counts. What was
+        // already written is then read to the end, for a bounded time.
+        let mut stopped = None;
+        let mut until = deadline;
+        while readers.iter().flatten().any(|r| !r.is_finished()) {
+            if Instant::now() < until {
+                thread::sleep(Duration::from_millis(20));
+            } else if stopped.is_none() {
+                stopped = Some(kill_tree(
                     &mut child,
                     #[cfg(windows)]
                     &job,
-                );
-                let streams = [seen(&readers[0]), seen(&readers[1])];
-                let settled = status.success() && !overflowed(&streams) && !printed_error(&streams);
-                return Run::Timeout {
-                    stopped,
-                    streams: if settled { streams } else { Default::default() },
-                };
+                ));
+                until = Instant::now() + Duration::from_millis(500);
+            } else {
+                break;
             }
-            thread::sleep(Duration::from_millis(20));
         }
-        Run::Exit {
-            code: status.code(),
-            streams: [seen(&readers[0]), seen(&readers[1])],
+        let [out, err] = readers.map(|r| r.map_or(Some(Vec::new()), whole));
+        let streams = out.zip(err).map(<[_; 2]>::from);
+        match stopped {
+            Some(stopped) => Run::Timeout {
+                stopped,
+                streams: streams
+                    .filter(|streams| status.success() && !printed_error(streams))
+                    .unwrap_or_default(),
+            },
+            None => Run::Exit {
+                code: status.code(),
+                streams,
+            },
         }
     }
 }
@@ -462,14 +469,15 @@ enum Run {
     Spawn,
     /// `streams` is what a client that exited with success had printed. It is
     /// empty when the client also printed an error, which contradicts it, or
-    /// more than the limit.
+    /// when either stream was not read whole.
     Timeout {
         stopped: bool,
         streams: Streams,
     },
     Exit {
         code: Option<i32>,
-        streams: Streams,
+        /// None when either stream was not read whole.
+        streams: Option<Streams>,
     },
 }
 
@@ -480,48 +488,47 @@ type Streams = [Vec<u8>; 2];
 /// task, far smaller than this.
 const OUTPUT_LIMIT: usize = 1 << 20;
 
-/// A cut stream may hide an error or another ID, so it settles nothing.
-fn overflowed(streams: &Streams) -> bool {
-    streams.iter().any(|out| out.len() > OUTPUT_LIMIT)
-}
+/// Reads one stream. None when it was not read whole.
+type Reader = thread::JoinHandle<Option<Vec<u8>>>;
 
-type Reader = (thread::JoinHandle<()>, Arc<Mutex<Vec<u8>>>);
-
-/// Collect a pipe where it can be read before the pipe closes. Past the limit
-/// it is still read, so the client never blocks, but no longer kept.
+/// Collect a pipe until it closes. Past the limit it is still read, so the
+/// client never blocks, but no longer kept.
 fn drain(mut pipe: impl Read + Send + 'static) -> Reader {
-    let out = Arc::new(Mutex::new(Vec::new()));
-    let sink = Arc::clone(&out);
-    let handle = thread::spawn(move || {
+    thread::spawn(move || {
+        let mut kept = Vec::new();
         let mut chunk = [0; 8192];
         loop {
             match pipe.read(&mut chunk) {
-                Ok(n) if n > 0 => {
-                    let mut kept = sink.lock().unwrap();
-                    if kept.len() <= OUTPUT_LIMIT {
-                        kept.extend_from_slice(&chunk[..n]);
-                    }
-                }
+                Ok(0) => return (kept.len() <= OUTPUT_LIMIT).then_some(kept),
+                Ok(n) if kept.len() <= OUTPUT_LIMIT => kept.extend_from_slice(&chunk[..n]),
+                Ok(_) => {}
                 Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
-                _ => break,
+                Err(_) => return None,
             }
         }
-    });
-    (handle, out)
+    })
 }
 
-fn seen(reader: &Option<Reader>) -> Vec<u8> {
-    reader
-        .as_ref()
-        .map(|(_, out)| out.lock().unwrap().clone())
-        .unwrap_or_default()
+/// A stream cut short by the limit, a read error or a pipe that is still open
+/// may hide an error or another ID, so it settles nothing.
+fn whole(reader: Reader) -> Option<Vec<u8>> {
+    reader.is_finished().then(|| reader.join().ok()).flatten()?
+}
+
+/// Every unsettled gws call waits in authBlocked, which both writers hold.
+/// The desktop resends a retryNeeded record on its own, which would skip the
+/// explicit `google retry` that each of these messages asks for.
+fn blocked(error: String) -> Called {
+    Called::Failed {
+        status: "authBlocked",
+        error,
+    }
 }
 
 fn unknown(detail: String) -> Called {
-    Called::Failed {
-        status: "authBlocked",
-        error: format!("{UNKNOWN} {detail}. Check the provider for this record before replay"),
-    }
+    blocked(format!(
+        "{UNKNOWN} {detail}. Check the provider for this record before replay"
+    ))
 }
 
 /// Every JSON object in one output stream, wherever it starts.
@@ -571,10 +578,6 @@ fn classify(code: Option<i32>, streams: &Streams, calendar: bool) -> Called {
             "gws reported a server error and exited with status {exit}"
         ));
     }
-    let failed = |status, error: &str| Called::Failed {
-        status,
-        error: error.into(),
-    };
     // A result beside a failure contradicts it, in any order.
     if printed.iter().any(|value| result_id(value).is_some()) {
         return unknown(format!(
@@ -587,50 +590,60 @@ fn classify(code: Option<i32>, streams: &Streams, calendar: bool) -> Called {
     // Several errors that disagree prove no single rejection.
     let verdict = rejection(error, calendar);
     match verdict {
-        Some((status, text)) if errors.iter().all(|e| rejection(e, calendar) == verdict) => {
-            failed(status, text)
+        Some(text) if errors.iter().all(|e| rejection(e, calendar) == verdict) => {
+            blocked(text.into())
         }
         _ => unknown(format!("gws exited with status {exit}")),
     }
 }
 
-/// The status and lastError one structured error stands for, or None when it
-/// does not say that the request was refused.
-fn rejection(error: &Value, calendar: bool) -> Option<(&'static str, &'static str)> {
+/// The lastError one structured error stands for, or None when it does not
+/// say that the request was refused, or gives reasons with different remedies.
+fn rejection(error: &Value, calendar: bool) -> Option<&'static str> {
     let nested = error["errors"].as_array().into_iter().flatten();
     let reasons: Vec<&str> = std::iter::once(error)
         .chain(nested)
         .filter_map(|e| e["reason"].as_str())
         .collect();
-    let reason = |names: &[&str]| reasons.iter().any(|r| names.contains(r));
     let message = error["message"].as_str().unwrap_or_default().to_lowercase();
     Some(match error["code"].as_u64()? {
-        429 => ("retryNeeded", RATE_LIMITED),
-        403 if reason(&[
-            "rateLimitExceeded",
-            "userRateLimitExceeded",
-            "quotaExceeded",
-            "dailyLimitExceeded",
-        ]) =>
-        {
-            ("retryNeeded", RATE_LIMITED)
+        429 => RATE_LIMITED,
+        403 => {
+            let kind = |reason: &&str| match *reason {
+                "rateLimitExceeded"
+                | "userRateLimitExceeded"
+                | "quotaExceeded"
+                | "dailyLimitExceeded" => Some(RATE_LIMITED),
+                // A disabled API is a 403 that signing in cannot fix.
+                "accessNotConfigured" => Some(API_DISABLED),
+                _ => None,
+            };
+            let first = reasons.first().and_then(kind);
+            if reasons.iter().any(|r| kind(r) != first) {
+                return None;
+            }
+            let scope = |r: &&str| {
+                matches!(
+                    *r,
+                    "insufficientPermissions" | "ACCESS_TOKEN_SCOPE_INSUFFICIENT"
+                )
+            };
+            // Any other 403 is a permission the login or the account lacks.
+            match first {
+                Some(text) => text,
+                None if !calendar => TASKS_PERMISSION_DENIED,
+                None if reasons.iter().any(scope)
+                    || message.contains("insufficient authentication scopes") =>
+                {
+                    CALENDAR_SCOPE_DENIED
+                }
+                None => PERMISSION_DENIED,
+            }
         }
-        // A disabled API is a 403 that signing in cannot fix.
-        403 if reason(&["accessNotConfigured"]) => ("retryNeeded", API_DISABLED),
-        // Any other 403 is a permission the login or the account lacks. The
-        // desktop resends a retryNeeded record on its own, so this waits in
-        // authBlocked, which both writers hold.
-        403 if !calendar => ("authBlocked", TASKS_PERMISSION_DENIED),
-        403 if reason(&["insufficientPermissions", "ACCESS_TOKEN_SCOPE_INSUFFICIENT"])
-            || message.contains("insufficient authentication scopes") =>
-        {
-            ("authBlocked", CALENDAR_SCOPE_DENIED)
-        }
-        403 => ("authBlocked", PERMISSION_DENIED),
-        401 => ("authBlocked", SIGN_IN),
-        404 | 410 => ("retryNeeded", NOT_FOUND),
-        400 if message.contains("invalid_grant") => ("authBlocked", SIGN_IN),
-        400 => ("retryNeeded", BAD_REQUEST),
+        401 => SIGN_IN,
+        404 | 410 => NOT_FOUND,
+        400 if message.contains("invalid_grant") => SIGN_IN,
+        400 => BAD_REQUEST,
         _ => return None,
     })
 }
@@ -813,47 +826,41 @@ mod tests {
     #[test]
     fn only_a_structured_rejection_counts_as_no_effect() {
         const UNKNOWN: &str = "provider_outcome_unknown:";
-        for (calendar, out, err, status, error) in [
+        for (calendar, out, err, error) in [
             (
                 true,
                 "",
                 r#"{"error":{"code":403,"message":"x","reason":"rateLimitExceeded"}}"#,
-                "retryNeeded",
                 RATE_LIMITED,
             ),
             (
                 true,
                 "",
                 "{\n  \"error\": {\n    \"code\": 429\n  }\n}\n",
-                "retryNeeded",
                 RATE_LIMITED,
             ),
             (
                 true,
                 r#"{ "error" : { "code" : 401, "reason" : "authError" } }"#,
                 "error: expired",
-                "authBlocked",
                 SIGN_IN,
             ),
             (
                 true,
                 "",
                 r#"{"error":{"code":400,"reason":"validationError"}}"#,
-                "retryNeeded",
                 BAD_REQUEST,
             ),
             (
                 true,
                 "",
                 r#"{"error":{"code":403,"reason":"accessNotConfigured"}}"#,
-                "retryNeeded",
                 API_DISABLED,
             ),
             (
                 true,
                 "",
                 r#"{"error":{"code":400,"message":"invalid_grant"}}"#,
-                "authBlocked",
                 SIGN_IN,
             ),
             // The same rejection on both streams is still one rejection.
@@ -861,7 +868,6 @@ mod tests {
                 true,
                 r#"{"error":{"code":429}}"#,
                 r#"{"error":{"code":429}}"#,
-                "retryNeeded",
                 RATE_LIMITED,
             ),
             // Results that contradict each other prove nothing, in any order.
@@ -869,109 +875,87 @@ mod tests {
                 true,
                 r#"{"error":{"code":429}}"#,
                 r#"{"error":{"code":409}}"#,
-                "authBlocked",
                 UNKNOWN,
             ),
             (
                 true,
                 r#"{"error":{"code":409}}"#,
                 r#"{"error":{"code":429}}"#,
-                "authBlocked",
                 UNKNOWN,
             ),
             (
                 true,
                 r#"{"id":"evt"}"#,
                 r#"{"error":{"code":429}}"#,
-                "authBlocked",
                 UNKNOWN,
             ),
-            (
-                true,
-                r#"{"error":{"code":429}}{"id":"evt"}"#,
-                "",
-                "authBlocked",
-                UNKNOWN,
-            ),
+            (true, r#"{"error":{"code":429}}{"id":"evt"}"#, "", UNKNOWN),
             (
                 true,
                 "",
                 r#"note: sent {"id":"evt"} {"error":{"code":400}}"#,
-                "authBlocked",
                 UNKNOWN,
             ),
             (
                 true,
                 "",
                 r#"{"error":{"code":403,"reason":"insufficientPermissions"}}"#,
-                "authBlocked",
                 CALENDAR_SCOPE_DENIED,
             ),
             (
                 true,
                 "",
                 r#"{"error":{"code":403,"message":"Request had insufficient authentication scopes."}}"#,
-                "authBlocked",
                 CALENDAR_SCOPE_DENIED,
             ),
             (
                 false,
                 "",
                 r#"{"error":{"code":403,"reason":"insufficientPermissions"}}"#,
-                "authBlocked",
                 TASKS_PERMISSION_DENIED,
             ),
             (
                 true,
                 "",
                 r#"{"error":{"code":403,"reason":"forbiddenForNonOrganizer"}}"#,
-                "authBlocked",
                 PERMISSION_DENIED,
             ),
+            (true, "", r#"note {x} {"error":{"code":410}}"#, NOT_FOUND),
+            // One refusal that names two remedies proves neither.
             (
                 true,
                 "",
-                r#"note {x} {"error":{"code":410}}"#,
-                "retryNeeded",
-                NOT_FOUND,
-            ),
-            // Loose text never releases a record, alone or beside an error.
-            (true, "rateLimitExceeded", "", "authBlocked", UNKNOWN),
-            (
-                true,
-                "",
-                "HTTP 400 invalid argument",
-                "authBlocked",
+                r#"{"error":{"code":403,"errors":[{"reason":"rateLimitExceeded"},{"reason":"forbiddenForNonOrganizer"}]}}"#,
                 UNKNOWN,
             ),
+            (
+                false,
+                "",
+                r#"{"error":{"code":403,"errors":[{"reason":"insufficientPermissions"},{"reason":"quotaExceeded"}]}}"#,
+                UNKNOWN,
+            ),
+            // Loose text never releases a record, alone or beside an error.
+            (true, "rateLimitExceeded", "", UNKNOWN),
+            (true, "", "HTTP 400 invalid argument", UNKNOWN),
             (
                 true,
                 "rateLimitExceeded",
                 r#"{"error":{"code":409}}"#,
-                "authBlocked",
                 UNKNOWN,
             ),
             (
                 true,
                 "rateLimitExceeded",
                 r#"{"error":{"code": 503}}"#,
-                "authBlocked",
                 UNKNOWN,
             ),
             (
                 true,
                 r#"{"error":{"code":400}}"#,
                 r#"{"error":{"code":500}}"#,
-                "authBlocked",
                 UNKNOWN,
             ),
-            (
-                true,
-                "",
-                r#"{"error":"rateLimitExceeded"}"#,
-                "authBlocked",
-                UNKNOWN,
-            ),
+            (true, "", r#"{"error":"rateLimitExceeded"}"#, UNKNOWN),
         ] {
             let Called::Failed {
                 status: s,
@@ -980,7 +964,10 @@ mod tests {
             else {
                 panic!("{out} {err}");
             };
-            assert!(s == status && e.starts_with(error), "{out} {err}: {s} {e}");
+            assert!(
+                s == "authBlocked" && e.starts_with(error),
+                "{out} {err}: {s} {e}"
+            );
         }
         let killed = classify(
             None,

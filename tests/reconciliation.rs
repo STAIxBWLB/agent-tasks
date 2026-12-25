@@ -3406,9 +3406,10 @@ case "$mode" in
   flood) cat "$here/say"; head -c 3000000 /dev/zero | tr '\0' ' ' ;;
   behind) sleep 30 >/dev/null & printf '{{"id":"evt-behind"}}\n' ;;
   other) printf '{{"id":"evt-other"}}\n' ;;
-  othersoon) (sleep 1.2) & printf '{{"id":"evt-other"}}\n' ;;
+  othersoon) (sleep 0.3) & printf '{{"id":"evt-other"}}\n' ;;
   torn) (sleep 5) & printf '{{"id":"evt-torn"}}\n'; printf '{{"error":{{"code":500}}}}\n' >&2 ;;
-  tornsoon) (sleep 1.2) & printf '{{"id":"evt-torn"}}\n'; printf '{{"error":{{"code":500}}}}\n' >&2 ;;
+  lateworker) (sleep 1.2; echo x > "$here/effect"; printf '{{"id":"evt-late"}}\n') & ;;
+  tornsoon) (sleep 0.3) & printf '{{"id":"evt-torn"}}\n'; printf '{{"error":{{"code":500}}}}\n' >&2 ;;
   tornnow) printf '{{"id":"evt-torn"}}\n'; printf '{{"error":{{"code":500}}}}\n' >&2 ;;
 esac
 "#,
@@ -3518,13 +3519,13 @@ fn gws_failures_map_to_recognized_states_without_leaking_output() {
     for (mode, status, error, failed) in [
         (
             "bad",
-            "retryNeeded",
+            "authBlocked",
             "provider rejected the request as invalid. Nothing was applied",
             true,
         ),
         ("auth", "authBlocked", "provider login expired", true),
-        ("disabled", "retryNeeded", "provider API disabled", true),
-        ("gone", "retryNeeded", "provider_rejected_not_found:", false),
+        ("disabled", "authBlocked", "provider API disabled", true),
+        ("gone", "authBlocked", "provider_rejected_not_found:", false),
         // Loose text never stands in for a structured rejection.
         (
             "plain404",
@@ -3532,10 +3533,10 @@ fn gws_failures_map_to_recognized_states_without_leaking_output() {
             "provider_outcome_unknown:",
             false,
         ),
-        // A 403 is classified by its reason: limits retry, permissions hold.
-        ("rate", "retryNeeded", "provider rate limited", true),
-        ("userrate", "retryNeeded", "provider rate limited", true),
-        ("quota", "retryNeeded", "provider rate limited", true),
+        // A 403 is classified by its reason: limits and permissions.
+        ("rate", "authBlocked", "provider rate limited", true),
+        ("userrate", "authBlocked", "provider rate limited", true),
+        ("quota", "authBlocked", "provider rate limited", true),
         (
             "organizer",
             "authBlocked",
@@ -4005,7 +4006,7 @@ fn gws_result_survives_a_process_the_client_left_behind() {
 }
 
 // An error printed beside the ID contradicts it, so the ID is not kept,
-// whether the pipes close at once, in the grace period or not in time.
+// whether the pipes close at once, before the timeout or not in time.
 #[cfg(unix)]
 #[test]
 fn gws_error_beside_an_id_stays_unknown() {
@@ -4059,6 +4060,29 @@ fn gws_error_beside_an_id_stays_unknown() {
         assert!(held.starts_with(reason), "{mode}: {report}");
         assert!(get(root, RECEIPTS)["receipts"][&id].is_null(), "{mode}");
     }
+}
+
+// The launcher exits at once and leaves the request to a child, which would
+// apply it just after the timeout. It is stopped first.
+#[cfg(unix)]
+#[test]
+fn gws_work_left_past_the_timeout_never_lands() {
+    use gws_stub::*;
+    let stub = Stub::new();
+    let tmp = live(&json!({"notes":{(ONE):TIMED}}), &stub);
+    let root = tmp.path();
+    ok(root, PUBLISH);
+    let id = pending_for(root, ONE)["id"].as_str().unwrap().to_owned();
+    stub.mode("lateworker");
+    let report = run(root, DRAIN);
+    let held = report["held"][&id].as_str().unwrap();
+    assert!(
+        held.starts_with("provider_outcome_unknown: gws did not finish within 1s"),
+        "{report}"
+    );
+    assert!(get(root, RECEIPTS)["receipts"][&id].is_null());
+    std::thread::sleep(std::time::Duration::from_millis(700));
+    assert!(!stub.dir.path().join("effect").exists());
 }
 
 // Every result the client printed has to name the same item, on an exit and
@@ -4566,6 +4590,15 @@ mod gws_recovery {
             let reason = report["held"][&id].as_str().unwrap();
             assert!(reason.ends_with(steps), "{op}: {reason}");
             assert!(steps.contains("google confirm --intent"), "{op}: {steps}");
+            let before = snapshot(root);
+            let saved = record["googleTaskId"].as_str().unwrap();
+            let remote = if saved.is_empty() { "evt-1" } else { saved };
+            let error = confirm(root, &id, remote).unwrap_err();
+            assert!(
+                error.contains("Put the note back at that path"),
+                "{op}: {error}"
+            );
+            assert_eq!(snapshot(root), before, "{op}");
         }
     }
 
@@ -4641,7 +4674,12 @@ mod gws_recovery {
                 );
                 shell(root, &command, "").unwrap_err()
             };
-            assert!(error.contains("remote ID for"), "{op} {saved}: {error}");
+            let reason = if op == "task delete" {
+                "cannot be a Google ID, so no remote ID can confirm it"
+            } else {
+                "remote ID for"
+            };
+            assert!(error.contains(reason), "{op} {saved}: {error}");
             assert_eq!(snapshot(root), before, "{op} {saved}");
         }
     }

@@ -756,22 +756,31 @@ impl Workspace {
         let shaped = remote_id
             .bytes()
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'));
-        let quoted = ['"', '\'']
-            .iter()
-            .any(|q| remote_id.starts_with(*q) && remote_id.ends_with(*q));
+        let plausible = |v: &str| {
+            let quoted = ['"', '\'']
+                .iter()
+                .any(|q| v.starts_with(*q) && v.ends_with(*q));
+            !quoted && v.bytes().any(|b| b.is_ascii_alphanumeric())
+        };
+        let saved = r["googleTaskId"].as_str().unwrap();
         ensure!(
-            !quoted
-                && remote_id.bytes().any(|b| b.is_ascii_alphanumeric())
+            record.new_insert() || plausible(saved),
+            "record {id} holds {saved:?} as its googleTaskId, which cannot be a Google ID, so no remote ID can confirm it. Find the item's real ID at the provider and correct googleTaskId in the record file, then run google status for the new intent"
+        );
+        ensure!(
+            plausible(remote_id)
                 && if record.new_insert() {
                     shaped
                 } else {
-                    r["googleTaskId"] == remote_id
+                    saved == remote_id
                 },
             "remote ID for {id} must be the ID of the item this record created, or exactly its saved googleTaskId"
         );
-        // A receipt settles these without the ownership checks a new call
-        // gets, so they are made here.
-        let saved = r["googleTaskId"].as_str().unwrap();
+        // A receipt settles these without the checks a new call gets, so they
+        // are made here. One already on disk may still follow a moved note.
+        if let Some(reason) = record.missing_calendar_note(self) {
+            bail!("{reason}. The confirmation needs the note there as well");
+        }
         ensure!(
             record.new_insert() || !record.calendar() || ledger.owns(saved),
             "saved event ID on {id} has no ledger entry. Restore its ownership as docs/outbox-recovery.md Q1 describes before confirming"
