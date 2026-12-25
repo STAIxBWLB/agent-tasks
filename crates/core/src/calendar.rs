@@ -184,7 +184,7 @@ impl Ledger {
         let path = r["taskPath"].as_str().unwrap();
         if r["op"] == "calendarDelete" {
             require_parent(ws, path)?;
-            return delete_targets(ws, sim, r["googleTaskId"].as_str().unwrap());
+            return delete_targets(ws, sim, r["googleTaskId"].as_str().unwrap(), links);
         }
         let (_, dest) = sim.destination(None)?;
         if let Some(id) = receipt {
@@ -370,7 +370,7 @@ fn all_day_hold(id: &str, path: &str) -> String {
     } else {
         (
             format!("event {id} is synced"),
-            ", or set status: cancelled to delete the event",
+            ", or set status: cancelled to delete the event (an update already queued for it is sent first)",
         )
     };
     format!(
@@ -593,10 +593,19 @@ fn check_inactive(doc: &Document, path: &str, sim: &Simulation, id: &str) -> Res
 // Resolve current note paths under the workspace lock without changing the
 // queued path, which is part of the receipt identity. Only live default-calendar
 // references veto the delete. Inactive references must be cleared on success.
-fn delete_targets(ws: &Workspace, sim: &Simulation, id: &str) -> Result<Vec<String>> {
+fn delete_targets(
+    ws: &Workspace,
+    sim: &Simulation,
+    id: &str,
+    links: Option<&Links>,
+) -> Result<Vec<String>> {
     let (_, dest) = sim.destination(None)?;
     let mut targets = Vec::new();
-    for path in all_note_paths(ws)? {
+    let paths = match links {
+        Some(links) => links.get(id).cloned().unwrap_or_default(),
+        None => all_note_paths(ws)?,
+    };
+    for path in paths {
         let doc = read_note(ws, &path)?;
         if backref(&doc).as_deref() != Some(id)
             || calendar(&doc).is_some_and(|key| !sim.matches_calendar(&key, dest))
@@ -702,7 +711,7 @@ fn plan_sync(
         .filter(|r| r.calendar() && r.data["status"] != "synced")
         .collect();
     let mut receipt_ids = BTreeSet::new();
-    let mut updates = Vec::new();
+    let mut replays = Vec::new();
     for record in &pending {
         if record.link_retry(sim, ledger) {
             // Holds::inspect already projected the linked retry and reserved
@@ -734,8 +743,8 @@ fn plan_sync(
                 .reasons
                 .entry(record.id().into())
                 .or_insert_with(|| format!("{error:#}"));
-        } else if record.data["op"] == "calendarUpsert" {
-            updates.push(&record.data);
+        } else {
+            replays.push(*record);
         }
     }
     let busy = |path: &str, id: Option<&str>, superseded: &BTreeSet<String>| {
@@ -783,35 +792,23 @@ fn plan_sync(
             links.entry(id).or_default().push(path);
         }
     }
-    // Replay would hold these for their notes, so the preview says so too,
-    // whether or not the note qualifies for new work.
-    for r in updates {
-        if let Err(error) = ledger
-            .authorize(sim, r, None)
-            .and_then(|()| ledger.validate_note(ws, sim, r, None, Some(&links)))
-        {
-            holds
-                .reasons
-                .entry(r["id"].as_str().unwrap().into())
-                .or_insert_with(|| format!("{error:#}"));
-        }
-    }
     // Choosing an owner among several notes would be a guess, and an all-day
     // note cannot update its event.
-    let hold = |id: &str, path: &str, all_day: bool, tracked: bool| {
+    let must_hold =
+        |id: &str, all_day: bool, tracked: bool| links[id].len() > 1 || (all_day && tracked);
+    let hold_reason = |id: &str, path: &str| {
         let paths = &links[id];
-        if paths.len() > 1 {
-            Some(format!(
-                "event {id} is linked by {}. Keep its calendarEventId on one note, then run calendar sync --dry-run again",
-                paths
-                    .iter()
-                    .map(|p| format!("{p:?}"))
-                    .collect::<Vec<_>>()
-                    .join(" and ")
-            ))
-        } else {
-            (all_day && tracked).then(|| all_day_hold(id, path))
+        if paths.len() == 1 {
+            return all_day_hold(id, path);
         }
+        format!(
+            "event {id} is linked by {}. Keep its calendarEventId on one note, then run calendar sync --dry-run again",
+            paths
+                .iter()
+                .map(|p| format!("{p:?}"))
+                .collect::<Vec<_>>()
+                .join(" and ")
+        )
     };
     for (path, ignored, doc) in notes {
         let id = backref(&doc);
@@ -825,10 +822,12 @@ fn plan_sync(
                 && let Err(error) = check_inactive(&doc, &path, sim, &id)
             {
                 if ledger.0["events"][&id]["calendarId"] == destination
-                    && all_day(&doc, &path).unwrap_or(false)
-                    && let Some(reason) = hold(&id, &path, true, true)
+                    && must_hold(&id, all_day(&doc, &path).unwrap_or(false), true)
                 {
-                    holds.reasons.insert(format!("calendarEvent:{id}"), reason);
+                    holds
+                        .reasons
+                        .entry(format!("calendarEvent:{id}"))
+                        .or_insert_with(|| hold_reason(&id, &path));
                     live.insert(id);
                 } else {
                     ignored_links.insert(id, format!("{error:#}"));
@@ -880,7 +879,7 @@ fn plan_sync(
         // Hold before the sweep, which would delete an event no live note claims.
         let held = id
             .as_ref()
-            .and_then(|id| hold(id, &path, all_day, entry.is_some()));
+            .is_some_and(|id| must_hold(id, all_day, entry.is_some()));
         if all_day {
             actions.push(CalendarAction {
                 rel_path: path.clone(),
@@ -889,9 +888,12 @@ fn plan_sync(
                 payload: None,
             });
         }
-        if let Some(reason) = held {
+        if held {
             let id = id.unwrap();
-            holds.reasons.insert(format!("calendarEvent:{id}"), reason);
+            holds
+                .reasons
+                .entry(format!("calendarEvent:{id}"))
+                .or_insert_with(|| hold_reason(&id, &path));
             live.insert(id);
             continue;
         }
@@ -937,6 +939,27 @@ fn plan_sync(
             event_id: id,
             payload: Some(data),
         });
+    }
+    // Replay checks the notes behind every queued record. Report the same holds
+    // here, whether or not those notes qualify for new work.
+    for record in replays {
+        if superseded.contains(record.id()) {
+            continue;
+        }
+        let r = &record.data;
+        let checked = match &unreadable {
+            Some(reason) if r["op"] == "calendarDelete" => Err(anyhow::anyhow!(reason.clone())),
+            _ => ledger
+                .authorize(sim, r, None)
+                .and_then(|()| ledger.validate_note(ws, sim, r, None, Some(&links)))
+                .map(drop),
+        };
+        if let Err(error) = checked {
+            holds
+                .reasons
+                .entry(record.id().into())
+                .or_insert_with(|| format!("{error:#}"));
+        }
     }
     let entries: BTreeMap<_, _> = ledger.0["events"].as_object().unwrap().iter().collect();
     for (id, e) in entries {

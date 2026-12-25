@@ -604,6 +604,7 @@ fn foreign_and_cancelled_notes_do_not_require_usable_times() {
         "calendarStart: '2026-07-21T12:00:00Z'\ntimezone: Bad/Zone",
         "calendarStart: '2026-07-21T12:00:00Z'\ncalendarEnd: '2026-07-21T10:00:00Z'",
         "calendarStart: [invalid]",
+        "calendarStart: '2026-07-21'",
     ] {
         let tmp = fixture(&case);
         let root = tmp.path();
@@ -3828,4 +3829,84 @@ fn a_held_delete_names_the_note_with_an_invalid_start() {
         &linked("---\ncalendarStart: [a, b]\n---\n", "evt-x"),
     );
     held(root, &queued, MOVED);
+}
+
+#[test]
+fn preview_and_replay_hold_the_same_queued_deletes() {
+    let live = linked(TIMED, "evt-a");
+    let all_day = linked(ALL_DAY, "evt-a");
+    let cancelled = live.replacen("---\n", "---\nstatus: cancelled\n", 1);
+    let broken = "---\ncalendarEventId: [a, b]\n---\n";
+    // (copy, whether .maruignore matches it, whether the delete is held)
+    for (copy, ignored, holds) in [
+        (&live, true, true),
+        (&all_day, true, true),
+        (&all_day, false, true),
+        (&cancelled, true, false),
+        (&cancelled, false, false),
+        (&broken.to_owned(), true, true),
+    ] {
+        let case = format!("ignored={ignored} {copy}");
+        let tmp = queued_delete();
+        let root = tmp.path();
+        let queued = pending_for(root, ONE)["id"].as_str().unwrap().to_owned();
+        let before = get(root, STATE);
+        put(root, TWO, copy);
+        put(root, ".maruignore", if ignored { TWO } else { "" });
+        let plan = ok(root, PREVIEW);
+        assert_eq!(plan["counts"]["deletes"], 0, "{case}");
+        if !holds {
+            assert_eq!(plan["held"], json!({}), "{case}");
+            assert_eq!(ok(root, DRAIN)["synced"], json!([queued]), "{case}");
+            continue;
+        }
+        let reason = plan["held"][&queued].as_str().unwrap_or_default();
+        assert!(reason.contains(TWO), "{case} {plan}");
+        assert_eq!(held(root, &queued, TWO)["held"][&queued], reason, "{case}");
+        assert_eq!(get(root, STATE), before, "{case}");
+        if *copy != broken {
+            let both = plan["held"]["calendarEvent:evt-a"].as_str().unwrap();
+            assert!(both.contains(ONE) && both.contains(TWO), "{case} {plan}");
+        }
+    }
+}
+
+#[test]
+fn removing_the_link_releases_the_event_even_from_an_all_day_note() {
+    // The link, not the path, says which note owns an event.
+    for note in [ALL_DAY, "---\ntitle: Initial\n---\n"] {
+        let tmp = fixture(&json!({"notes":{(ONE):linked(TIMED, "evt-x")}}));
+        let root = tmp.path();
+        ok(root, PUBLISH);
+        put(root, ONE, note);
+        let plan = preview_then_publish(root);
+        assert_eq!(plan["counts"]["deletes"], 1, "{plan}");
+        assert_eq!(plan["held"], json!({}));
+        assert_eq!(ok(root, DRAIN)["synced"].as_array().unwrap().len(), 1);
+        assert_eq!(fs::read_to_string(root.join(ONE)).unwrap(), note);
+    }
+}
+
+#[test]
+fn cancelling_an_all_day_note_sends_the_queued_update_and_then_deletes() {
+    let tmp = fixture(&json!({"notes":{(ONE):TIMED}}));
+    let root = tmp.path();
+    ok(root, PUBLISH);
+    ok(root, DRAIN);
+    let timed = fs::read_to_string(root.join(ONE)).unwrap();
+    put(root, ONE, &timed.replace("Initial", "Edited"));
+    assert_eq!(ok(root, PUBLISH)["counts"]["patches"], 1);
+    let queued = pending_for(root, ONE)["id"].as_str().unwrap().to_owned();
+    let all_day = timed.replace("2026-07-21T10:00:00Z", "2026-07-21");
+    put(root, ONE, &all_day);
+    held(root, &queued, "already queued for it is sent first");
+    put(
+        root,
+        ONE,
+        &all_day.replacen("---\n", "---\nstatus: cancelled\n", 1),
+    );
+    assert_eq!(ok(root, DRAIN)["synced"], json!([queued]));
+    assert_eq!(ok(root, PUBLISH)["counts"]["deletes"], 1);
+    ok(root, DRAIN);
+    assert_eq!(get(root, LEDGER)["events"], json!({}));
 }
