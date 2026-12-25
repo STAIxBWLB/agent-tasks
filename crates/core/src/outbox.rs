@@ -317,7 +317,7 @@ impl Record {
             }
             // Replay of a saved task ID also needs its live note link.
             let link = if r["op"] == "upsert" && !self.new_insert() {
-                "check that its note carries the record's googleTaskId (look for the original note, which may have moved; add the ID to it only if no note carries that ID and it has none; if it has a different one, or another note carries the ID, stop and reconcile both), "
+                "check that its note carries the record's googleTaskId (look for the original note, which may have moved, and put it back at the record's taskPath; if another note is there, keep the record held; add the ID to the original only if no note carries that ID and it has none; if it has a different one, or another note carries the ID, stop and reconcile both), "
             } else {
                 ""
             };
@@ -458,7 +458,7 @@ impl Holds {
                     && !sim.has_receipt(id)
                 {
                     format!(
-                        "saved task ID {} has no live link or receipt. Restore the matching receipt and run google drain, or put the ID back on the note and run {}",
+                        "saved task ID {} has no live link or receipt. Restore the matching receipt and run google drain. Without one, find the original note and put it back at {path:?} if it moved. If it has no googleTaskId and no other note carries this ID, put the ID back on it and run {}. If it has a different ID, or another note carries this one or is at that path, stop: keep the record held and reconcile both",
                         r["googleTaskId"],
                         record.retry_command()
                     )
@@ -747,12 +747,17 @@ impl Workspace {
             "record {id} changed since its intent was shown. Run google status again and check the provider before confirming"
         );
         // Google IDs use these characters only, so an unset variable, a quote
-        // copied from JSON output or a stray `--` never becomes a saved ID.
+        // copied from JSON output or a stray `--` never becomes a saved ID. A
+        // record that already holds a quoted ID is malformed as well.
         let shaped = remote_id
             .bytes()
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'));
+        let quoted = ['"', '\'']
+            .iter()
+            .any(|q| remote_id.starts_with(*q) && remote_id.ends_with(*q));
         ensure!(
-            remote_id.bytes().any(|b| b.is_ascii_alphanumeric())
+            !quoted
+                && remote_id.bytes().any(|b| b.is_ascii_alphanumeric())
                 && if record.new_insert() {
                     shaped
                 } else {
@@ -923,7 +928,8 @@ impl Workspace {
         let current = text(&doc, "googleTaskListId");
         ensure!(
             text(&doc, "googleTaskId").as_deref().unwrap_or_default() == id
-                && (current.as_deref() == list || (op == "upsert" && current.is_none())),
+                && (task_list(current.as_deref()) == task_list(list)
+                    || (op == "upsert" && current.is_none())),
             "prepared task links changed at {path:?}. Restore the original task and list links before replay"
         );
         if !id.is_empty() {

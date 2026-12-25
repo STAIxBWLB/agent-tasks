@@ -2258,6 +2258,9 @@ fn task_retry_requires_a_link_for_an_interrupted_saved_id() {
     save(root, &record_path("b"), &insert_record(false, "b", TWO));
     refused(root, &["google", "retry", "a"], "no live link");
     held(root, "b", "google retry a");
+    // The advice never replaces a newer link.
+    put(root, ONE, "---\ngoogleTaskId: newer\n---\n");
+    held(root, "a", "If it has a different ID");
     put(root, ONE, "---\ngoogleTaskId: saved\n---\n");
     ok(root, &["google", "retry", "a"]);
     save(
@@ -3398,6 +3401,7 @@ case "$mode" in
   slow) sleep 5; printf '{{"id":"late"}}\n' ;;
   garbled) printf 'not json {SECRET}\n' ;;
   say) cat "$here/say" ;;
+  saylate) (sleep 5) & cat "$here/say" ;;
   behind) sleep 30 >/dev/null & printf '{{"id":"evt-behind"}}\n' ;;
   other) printf '{{"id":"evt-other"}}\n' ;;
   othersoon) (sleep 1.2) & printf '{{"id":"evt-other"}}\n' ;;
@@ -3519,10 +3523,11 @@ fn gws_failures_map_to_recognized_states_without_leaking_output() {
         ("auth", "authBlocked", "provider login expired", true),
         ("disabled", "retryNeeded", "provider API disabled", true),
         ("gone", "retryNeeded", "provider_rejected_not_found:", false),
+        // Loose text never stands in for a structured rejection.
         (
             "plain404",
-            "retryNeeded",
-            "provider_rejected_not_found:",
+            "authBlocked",
+            "provider_outcome_unknown:",
             false,
         ),
         // A 403 is classified by its reason: limits retry, permissions hold.
@@ -4054,6 +4059,56 @@ fn gws_error_beside_an_id_stays_unknown() {
     }
 }
 
+// Every result the client printed has to name the same item, on an exit and
+// when a child keeps the pipe open past the timeout.
+#[cfg(unix)]
+#[test]
+fn gws_results_that_disagree_stay_unknown() {
+    use gws_stub::*;
+    const LATE: &str = "provider_outcome_unknown: gws did not finish within 1s";
+    const MANY: &str = "provider_outcome_unknown: gws succeeded but named more than one item";
+    const OTHER: &str =
+        "provider_outcome_unknown: gws succeeded but named another item than the saved ID";
+    // The first insert of the stub is evt-1, which the patch then saves.
+    let (same, other) = (r#"{"id":"evt-1"}"#, r#"{"id":"evt-2"}"#);
+    for (patch, say, reason) in [
+        (false, format!("{same}{other}"), Some(MANY)),
+        (false, format!("{same}\n{same}"), None),
+        (true, format!("{same}{other}"), Some(OTHER)),
+        (true, format!("{{}}\n{other}"), Some(OTHER)),
+        (true, format!("{same}{same}"), None),
+    ] {
+        for mode in ["say", "saylate"] {
+            let at = format!("{mode}, patch {patch}, {say}");
+            let stub = Stub::new();
+            let tmp = live(&json!({"notes":{(ONE):TIMED}}), &stub);
+            let root = tmp.path();
+            ok(root, PUBLISH);
+            if patch {
+                ok(root, DRAIN);
+                let note = fs::read_to_string(root.join(ONE)).unwrap();
+                put(root, ONE, &note.replace("Initial", "Edited"));
+                ok(root, PUBLISH);
+            }
+            let id = pending_for(root, ONE)["id"].as_str().unwrap().to_owned();
+            fs::write(stub.dir.path().join("say"), &say).unwrap();
+            stub.mode(mode);
+            let report = run(root, DRAIN);
+            let Some(reason) = reason else {
+                assert_eq!(report["synced"], json!([id]), "{at}: {report}");
+                continue;
+            };
+            let reason = if mode == "say" { reason } else { LATE };
+            let held = report["held"][&id].as_str().unwrap();
+            assert!(held.starts_with(reason), "{at}: {report}");
+            assert!(
+                !root.join(RECEIPTS).exists() || get(root, RECEIPTS)["receipts"][&id].is_null(),
+                "{at}"
+            );
+        }
+    }
+}
+
 // Issue #19: every held live record prints the same recovery. One table runs
 // its command, and the release steps of docs/live-run.md, for each marker,
 // operation and state, from a workspace path and with IDs that need quoting.
@@ -4216,7 +4271,7 @@ mod gws_recovery {
                 };
                 if calls > 0 {
                     let sent = format!(
-                        "tasks tasks update --params {} --json {} --format json",
+                        "tasks tasks patch --params {} --json {} --format json",
                         json!({"tasklist":"resolved","task":ODD}),
                         json!({"status":status})
                     );
@@ -4315,6 +4370,37 @@ mod gws_recovery {
                         let error = refused(&root, remote, &at);
                         assert!(error.contains("0 notes carry"), "{at}: {error}");
                     }
+                }
+                // An upsert needs its note back at the recorded path, both
+                // to confirm and to release.
+                if matches!(op, "task patch" | "task unlinked") {
+                    let moved = |root: &Path| {
+                        fs::create_dir_all(root.join(MOVED).parent().unwrap()).unwrap();
+                        fs::rename(root.join(ONE), root.join(MOVED)).unwrap();
+                    };
+                    let (_outer, root) = stuck(status, marker);
+                    moved(&root);
+                    refused(&root, remote, &at);
+                    // Another note at that path does not stand in for it.
+                    if op == "task patch" {
+                        put(&root, ONE, "---\ntitle: Other\n---\n");
+                        refused(&root, remote, &at);
+                    }
+                    fs::rename(root.join(MOVED), root.join(ONE)).unwrap();
+                    confirm(&root, &id, remote).unwrap_or_else(|e| panic!("{at}: {e}"));
+                    run(&root, &["google drain".into()], 0, &at);
+
+                    let (_outer, root) = stuck(status, marker);
+                    relink(&root, ODD);
+                    moved(&root);
+                    clear(&root);
+                    let before = stub.calls().len();
+                    let _ = cli(&root, &retry).output().unwrap();
+                    assert_eq!(ok(&root, DRAIN)["synced"], json!([]), "{at}");
+                    assert_eq!(stub.calls().len(), before, "{at}");
+                    fs::rename(root.join(MOVED), root.join(ONE)).unwrap();
+                    let now = get(&root, &file)["status"].as_str().unwrap().to_owned();
+                    run(&root, &steps(&now), 1, &at);
                 }
                 // A completion or reopening follows its note across a move.
                 if matches!(op, "task complete" | "task reopen") {
@@ -4477,10 +4563,16 @@ mod gws_recovery {
     }
 
     // `--remote-id -- ID` would otherwise save the separator as the ID, even
-    // for a malformed record that already holds it.
+    // for a malformed record that already holds it. A saved ID in quotes is
+    // malformed as well.
     #[test]
-    fn a_separator_is_not_a_remote_id() {
-        for op in ["calendar insert", "task delete"] {
+    fn a_separator_or_quoted_text_is_not_a_remote_id() {
+        for (op, saved) in [
+            ("calendar insert", "--"),
+            ("task delete", "--"),
+            ("task delete", "\"evt\""),
+            ("task delete", "'evt'"),
+        ] {
             let stub = Stub::new();
             let (tmp, id) = pending(op, &stub);
             let root = tmp.path();
@@ -4489,12 +4581,12 @@ mod gws_recovery {
             record["attempts"] = json!(1);
             record["lastError"] = json!(MARKERS[0]);
             if op == "task delete" {
-                record["googleTaskId"] = json!("--");
+                record["googleTaskId"] = json!(saved);
             }
             save(root, &record_path(&id), &record);
             let before = snapshot(root);
             let error = if op == "task delete" {
-                confirm(root, &id, "--").unwrap_err()
+                confirm(root, &id, saved).unwrap_err()
             } else {
                 let command = format!(
                     "atask --workspace . google confirm --intent {} --remote-id -- {id}",
@@ -4502,8 +4594,8 @@ mod gws_recovery {
                 );
                 shell(root, &command, "").unwrap_err()
             };
-            assert!(error.contains("remote ID for"), "{op}: {error}");
-            assert_eq!(snapshot(root), before, "{op}");
+            assert!(error.contains("remote ID for"), "{op} {saved}: {error}");
+            assert_eq!(snapshot(root), before, "{op} {saved}");
         }
     }
 
@@ -4560,6 +4652,14 @@ mod gws_recovery {
             let (_outer, root) = prepare(None);
             assert_eq!(ok(&root, DRAIN)["synced"], json!([id]), "{at}");
             assert_eq!(stub.calls().len(), 1, "{at}");
+
+            // A preparation whose note landed is promoted the same way.
+            let (_outer, root) = prepare(None);
+            let mut record = get(&root, &record_path(&id));
+            record["status"] = json!("prepared");
+            save(&root, &record_path(&id), &record);
+            assert_eq!(ok(&root, DRAIN)["synced"], json!([id]), "{at}");
+            assert_eq!(stub.calls().len(), 2, "{at}");
 
             // A second note under either spelling is ambiguous. One on a
             // named list is another task.

@@ -172,8 +172,8 @@ impl Gws {
                 // left behind kept a pipe open. That ID proves the effect; a
                 // bare success does not, since the call may have still been
                 // running in the process that was stopped.
-                match created_id(&stdout) {
-                    Some(id) if existing.is_empty() || id == existing => Called::Done(id),
+                match named_id(&stdout, &existing) {
+                    Ok(Some(id)) => Called::Done(id),
                     _ if stopped => unknown(format!(
                         "{cause} and it and its child processes were stopped"
                     )),
@@ -194,13 +194,13 @@ impl Gws {
                 code: Some(0),
                 stdout,
                 ..
-            } => match created_id(&stdout) {
-                Some(id) if existing.is_empty() || id == existing => Called::Done(id),
-                Some(_) => unknown("gws succeeded but named another item than the saved ID".into()),
-                None if existing.is_empty() => {
+            } => match named_id(&stdout, &existing) {
+                Ok(Some(id)) => Called::Done(id),
+                Ok(None) if existing.is_empty() => {
                     unknown("gws succeeded without a readable result ID".into())
                 }
-                None => Called::Done(existing),
+                Ok(None) => Called::Done(existing),
+                Err(conflict) => unknown(format!("gws succeeded but named {conflict}")),
             },
             Run::Exit {
                 code,
@@ -570,17 +570,7 @@ fn classify(code: Option<i32>, streams: &[&[u8]], calendar: bool) -> Called {
         ));
     }
     let Some(error) = errors.first() else {
-        // Plain-text 404s are held either way. Name the likelier cause, as
-        // the desktop's is_terminal_error does.
-        let text = String::from_utf8_lossy(&streams.concat()).to_lowercase();
-        return if ["404", "not found", "notfound", "resource has been deleted"]
-            .iter()
-            .any(|t| text.contains(t))
-        {
-            failed("retryNeeded", NOT_FOUND)
-        } else {
-            unknown(format!("gws exited with status {exit}"))
-        };
+        return unknown(format!("gws exited with status {exit}"));
     };
     // Several errors that disagree prove no single rejection.
     let verdict = rejection(error, calendar);
@@ -633,6 +623,24 @@ fn rejection(error: &Value, calendar: bool) -> Option<(&'static str, &'static st
     })
 }
 
+/// The item a successful client named, or why its results settle nothing.
+/// Every result must agree with the saved ID, or with the first one printed
+/// when the record has none.
+fn named_id(out: &[u8], existing: &str) -> Result<Option<String>, &'static str> {
+    let first = created_id(out);
+    let (expected, conflict) = if existing.is_empty() {
+        (first.as_deref(), "more than one item")
+    } else {
+        (Some(existing), "another item than the saved ID")
+    };
+    let agree = |id: String| expected.is_none_or(|e| e == id);
+    if objects(out).iter().filter_map(result_id).all(agree) {
+        Ok(first)
+    } else {
+        Err(conflict)
+    }
+}
+
 fn created_id(out: &[u8]) -> Option<String> {
     let mut stream = serde_json::Deserializer::from_slice(out).into_iter::<Value>();
     result_id(&stream.next()?.ok()?)
@@ -650,7 +658,9 @@ fn s(v: &str) -> String {
     v.to_owned()
 }
 
-/// Same argument shape as the desktop's gws_args.
+/// Same argument shape as the desktop's gws_args, except that a completion or
+/// reopening patches. The desktop sends its status-only body through `update`,
+/// a PUT, which can clear the fields the body leaves out.
 pub(crate) fn args(r: &Value) -> Vec<String> {
     let op = r["op"].as_str().unwrap_or_default();
     let id = r["googleTaskId"].as_str().unwrap_or_default();
@@ -728,7 +738,7 @@ pub(crate) fn args(r: &Value) -> Vec<String> {
                 ],
                 ("complete" | "reopen", _) => {
                     vec![
-                s("tasks"), s("tasks"), s("update"), s("--params"), params,
+                s("tasks"), s("tasks"), s("patch"), s("--params"), params,
                 s("--json"),
                 json!({"status": if op == "complete" { "completed" } else { "needsAction" }})
                     .to_string(),
