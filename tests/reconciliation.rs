@@ -4110,6 +4110,10 @@ mod gws_recovery {
                 );
                 if confirmable {
                     run(&root, &applied, 0, &at);
+                    if unlinked {
+                        let note = fs::read_to_string(root.join(ONE)).unwrap();
+                        assert!(note.contains("googleTaskId:"), "{at}: {note}");
+                    }
                 }
                 let (_outer, root) = stuck(marker);
                 let release = commands(&refusal(&root, &retry), false);
@@ -4301,12 +4305,17 @@ mod gws_signals {
     fn a_result_survives_a_process_the_client_left_behind() {
         // The client exits with an ID, but its child keeps stderr open until
         // the signal or the timeout ends the call.
-        for (then, signal) in [("kill -INT $PID", Some(2)), (":", None)] {
-            let (_stub, tmp, status) = drain("behind", then);
+        // "lingering" is the same with stdout, where the ID itself is read.
+        for (mode, then, signal, event) in [
+            ("behind", "kill -INT $PID", Some(2), "evt-behind"),
+            ("behind", ":", None, "evt-behind"),
+            ("lingering", ":", None, "evt-x"),
+        ] {
+            let (_stub, tmp, status) = drain(mode, then);
             assert_eq!(status.signal(), signal, "{status}");
             let (first, _) = records(tmp.path());
             assert_eq!(first["status"], "synced", "{first}");
-            assert_eq!(first["googleTaskId"], "evt-behind");
+            assert_eq!(first["googleTaskId"], event);
         }
     }
 

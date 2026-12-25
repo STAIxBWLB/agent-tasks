@@ -1089,6 +1089,7 @@ impl Workspace {
                     // call is held as an unknown outcome, never resent.
                     let unsent = record.data.clone();
                     if sim.live() {
+                        sim.arm();
                         record.data["status"] = json!("syncing");
                         record.data["lastError"] = json!(
                             "provider_outcome_unknown: gws call started and no result was recorded. Check the provider for this record before replay"

@@ -133,6 +133,14 @@ impl Gws {
         })
     }
 
+    /// Hold signals from here to the end of the drain. Call it before the
+    /// marker of a call is saved, so that an interrupt between the two cannot
+    /// leave a marker for a call that never started.
+    pub(crate) fn arm(&mut self) {
+        #[cfg(unix)]
+        self.guard.get_or_insert_with(interrupt::Guard::install);
+    }
+
     /// Whether a signal arrived since the first call. The drain must save
     /// what it knows and stop before dispatching anything else.
     pub(crate) fn interrupted(&self) -> bool {
@@ -171,8 +179,7 @@ impl Gws {
         // Ctrl-C reaches only the terminal's foreground group, which the
         // client leaves. Catch it so the client group is stopped too; the
         // record already holds the unknown outcome on disk.
-        #[cfg(unix)]
-        self.guard.get_or_insert_with(interrupt::Guard::install);
+        self.arm();
         // The signal may have arrived while the caller saved its marker.
         if self.interrupted() {
             return Called::NotSent;
@@ -391,8 +398,8 @@ fn reap(child: &mut std::process::Child) -> bool {
 
 #[cfg(unix)]
 mod interrupt {
-    //! SIGINT, SIGTERM and SIGHUP from the first gws call of a drain to its
-    //! end. The handler only stores the signal number (async-signal-safe).
+    //! SIGINT, SIGTERM and SIGHUP from the first gws marker of a drain to
+    //! its end. The handler only stores the signal number (async-signal-safe).
     //! The polling loop then stops the client group, the drain saves the
     //! outcome and stops, and dropping the guard re-delivers the signal with
     //! the previous disposition restored, so atask still ends as asked.
@@ -407,6 +414,11 @@ mod interrupt {
 
     pub(super) fn pending() -> bool {
         PENDING.load(Ordering::SeqCst) != 0
+    }
+
+    #[cfg(test)]
+    pub(super) fn reset() {
+        PENDING.store(0, Ordering::SeqCst);
     }
 
     pub(super) struct Guard {
@@ -979,7 +991,9 @@ mod tests {
         assert!(matches!(killed, Called::Failed { error, .. } if error.starts_with(UNKNOWN)));
     }
 
-    // The signal state belongs to the process, so this test runs in its own.
+    // An interrupt between a saved marker and its client takes the marker
+    // back. The signal state belongs to the process, so this test runs in its
+    // own.
     #[cfg(unix)]
     #[test]
     fn a_call_after_an_interrupt_is_never_started() {
@@ -996,22 +1010,51 @@ mod tests {
             assert!(status.success(), "{status}");
             return;
         }
-        // Starting this client would report NOT_STARTED instead.
-        let mut gws = Gws {
-            bin: "/nonexistent/gws".into(),
-            timeout: Duration::from_secs(1),
-            file: PathBuf::new(),
-            receipts: BTreeMap::new(),
-            guard: Some(interrupt::Guard::install()),
-        };
-        let record = json!({"id":"a","op":"delete","googleTaskId":"t"});
-        let before = gws.call(&record, String::new());
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        for dir in ["tasks/active", ".maru/today/outbox"] {
+            fs::create_dir_all(root.join(dir)).unwrap();
+        }
+        // It cannot be executed, so an attempted start is recorded as such.
+        let bin = root.join("gws");
+        fs::write(&bin, "").unwrap();
+        let config = include_str!("../../../tests/fixtures/calendar/workspace.config.yaml")
+            .replacen(
+                "task_management:",
+                &format!(
+                    "task_management:\n  provider: gws\n  gws_binary: {}",
+                    bin.display()
+                ),
+                1,
+            );
+        fs::write(root.join("workspace.config.yaml"), config).unwrap();
+        fs::write(root.join(".maru/atask.lock"), "").unwrap();
+        fs::write(root.join("tasks/active/a.md"), "---\ntitle: A\n---\n").unwrap();
+        let file = root.join(".maru/today/outbox/a.json");
+        let record = json!({"id":"a","op":"upsert","status":"ready","attempts":0,
+            "taskPath":"tasks/active/a.md","googleTaskId":"","googleTaskListId":"list",
+            "payload":{"title":"A"}});
+        fs::write(&file, record.to_string()).unwrap();
+        let saved = || serde_json::from_slice::<Value>(&fs::read(&file).unwrap()).unwrap();
+        let ws = crate::Workspace::open(root).unwrap();
+
+        // The signal is already waiting when the drain starts its first call.
+        let outer = interrupt::Guard::install();
         // SAFETY: a signal to this thread, caught by the guard above.
         unsafe { libc::raise(libc::SIGTERM) };
-        let after = gws.call(&record, String::new());
+        let report = ws.drain().unwrap();
+        let report = serde_json::to_value(report).unwrap();
+        assert_eq!(
+            (&report["failed"], &report["held"]),
+            (&json!([]), &json!({}))
+        );
+        assert_eq!(saved(), record);
         // Dropping it would deliver the signal and hide the result.
-        std::mem::forget(gws);
-        assert!(matches!(before, Called::Failed { error, .. } if error == NOT_STARTED));
-        assert_eq!(after, Called::NotSent);
+        std::mem::forget(outer);
+
+        // Without a signal the same drain tries to start the client.
+        interrupt::reset();
+        ws.drain().unwrap();
+        assert_eq!(saved()["lastError"], NOT_STARTED);
     }
 }

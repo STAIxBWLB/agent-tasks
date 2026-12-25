@@ -179,6 +179,13 @@ impl Simulation {
         matches!(self.backend, Backend::Gws(_))
     }
 
+    /// Hold signals before the first marker is saved.
+    pub(crate) fn arm(&mut self) {
+        if let Backend::Gws(gws) = &mut self.backend {
+            gws.arm();
+        }
+    }
+
     /// True once a signal arrived during this run's live calls.
     pub(crate) fn interrupted(&self) -> bool {
         matches!(&self.backend, Backend::Gws(gws) if gws.interrupted())
