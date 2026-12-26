@@ -722,6 +722,7 @@ fn insert_record(calendar: bool, id: &str, path: &str) -> Value {
                 "endIso":"2026-07-21T20:00:00+09:00","timeZone":"Asia/Seoul"}})
     } else {
         let mut record = task_upsert("");
+        record["payload"]["notes"] = json!("");
         record["id"] = json!(id);
         record["taskPath"] = json!(path);
         record["attempts"] = json!(0);
@@ -7600,6 +7601,11 @@ fn a_web_record_is_left_to_the_desktop_in_every_state() {
             &insert_record(true, "plain", TWO),
         );
         let bytes = fs::read(root.join(&file)).unwrap();
+        let rows = ok(root, STATUS);
+        let row = |id: &str| rows.as_array().unwrap().iter().find(|r| r["id"] == id);
+        assert_eq!(row("plain").unwrap()["webHold"], Value::Null, "{at}");
+        assert_eq!(row("web").unwrap()["status"], record["status"], "{at}");
+        let listed = row("web").unwrap()["webHold"].clone();
         let name = name_of(root, "web");
         for (drain, named) in [
             (SETTLE_ONLY, &[][..]),
@@ -7612,6 +7618,7 @@ fn a_web_record_is_left_to_the_desktop_in_every_state() {
             assert!(why.contains("belongs to a web action"), "{at}: {why}");
             assert!(why.contains(next), "{at}: {why}");
             assert!(!why.contains("google retry"), "{at}: {why}");
+            assert_eq!(listed, *why, "{at}");
             assert_eq!(report["discarded"], json!([]), "{at}");
             let sent = drain == DRAIN && named.is_empty();
             assert_eq!(call_count(root), usize::from(sent), "{at}");
@@ -7619,6 +7626,14 @@ fn a_web_record_is_left_to_the_desktop_in_every_state() {
             assert_eq!(report["synced"], synced, "{at}");
         }
         refused(root, &["google", "retry", "web"], next);
+        // Also here, where confirm is not for the fixture's other records.
+        let confirm = ["google", "confirm", "--intent=x", "--remote-id=y"];
+        refused(root, &[&confirm[..], &["web"]].concat(), next);
+        refused(
+            root,
+            &[&confirm[..], &["plain"]].concat(),
+            "only to provider gws",
+        );
         assert_eq!(fs::read(root.join(&file)).unwrap(), bytes, "{at}");
     }
 }
@@ -7644,6 +7659,29 @@ fn only_a_web_action_id_holds_a_record() {
         assert_eq!(why.is_some(), next.is_some(), "{id}: {report}");
         assert!(why.unwrap_or_default().contains(next.unwrap_or_default()));
         assert_eq!(call_count(root), usize::from(next.is_none()), "{id}");
+    }
+}
+
+// The app skips a record that it cannot read, so it would never finish it.
+#[test]
+fn a_web_record_the_app_cannot_read_names_no_app() {
+    for (at, value, next) in [
+        ("/payload/due", json!("2026-01-01"), APP),
+        ("/payload/due", json!(1), STAY),
+        ("/payload/notes", Value::Null, STAY),
+        ("/payload/title", json!(1), STAY),
+        ("/googleTaskListId", json!(1), STAY),
+    ] {
+        let tmp = pair();
+        let root = tmp.path();
+        let mut record = web(insert_record(false, "a", ONE));
+        record["payload"]["due"] = Value::Null;
+        *record.pointer_mut(at).unwrap() = value.clone();
+        save(root, &record_path("a"), &record);
+        let report = viewed_drain(root, &[]);
+        let why = report["held"]["a"].as_str().unwrap();
+        assert!(why.contains(next), "{at} {value}: {why}");
+        assert_eq!(call_count(root), 0);
     }
 }
 

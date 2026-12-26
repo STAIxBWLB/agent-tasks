@@ -85,7 +85,15 @@ impl Record {
         // The app only takes up a record that it can read and can tell was never
         // tried (Maru `unsent_web_record`).
         let r = &self.data;
-        let untried = (r["status"] == "ready" || r["status"] == "prepared")
+        let optional = |v: &Value| v.is_null() || v.is_string();
+        let payload = &r["payload"];
+        let readable = optional(&r["googleTaskListId"])
+            && (r["op"] != "upsert"
+                || payload["title"].is_string()
+                    && payload["notes"].is_string()
+                    && optional(&payload["due"]));
+        let untried = readable
+            && (r["status"] == "ready" || r["status"] == "prepared")
             && self.preparation_conflicts(sim).is_empty()
             && r["webActionId"].is_string()
             && r["createdAt"] == r["updatedAt"]
@@ -954,12 +962,13 @@ impl Workspace {
     }
 
     pub fn status(&self) -> Result<Vec<Value>> {
-        let _sim = Simulation::open(self, false)?;
+        let sim = Simulation::open(self, false)?;
         Ok(self
             .records()?
             .into_iter()
             .map(|r| {
                 let file = r.path.display().to_string();
+                let web_hold = r.web_hold(&sim);
                 let v = r.data;
                 // The destination and record file are what a held live
                 // record's recovery tells the operator to inspect.
@@ -969,7 +978,9 @@ impl Workspace {
                     "lastError": v["lastError"], "nextRetryAt": v["nextRetryAt"],
                     "calendarId": v["calendarId"], "googleTaskListId": v["googleTaskListId"],
                     "taskPath": v["taskPath"], "recordFile": file,
-                    "intent": crate::simulation::intent(&v)
+                    "intent": crate::simulation::intent(&v),
+                    // Null but for a record that only the desktop may finish.
+                    "webHold": web_hold
                 })
             })
             .collect())
@@ -1108,19 +1119,16 @@ impl Workspace {
     /// drain then settles it locally without another call.
     pub fn confirm_applied(&self, id: &str, expected_intent: &str, remote_id: &str) -> Result<()> {
         let mut sim = Simulation::open(self, true)?;
+        let record = self.records()?.into_iter().find(|r| r.id() == id);
+        if let Some(reason) = record.as_ref().and_then(|r| r.web_hold(&sim)) {
+            bail!("{reason}");
+        }
         ensure!(
             sim.live(),
             "google confirm applies only to provider gws. Reconcile the offline fixture and restore its receipt instead"
         );
         let ledger = Ledger::load(self)?;
-        let record = self
-            .records()?
-            .into_iter()
-            .find(|r| r.id() == id)
-            .context("unknown outbox id. Run google status")?;
-        if let Some(reason) = record.web_hold(&sim) {
-            bail!("{reason}");
-        }
+        let record = record.context("unknown outbox id. Run google status")?;
         let r = &record.data;
         if r["status"] == "synced" || sim.has_receipt(id) {
             record.check_replay(&sim, &ledger, false)?;

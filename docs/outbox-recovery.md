@@ -163,10 +163,13 @@ tried waits, so finish the web record first if both change the same fields.
 was never tried. The app does not know atask's holds, and **Apply web changes**
 also sends every other record that is due. Before you open the app:
 
-1. Run `google drain --dry-run` without names. Settle each record it lists as
-   `settle` with `--settle-only`. Go on only if no record is then listed as
-   `settle`, and none as `hold` except those with this reason. A `synced`
-   record is listed as `none` and can be ignored, also with `receipt: true`.
+1. Run `google drain --dry-run` without names. Go on only if it lists no
+   record as `settle`, and none as `hold` except those with this reason. A
+   `synced` record is listed as `none` and can be ignored, also with
+   `receipt: true`. Otherwise keep the app closed and leave the record held.
+   Do not settle another record just to go on: that can write into the note
+   that the app still has to compare, and with `provider: gws` "No live drain
+   yet" in [live-run.md](live-run.md) also covers `--settle-only`.
 2. Check every record listed as `send` or with this reason against its note.
    The app sends a completion that is already acknowledged also when the task
    was reopened since. If a change is no longer wanted, keep the app closed and
@@ -174,14 +177,22 @@ also sends every other record that is due. Before you open the app:
 
 Then open the app and choose Today > Sync status > Apply web changes. The app
 shows that button only while an action or a Top change from the web waits to be
-applied. If it is missing, leave the record held and quit the app. Do not use
-**Refresh all** instead: it first puts every failed or blocked record back to
-`ready` and then sends them all.
+applied. It is missing when the app has already taken over the action but could
+not send the record, for example because it could not start gws. **Refresh all**
+in the same place then sends it, but first puts every failed or blocked record
+back to `ready` and sends those too. Use it only if all of this holds:
+
+- Nothing has changed since you did steps 1 and 2.
+- The record is `ready`. Refresh all leaves a `prepared` one alone.
+- `google status` shows no record as `retryNeeded` or `authBlocked`.
+
+Otherwise quit the app and leave the record held. Do the same if the record is
+not `synced` afterwards.
 
 **If the reason says to keep the app closed**, a call may already have been
-made, for example by atask 0.2.0, which does not hold these records. No command
-settles such a record, and there is no safe procedure by hand yet (issue #49).
-Quit the app, pause every scheduled sync, and leave the record, its note and
+made, for example by atask 0.2.0, which does not hold these records, or the app
+cannot read the record. No command settles such a record, and there is no safe
+procedure by hand yet (issue #49). Quit the app, pause every scheduled sync, and leave the record, its note and
 its receipt as they are until the person decides what to do. Do not set the
 record to `synced`, and do not clear its error, its `attempts` or its times to
 make it look never tried. Either can let atask or the app send a change that is
@@ -415,6 +426,9 @@ turn a hold into a fresh insert during retry.
 With `provider: gws`, keep the desktop app and every scheduled sync stopped
 while a record is held, and do not run `google drain` for any step below.
 See "No live drain yet" in [live-run.md](live-run.md).
+
+None of these steps, and none under "Reviewed decisions" above, applies to a
+record with a `webActionId`. Do not edit it. Follow "Records of web actions".
 
 - For the `unknown`, `commit` and `writeback` markers or a conflicting receipt, verify the fixture result and restore the matching receipt before `google drain`, subject to the reviewed Q1 exception above.
 - For an unrecognized `lastError`, inspect the record with `google status`. Keep it held unless you can verify nothing was applied for that record. After verification, clear `lastError`, run `google retry ID` and then `google drain`. If the record is already `ready`, go directly to `google drain` after clearing the error. All ownership and note checks still apply.
