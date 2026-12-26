@@ -51,6 +51,9 @@ pub(crate) enum Replay {
     },
 }
 
+/// The next step for a record that only has to be settled from its receipt.
+const SETTLE: &str = "Read the rest of google status, then run google drain, which settles this record without another call. The same drain sends every other ready record";
+
 impl Record {
     pub fn id(&self) -> &str {
         self.data["id"].as_str().unwrap()
@@ -307,10 +310,7 @@ impl Record {
             "record {id} already synced. Inspect google status"
         );
         if let Some(result) = sim.receipt(r)? {
-            ensure!(
-                !retry,
-                "record {id} already has a receipt. Run google drain to finish local settlement"
-            );
+            ensure!(!retry, "record {id} already has a receipt. {SETTLE}");
             return Ok(Some(result));
         }
         let error = r["lastError"].as_str().unwrap_or_default();
@@ -753,10 +753,10 @@ impl Workspace {
             .find(|r| r.id() == id)
             .context("unknown outbox id. Run google status")?;
         let r = &record.data;
-        ensure!(
-            r["status"] != "synced" && !sim.has_receipt(id),
-            "record {id} already has a receipt or is synced. Run google drain"
-        );
+        if r["status"] == "synced" || sim.has_receipt(id) {
+            record.check_replay(&sim, &ledger, false)?;
+            bail!("record {id} already has a receipt. {SETTLE}");
+        }
         // A preparation was never sent, whatever its lastError claims.
         if !record.effect_unrecorded() || r["status"] == "prepared" {
             let next = match record.check_replay(&sim, &ledger, false) {

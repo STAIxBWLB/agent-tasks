@@ -3915,8 +3915,31 @@ fn gws_confirmed_insert_settles_without_another_call() {
     .output()
     .unwrap();
     assert!(!out.status.success());
+    // Settling drains the whole queue, so both refusals say to read it first.
+    let warned = |text: &str| {
+        text.contains(
+            "already has a receipt. Read the rest of google status, then run google drain",
+        ) && text.contains("sends every other ready record")
+    };
+    assert!(warned(&String::from_utf8_lossy(&out.stderr)));
+    assert!(warned(&refusal(root, &["google", "retry", &id])));
     stub.mode("ok");
     assert_eq!(ok(root, DRAIN)["synced"], json!([id]));
+    // Once synced there is nothing left to drain, so nothing says to.
+    let again = [
+        "google",
+        "confirm",
+        &id,
+        "--intent",
+        &intent,
+        "--remote-id",
+        "evt-found",
+    ];
+    let text = refusal(root, &again);
+    assert!(
+        text.contains("already synced. Inspect google status") && !text.contains("google drain"),
+        "{text}"
+    );
     let record = get(root, &record_path(&id));
     assert_eq!(record["googleTaskId"], json!("evt-found"));
     assert_eq!(stub.calls().len(), 1, "{:?}", stub.calls());

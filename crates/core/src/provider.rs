@@ -366,8 +366,8 @@ fn outlived(child: &std::process::Child, #[cfg(windows)] job: &Option<job::Job>)
 }
 
 /// Stop the client and everything it started, and report whether that is
-/// confirmed. Unix signals the process group created at spawn and checks
-/// that it is gone. Windows terminates the job object.
+/// confirmed. Unix signals the process group created at spawn, Windows
+/// terminates the job object, and both check that no process is left in it.
 fn kill_tree(child: &mut std::process::Child, #[cfg(windows)] job: &Option<job::Job>) -> bool {
     #[cfg(unix)]
     let stopped = {
@@ -379,19 +379,22 @@ fn kill_tree(child: &mut std::process::Child, #[cfg(windows)] job: &Option<job::
         let _ = child.kill();
         let reaped = reap(child);
         // Signal 0 to the group fails once no member is left.
-        let deadline = Instant::now() + Duration::from_secs(2);
-        let mut left = signal(0);
-        while left && Instant::now() < deadline {
-            thread::sleep(Duration::from_millis(20));
-            left = signal(0);
-        }
-        sent && reaped && !left
+        let gone = within_two_seconds(|| (!signal(0)).then_some(()));
+        sent && reaped && gone.is_some()
     };
     #[cfg(windows)]
     let stopped = {
-        let stopped = job.as_ref().is_some_and(job::Job::terminate);
+        // Termination is only requested here, so the job is checked as well.
+        let sent = job.as_ref().is_some_and(job::Job::terminate);
         let _ = child.kill();
-        reap(child) && stopped
+        let reaped = reap(child);
+        sent && reaped
+            && within_two_seconds(|| {
+                job.as_ref()
+                    .is_some_and(|job| job.empty_but(child.id()))
+                    .then_some(())
+            })
+            .is_some()
     };
     #[cfg(not(any(unix, windows)))]
     let stopped = {
@@ -402,21 +405,22 @@ fn kill_tree(child: &mut std::process::Child, #[cfg(windows)] job: &Option<job::
     stopped
 }
 
-/// Collect an exited process for at most two seconds. A process stuck in the
-/// kernel stays unreaped rather than hanging the whole run.
-fn wait_bounded(child: &mut std::process::Child) -> Option<ExitStatus> {
+/// Poll until the check answers, for at most two seconds.
+fn within_two_seconds<T>(mut check: impl FnMut() -> Option<T>) -> Option<T> {
     let deadline = Instant::now() + Duration::from_secs(2);
     loop {
-        match child.try_wait() {
-            Ok(Some(status)) => return Some(status),
-            Ok(None) if Instant::now() < deadline => thread::sleep(Duration::from_millis(10)),
-            _ => return None,
+        let answer = check();
+        if answer.is_some() || Instant::now() >= deadline {
+            return answer;
         }
+        thread::sleep(Duration::from_millis(10));
     }
 }
 
+/// Collect an exited process. One stuck in the kernel stays unreaped rather
+/// than hanging the whole run.
 fn reap(child: &mut std::process::Child) -> bool {
-    wait_bounded(child).is_some()
+    within_two_seconds(|| child.try_wait().transpose()).is_some_and(|status| status.is_ok())
 }
 
 #[cfg(windows)]
@@ -673,10 +677,26 @@ fn classify(code: Option<i32>, streams: &Streams, calendar: bool) -> Called {
     // Several errors that disagree prove no single rejection.
     let verdict = rejection(error, calendar);
     match verdict {
-        Some(text) if errors.iter().all(|e| rejection(e, calendar) == verdict) => {
+        Some(text)
+            if exits_with(exit, text)
+                && errors.iter().all(|e| rejection(e, calendar) == verdict) =>
+        {
             blocked(text.into())
         }
         _ => unknown(format!("gws exited with status {exit}")),
+    }
+}
+
+/// Whether gws exits with this status for this rejection: 1 when Google
+/// answered with an error, 2 for a login and 3 for bad input it caught itself.
+/// Any other status is a failure of another kind, so the rejection beside it
+/// may not be the whole story.
+fn exits_with(status: i32, rejection: &str) -> bool {
+    match status {
+        1 => true,
+        2 => rejection == SIGN_IN,
+        3 => rejection == BAD_REQUEST,
+        _ => false,
     }
 }
 
@@ -938,6 +958,25 @@ mod tests {
         assert!(!dir.path().join("late").exists());
     }
 
+    // Stopped means that the job is already empty, not only told to end.
+    #[cfg(windows)]
+    #[test]
+    fn windows_job_is_empty_once_it_is_reported_stopped() {
+        for _ in 0..10 {
+            let mut child = Command::new("cmd")
+                .args(["/c", "ping -n 30 127.0.0.1 >nul"])
+                .stdin(Stdio::null())
+                .spawn()
+                .unwrap();
+            let job = job::Job::attach(&child);
+            assert!(job.is_some());
+            // Give the launcher time to start its own child in the job.
+            thread::sleep(Duration::from_millis(100));
+            assert!(kill_tree(&mut child, &job));
+            assert!(job.unwrap().empty_but(child.id()));
+        }
+    }
+
     // Bodies follow gws's own error shape (code, message, reason) and the
     // nested shape of the Google APIs.
     #[test]
@@ -1097,6 +1136,31 @@ mod tests {
                 s == "authBlocked" && e.starts_with(error),
                 "{out} {err}: {s} {e}"
             );
+        }
+        // gws's own exit statuses, each beside every kind of rejection.
+        for (exit, body, error) in [
+            (1, r#"{"error":{"code":429}}"#, RATE_LIMITED),
+            (1, r#"{"error":{"code":400}}"#, BAD_REQUEST),
+            (1, r#"{"error":{"code":401}}"#, SIGN_IN),
+            (2, r#"{"error":{"code":429}}"#, UNKNOWN),
+            (2, r#"{"error":{"code":400}}"#, UNKNOWN),
+            (2, r#"{"error":{"code":401}}"#, SIGN_IN),
+            (3, r#"{"error":{"code":429}}"#, UNKNOWN),
+            (3, r#"{"error":{"code":400}}"#, BAD_REQUEST),
+            (3, r#"{"error":{"code":401}}"#, UNKNOWN),
+            (4, r#"{"error":{"code":429}}"#, UNKNOWN),
+            (4, r#"{"error":{"code":400}}"#, UNKNOWN),
+            (4, r#"{"error":{"code":401}}"#, UNKNOWN),
+            (5, r#"{"error":{"code":429}}"#, UNKNOWN),
+            (5, r#"{"error":{"code":400}}"#, UNKNOWN),
+            (5, r#"{"error":{"code":401}}"#, UNKNOWN),
+        ] {
+            let Called::Failed { error: e, .. } =
+                classify(Some(exit), &[body.into(), Vec::new()], true)
+            else {
+                panic!("{exit} {body}");
+            };
+            assert!(e.starts_with(error), "{exit} {body}: {e}");
         }
         let killed = classify(
             None,
