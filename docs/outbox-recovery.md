@@ -159,12 +159,24 @@ blocking the records it would block without the ID. A later change of the same
 item that nothing else holds is still sent while a web record that was never
 tried waits, so finish the web record first if both change the same fields.
 
-**If the reason says to open the app**, the record was never tried. Run
-`google drain --dry-run` first: the app does not know atask's holds and can
-send a held record again, so no other record may have a receipt or an unknown
-outcome. Check the remaining records too, because **Apply web changes** also
-sends every other record that is due. Then open the app and choose Today > Sync
-status > Apply web changes.
+**If the reason names Today > Sync status > Apply web changes**, the record
+was never tried. The app does not know atask's holds, and **Apply web changes**
+also sends every other record that is due. Before you open the app:
+
+1. Run `google drain --dry-run` without names. Settle each record it lists as
+   `settle` with `--settle-only`. Go on only if no record is then listed as
+   `settle`, and none as `hold` except those with this reason. A `synced`
+   record is listed as `none` and can be ignored, also with `receipt: true`.
+2. Check every record listed as `send` or with this reason against its note.
+   The app sends a completion that is already acknowledged also when the task
+   was reopened since. If a change is no longer wanted, keep the app closed and
+   leave the record held.
+
+Then open the app and choose Today > Sync status > Apply web changes. The app
+shows that button only while an action or a Top change from the web waits to be
+applied. If it is missing, leave the record held and quit the app. Do not use
+**Refresh all** instead: it first puts every failed or blocked record back to
+`ready` and then sends them all.
 
 **If the reason says to keep the app closed**, a call may already have been
 made, for example by atask 0.2.0, which does not hold these records. No command

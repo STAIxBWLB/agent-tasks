@@ -7522,12 +7522,14 @@ fn preview_reads_the_links_a_receipt_will_write() {
 }
 
 const WEB: &str = "8a3c5f0e-7a51-4c0b-9b1e-2f6d0c4b9a17";
-const APP: &str = "open the app and use Today > Sync status > Apply web changes";
+const APP: &str = "before you open it, then use Today > Sync status > Apply web changes";
 const BY_HAND: &str =
     "Keep the app closed and follow \"Records of web actions\" in docs/outbox-recovery.md";
 
 fn web(mut record: Value) -> Value {
     record["webActionId"] = json!(WEB);
+    record["createdAt"] = json!("2026-01-01T00:00:00+09:00");
+    record["updatedAt"] = record["createdAt"].clone();
     record
 }
 
@@ -7635,24 +7637,76 @@ fn a_web_record_is_left_to_the_desktop_in_every_state() {
 }
 
 // The app writes null for its own records, and an empty ID names no action.
-// Any other value may name one.
+// Any other value may name one, but the app cannot read one that is no string.
 #[test]
 fn only_a_web_action_id_holds_a_record() {
-    for (id, held) in [
-        (Value::Null, false),
-        (json!(""), false),
-        (json!("legacy-opaque"), true),
-        (json!(7), true),
-        (json!(false), true),
+    for (id, next) in [
+        (Value::Null, None),
+        (json!(""), None),
+        (json!("legacy-opaque"), Some(APP)),
+        (json!(7), Some(BY_HAND)),
+        (json!(false), Some(BY_HAND)),
     ] {
         let tmp = pair();
         let root = tmp.path();
-        let mut record = insert_record(false, "a", ONE);
+        let mut record = web(insert_record(false, "a", ONE));
         record["webActionId"] = id.clone();
         save(root, &record_path("a"), &record);
         let report = viewed_drain(root, &[]);
-        assert_eq!(report["held"]["a"].is_string(), held, "{id}: {report}");
-        assert_eq!(call_count(root), usize::from(!held), "{id}");
+        let why = report["held"]["a"].as_str();
+        assert_eq!(why.is_some(), next.is_some(), "{id}: {report}");
+        assert!(why.unwrap_or_default().contains(next.unwrap_or_default()));
+        assert_eq!(call_count(root), usize::from(next.is_none()), "{id}");
+    }
+}
+
+// The app takes a record as never tried only with these times.
+#[test]
+fn a_web_record_without_proof_that_it_was_never_tried_names_no_app() {
+    let at = json!("2026-01-01T00:00:00Z");
+    for (created, updated) in [
+        (Value::Null, Value::Null),
+        (at.clone(), json!("2026-01-02T00:00:00Z")),
+        (json!("yesterday"), json!("yesterday")),
+    ] {
+        let tmp = pair();
+        let root = tmp.path();
+        let mut record = web(insert_record(false, "a", ONE));
+        record["createdAt"] = created.clone();
+        record["updatedAt"] = updated;
+        save(root, &record_path("a"), &record);
+        let report = viewed_drain(root, &[]);
+        let why = report["held"]["a"].as_str().unwrap();
+        assert!(why.contains(BY_HAND), "{created}: {why}");
+        assert_eq!(call_count(root), 0);
+    }
+}
+
+// Waiting for another record's receipt must not hide that this one is not
+// atask's to settle.
+#[test]
+fn a_web_record_behind_another_receipt_keeps_its_own_reason() {
+    let tmp = fixture(&json!({"notes":{(ONE):"---\ntitle: T\n---\n"}}));
+    let root = tmp.path();
+    let first = insert_record(false, "a", ONE);
+    save(root, &record_path("a"), &first);
+    ok(root, DRAIN);
+    let remote = get(root, STATE)["receipts"]["a"]["result"].clone();
+    let mut later = web(task_upsert(remote.as_str().unwrap()));
+    later["id"] = json!("b");
+    later["taskPath"] = json!(ONE);
+    let mut plain = later.clone();
+    plain["webActionId"] = Value::Null;
+    save(root, &record_path("b"), &plain);
+    ok(root, DRAIN);
+    // As it was after both calls, before either was written down.
+    save(root, &record_path("a"), &first);
+    save(root, &record_path("b"), &later);
+    for drain in [SETTLE_ONLY, DRAIN] {
+        let report = viewed(root, drain, &[&name_of(root, "b")]);
+        let why = report["held"]["b"].as_str().unwrap();
+        assert!(why.contains("record a has a receipt"), "{why}");
+        assert!(why.contains(BY_HAND), "{why}");
     }
 }
 
@@ -7723,7 +7777,7 @@ fn a_web_insert_beside_another_one_names_the_app() {
             save(root, &record_path(id), &record);
         }
         let before = snapshot(root);
-        let report = viewed_drain(root, &[]);
+        let report = ok(root, DRAIN);
         assert!(report["held"]["b"].as_str().unwrap().contains(APP));
         for id in ["a", "c"] {
             assert!(report["held"][id].is_string(), "{report}");
@@ -7763,7 +7817,7 @@ fn calendar_commands_leave_a_web_record_alone() {
     put(root, ONE, &linked(TIMED, "desktop-event"));
     save(root, &record_path("z"), &insert_record(true, "z", ONE));
     let before = snapshot(root);
-    let report = viewed_drain(root, &[]);
+    let report = ok(root, DRAIN);
     for id in [id.as_str(), "z"] {
         let why = report["held"][id].as_str().unwrap();
         assert!(why.contains(BY_HAND), "{id}: {why}");
@@ -7803,6 +7857,8 @@ fn a_live_web_record_of_unknown_outcome_offers_no_command() {
     }
     save(root, &record_path("a"), &event);
     let report = viewed_drain(root, &[&name_of(root, "a")]);
+    let plan = ok(root, PREVIEW);
+    assert_eq!(plan["held"]["a"], report["held"]["a"], "{plan}");
     let why = report["held"]["a"].as_str().unwrap();
     assert!(
         why.contains(BY_HAND) && !why.contains("google confirm"),

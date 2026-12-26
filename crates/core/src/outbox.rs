@@ -82,13 +82,20 @@ impl Record {
         if !self.web_action() || self.data["status"] == "synced" {
             return None;
         }
-        // The app only takes up a record that it can tell was never tried.
-        let untried = (self.data["status"] == "ready" || self.data["status"] == "prepared")
-            && self.preparation_conflicts(sim).is_empty();
+        // The app only takes up a record that it can read and can tell was never
+        // tried (Maru `unsent_web_record`).
+        let r = &self.data;
+        let untried = (r["status"] == "ready" || r["status"] == "prepared")
+            && self.preparation_conflicts(sim).is_empty()
+            && r["webActionId"].is_string()
+            && r["createdAt"] == r["updatedAt"]
+            && r["createdAt"]
+                .as_str()
+                .is_some_and(|s| chrono::DateTime::parse_from_rfc3339(s).is_ok());
         let next = if !untried {
-            "Its call may already have been applied, and the app could send it again. Keep the app closed and follow \"Records of web actions\" in docs/outbox-recovery.md"
+            "Nothing proves that it was never tried, so its call may already have been applied, and the app could send it again. Keep the app closed and follow \"Records of web actions\" in docs/outbox-recovery.md"
         } else {
-            "Once google drain --dry-run shows no other record with a receipt or an unknown outcome, open the app and use Today > Sync status > Apply web changes. The app then also sends other waiting records"
+            "The app sends other waiting records too, also ones that atask holds. Follow \"Records of web actions\" in docs/outbox-recovery.md before you open it, then use Today > Sync status > Apply web changes"
         };
         Some(format!(
             "record {} belongs to a web action (webActionId in its file), which only the desktop app (Maru) may finish. atask does not send, settle, discard or change it. {next}",
@@ -676,7 +683,7 @@ impl Unsettled {
             let r = &record.data;
             let conflict =
                 r["status"] == "prepared" && !record.preparation_conflicts(sim).is_empty();
-            let own = (conflict || record.uncertain(sim))
+            let own = (conflict || record.web_action() || record.uncertain(sim))
                 .then(|| record.check_replay(sim, ledger, false));
             Some(format!("{:#}", own?.err()?))
         });
