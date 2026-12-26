@@ -1095,12 +1095,13 @@ impl Workspace {
     /// Record a live effect a person found applied after an unknown outcome.
     /// The record must have been attempted and be held without a receipt under
     /// a `provider_outcome_unknown:`, `provider_succeeded_local_commit_failed:`
-    /// or `write_back_failed:` marker. `expected_intent` must be the intent
-    /// `google status` showed, so the confirmation binds to that exact record
-    /// version. A saved ID must match `remote_id` exactly and already belong
-    /// to the record's note. The receipt uses the existing schema and is saved
-    /// only after every replay guard accepts it under the workspace lock;
-    /// drain then settles it locally without another call.
+    /// or `write_back_failed:` marker, or with the `previous attempt failed` of
+    /// atask 0.2.0. `expected_intent` must be the intent `google status`
+    /// showed, so the confirmation binds to that exact record version. A saved
+    /// ID must match `remote_id` exactly and already belong to the record's
+    /// note. The receipt uses the existing schema and is saved only after every
+    /// replay guard accepts it under the workspace lock; drain then settles it
+    /// locally without another call.
     pub fn confirm_applied(&self, id: &str, expected_intent: &str, remote_id: &str) -> Result<()> {
         let mut sim = Simulation::open(self, true)?;
         let record = self.records()?.into_iter().find(|r| r.id() == id);

@@ -150,7 +150,7 @@ lists what each row would do. With `--settle-only` it sends nothing. The
 names, the view, `--settle-only` and the rule for web actions below came
 after v0.2.0. In v0.2.0, the version this guide pins, `atask google drain`
 takes no arguments and with `provider: gws` it sends every eligible row. Do
-not run it there: `docs/live-run.md` bans every live drain for now. A drain
+not run it there: the steps in `docs/live-run.md` need the names. A drain
 can exit with status 0 while leaving rows unsent. The command prints its
 report as JSON: `synced`, `failed` and `discarded` are lists of record IDs,
 and `held` is an object that maps each held record ID to its reason

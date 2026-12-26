@@ -410,8 +410,10 @@ the failing evidence and a concrete next step. Never remove a marker or
 turn a hold into a fresh insert during retry.
 
 With `provider: gws`, keep the desktop app and every scheduled sync stopped
-while a record is held, and do not run `google drain` for any step below.
-See "No live drain yet" in [live-run.md](live-run.md).
+while a record is held. Each `google drain` below then needs its own approval
+and the name of the record, and nothing is sent again before the first live
+write is verified. See "Rules for every live drain" in
+[live-run.md](live-run.md).
 
 None of these steps, and none under "Reviewed decisions" above, applies to a
 record with a `webActionId`. Do not edit it. See "Records of web actions".

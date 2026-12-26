@@ -94,6 +94,13 @@ fn cli(root: &Path, args: &[&str]) -> Command {
     if args == DRAIN && live_client(root).is_some() {
         cmd.arg("--").args(names(root));
     }
+    // A live publication needs the reviewed plan. Take it from the preview.
+    if args == PUBLISH && live_client(root).is_some() {
+        let preview = cli(root, PREVIEW).output().unwrap();
+        if let Ok(plan) = serde_json::from_slice::<Value>(&preview.stdout) {
+            cmd.args(["--plan", plan["fingerprint"].as_str().unwrap()]);
+        }
+    }
     cmd
 }
 fn live_client(root: &Path) -> Option<PathBuf> {
@@ -396,9 +403,10 @@ fn frozen_sync_previews_are_read_only() {
         let before = snapshot(root);
         let plan = ok(root, PREVIEW);
         assert_eq!(plan["dryRun"], true);
-        for k in ["destination", "actions", "counts"] {
+        for k in ["destination", "counts"] {
             assert_eq!(plan[k], case["expected"][k], "{k}");
         }
+        assert_eq!(rows(&plan), case["expected"]["actions"]);
         assert_eq!(snapshot(root), before);
         assert_eq!(ok(root, STATUS), json!([]));
         assert_eq!(snapshot(root), before);
@@ -888,7 +896,7 @@ fn foreign_and_cancelled_notes_do_not_require_usable_times() {
         );
         let before = snapshot(root);
         let plan = ok(root, PREVIEW);
-        assert_eq!(plan["actions"], case["expected"]["actions"]);
+        assert_eq!(rows(&plan), case["expected"]["actions"]);
         assert_eq!(plan["counts"], case["expected"]["counts"]);
         assert_eq!(snapshot(root), before);
         ok(root, PUBLISH);
@@ -1189,7 +1197,7 @@ fn ignore_rules_filter_before_parsing_and_prefer_maruignore() {
         put(root, note, "---\ncalendarStart: invalid\n---\n");
     }
     let plan = ok(root, PUBLISH);
-    assert_eq!(plan["actions"], json!([{"relPath":ONE,"action":"insert"}]));
+    assert_eq!(rows(&plan), json!([{"relPath":ONE,"action":"insert"}]));
     ok(root, DRAIN);
     converged(root, 1, 1);
 }
@@ -2199,7 +2207,7 @@ fn delete_rechecks_backrefs_even_when_the_original_note_is_gone() {
     let plan = ok(root, PUBLISH);
     assert_eq!(plan["superseded"], preview["superseded"]);
     assert_eq!(
-        plan["actions"],
+        rows(&plan),
         json!([{"relPath":MOVED,"action":"patch","eventId":"evt-a"}])
     );
     assert!(!root.join(record_path(id)).exists());
@@ -3663,11 +3671,12 @@ fn recovery_case(row: [&str; 11]) {
     let ws = Workspace::open_fixture(root).unwrap();
     let before = snapshot(root);
     if calendar {
-        let mut preview = serde_json::to_value(ws.calendar_sync(None, false).unwrap()).unwrap();
+        let mut preview =
+            serde_json::to_value(ws.calendar_sync(None, false, None).unwrap()).unwrap();
         assert_eq!(snapshot(root), before);
         preview["dryRun"] = json!(false);
         assert_eq!(
-            serde_json::to_value(ws.calendar_sync(None, true).unwrap()).unwrap(),
+            serde_json::to_value(ws.calendar_sync(None, true, None).unwrap()).unwrap(),
             preview
         );
         if result == "replaced" {
@@ -4049,7 +4058,7 @@ fn receipt_move_survives_interruption_after_ledger_save_in_either_order() {
         );
         let next = ok(root, PREVIEW);
         assert_eq!(
-            next["actions"],
+            rows(&next),
             json!([{"relPath":MOVED,"action":"patch","eventId":id}])
         );
         assert_eq!(ok(root, DRAIN)["synced"], json!([]));
@@ -6070,11 +6079,12 @@ mod gws_recovery {
         let mut changed = queued.clone();
         changed["op"] = json!("upsert");
         save(root, &record_path(&id), &changed);
-        ok(root, PUBLISH);
-        let rows = ok(root, STATUS);
-        let mut ids = rows.as_array().unwrap().iter().map(|r| &r["id"]);
-        let second = ids.find(|other| **other != id).unwrap();
-        let second = second.as_str().unwrap().to_owned();
+        let second = "second".to_owned();
+        save(
+            root,
+            &record_path(&second),
+            &insert_record(true, &second, ONE),
+        );
         let report = viewed_drain(root, &[]);
         let why = report["held"][&second].as_str().unwrap();
         assert!(why.contains("no longer matches its receipt"), "{why}");
@@ -6390,9 +6400,8 @@ mod gws_recovery {
         let (tmp, other) = pending("task complete", &stub);
         let root = tmp.path();
         put(root, TWO, TIMED);
-        ok(root, PUBLISH);
-        let mut insert = pending_for(root, TWO);
-        let id = insert["id"].as_str().unwrap().to_owned();
+        let id = "insert".to_owned();
+        let mut insert = insert_record(true, &id, TWO);
         insert["status"] = json!("retryNeeded");
         insert["attempts"] = json!(1);
         insert["lastError"] = json!("provider_outcome_unknown: previous attempt failed");
@@ -6974,6 +6983,15 @@ fn linked(raw: &str, id: &str) -> String {
     raw.replacen("---\n", &format!("---\ncalendarEventId: {id}\n"), 1)
 }
 
+// The rows of a plan as the desktop shapes them, without the queued values.
+fn rows(plan: &Value) -> Value {
+    let mut rows = plan["actions"].clone();
+    for row in rows.as_array_mut().unwrap() {
+        row.as_object_mut().unwrap().remove("calendar");
+    }
+    rows
+}
+
 fn actions_for(plan: &Value, id: &str) -> Vec<String> {
     plan["actions"]
         .as_array()
@@ -7023,7 +7041,8 @@ fn gws_receipt_id_is_reserved_until_its_insert_settles() {
             ["pending"],
             "moved {moved}: {plan}"
         );
-        ok(root, PUBLISH);
+        assert_eq!(plan["actions"], rows(&plan), "a pending row queues nothing");
+        refused(root, PUBLISH, "is still waiting");
         assert_eq!(snapshot(root), before, "moved {moved}");
         // Also if the record was edited and no longer matches the receipt.
         let queued = get(root, &record_path(&id));
@@ -7042,7 +7061,7 @@ fn gws_receipt_id_is_reserved_until_its_insert_settles() {
                 ["pending"],
                 "{field} {plan}"
             );
-            ok(root, PUBLISH);
+            refused(root, PUBLISH, "is still waiting");
             assert_eq!(snapshot(root), before, "moved {moved} {field}");
         }
         save(root, &record_path(&id), &queued);
@@ -7071,7 +7090,7 @@ fn all_day_notes_are_listed_while_timed_notes_sync() {
     let root = tmp.path();
     let plan = preview_then_publish(root);
     assert_eq!(
-        plan["actions"],
+        rows(&plan),
         json!([
             {"relPath":ONE,"action":"insert"},
             {"relPath":TWO,"action":"skipAllDay"},
@@ -7861,5 +7880,172 @@ fn a_live_web_record_of_unknown_outcome_offers_no_command() {
         why.contains(LEAVE) && !why.contains("google confirm"),
         "{why}"
     );
+    assert!(stub.calls().is_empty());
+}
+
+#[cfg(unix)]
+fn publish_reviewed(plan: &Value) -> Vec<&str> {
+    let mut args = PUBLISH.to_vec();
+    args.extend(["--plan", plan["fingerprint"].as_str().unwrap()]);
+    args
+}
+
+#[cfg(unix)]
+const CHANGED: &str = "no longer the one you reviewed";
+
+// On the real client only the plan that was reviewed is queued, value for
+// value, and a refusal changes neither the outbox nor the ledger.
+#[cfg(unix)]
+#[test]
+fn gws_publishes_only_the_reviewed_plan() {
+    use gws_stub::*;
+    let stub = Stub::new();
+    let mut case = parse(TRACKED);
+    case["notes"][ONE] = json!(TIMED);
+    case["notes"]["calendar/adopted.md"] = json!(linked(TIMED, "evt-adopted"));
+    let tmp = live(&case, &stub);
+    let root = tmp.path();
+    let plan = ok(root, PREVIEW);
+    for key in ["inserts", "patches", "deletes", "adopted"] {
+        assert_ne!(plan["counts"][key], 0, "{key}: {plan}");
+    }
+    assert_eq!(ok(root, PREVIEW), plan);
+    let bare: Vec<_> = [PUBLISH, &["--destination", "team"]].concat();
+    refused(root, &bare, "with --plan");
+    refused(root, &[&bare[..], &["--plan", ""]].concat(), CHANGED);
+
+    // Only a queued value differs, then the paths, then the destination.
+    let reviewed = publish_reviewed(&plan);
+    for edit in [
+        TIMED.replace("Initial", "Edited"),
+        TIMED.replace("10:00", "10:30"),
+        "---\ntitle: Initial\n---\n".to_owned(),
+    ] {
+        put(root, ONE, &edit);
+        refused(root, &reviewed, CHANGED);
+    }
+    put(root, ONE, TIMED);
+    put(root, "calendar/adopted.md", "---\ntitle: Other\n---\n");
+    refused(root, &reviewed, CHANGED);
+    put(root, "calendar/adopted.md", &linked(TIMED, "evt-adopted"));
+    let config = fs::read_to_string(root.join("workspace.config.yaml")).unwrap();
+    let other = config.replace(DEFAULT, "new@calendar.example.invalid");
+    assert_ne!(config, other);
+    put(root, "workspace.config.yaml", &other);
+    refused(root, &reviewed, CHANGED);
+    put(root, "workspace.config.yaml", &config);
+
+    // A plan of inserts alone names no calendar, so its destination counts too.
+    let insert = live(&json!({"notes":{(ONE):TIMED}}), &stub);
+    let only = ok(insert.path(), PREVIEW);
+    put(insert.path(), "workspace.config.yaml", &{
+        let path = insert.path().join("workspace.config.yaml");
+        let config = fs::read_to_string(path).unwrap();
+        config.replace(DEFAULT, "new@calendar.example.invalid")
+    });
+    assert_eq!(ok(insert.path(), PREVIEW)["actions"], only["actions"]);
+    refused(insert.path(), &publish_reviewed(&only), CHANGED);
+
+    let mut published = ok(root, &reviewed);
+    published["dryRun"] = json!(true);
+    assert_eq!(published, plan);
+    let mut queued: Vec<_> = ok(root, STATUS)
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|row| get(root, row["recordFile"].as_str().unwrap()))
+        .map(|r| json!([r["op"], r["taskPath"], r["googleTaskId"], r["calendar"]]).to_string())
+        .collect();
+    let mut wanted: Vec<_> = plan["actions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|a| {
+            let op = match a["action"].as_str().unwrap() {
+                "insert" | "patch" => "calendarUpsert",
+                "delete" => "calendarDelete",
+                _ => return None,
+            };
+            let id = a["eventId"].as_str().unwrap_or("");
+            Some(json!([op, a["relPath"], id, a["calendar"]]).to_string())
+        })
+        .collect();
+    queued.sort();
+    wanted.sort();
+    assert_eq!(queued, wanted);
+    assert!(stub.calls().is_empty());
+}
+
+// Settling an old receipt can free an insert the reviewed plan left out.
+#[cfg(unix)]
+#[test]
+fn gws_refuses_a_plan_made_before_an_old_receipt_was_settled() {
+    use gws_stub::*;
+    let stub = Stub::new();
+    let tmp = live(&json!({"notes":{(ONE):TIMED}}), &stub);
+    let root = tmp.path();
+    ok(root, PUBLISH);
+    let id = pending_for(root, ONE)["id"].as_str().unwrap().to_owned();
+    stub.mode("slow");
+    run(root, DRAIN);
+    stub.mode("ok");
+    let intent = ok(root, STATUS)[0]["intent"].as_str().unwrap().to_owned();
+    let remote = "--remote-id=evt-found";
+    ok(
+        root,
+        &["google", "confirm", "--intent", &intent, remote, "--", &id],
+    );
+    let queued = get(root, &record_path(&id));
+    let mut damaged = queued.clone();
+    damaged["calendar"]["summary"] = json!("Edited");
+    save(root, &record_path(&id), &damaged);
+    put(root, TWO, TIMED);
+
+    let old = ok(root, PREVIEW);
+    assert_eq!(old["counts"]["inserts"], 0, "{old}");
+    refused(root, &publish_reviewed(&old), "is still waiting");
+    save(root, &record_path(&id), &queued);
+    let report = viewed(root, SETTLE_ONLY, &[&name_of(root, &id)]);
+    assert_eq!(report["synced"], json!([id]));
+
+    refused(root, &publish_reviewed(&old), CHANGED);
+    let new = ok(root, PREVIEW);
+    assert_eq!(new["counts"]["inserts"], 1, "{new}");
+    ok(root, &publish_reviewed(&new));
+    assert_eq!(pending_for(root, TWO)["calendar"]["summary"], "Initial");
+    assert_eq!(stub.calls().len(), 1);
+}
+
+// A record that waits keeps the real client from publishing, whatever it is
+// for. The fixture still publishes beside it, and checks a plan it is given.
+#[cfg(unix)]
+#[test]
+fn only_gws_waits_for_the_outbox_before_it_publishes() {
+    use gws_stub::*;
+    let stub = Stub::new();
+    let case = json!({"notes":{(ONE):TIMED}});
+    let mut web = insert_record(true, "web", TWO);
+    web["webActionId"] = json!("web-1");
+    let mut task = task_delete("m", "task-m");
+    for record in [&web, &task] {
+        let id = record["id"].as_str().unwrap();
+        let (real, fake) = (live(&case, &stub), fixture(&case));
+        for root in [real.path(), fake.path()] {
+            save(root, &record_path(id), record);
+        }
+        let plan = ok(real.path(), PREVIEW);
+        refused(real.path(), &publish_reviewed(&plan), id);
+        ok(fake.path(), PUBLISH);
+    }
+    task["status"] = json!("synced");
+    let real = live(&case, &stub);
+    save(real.path(), &record_path("m"), &task);
+    assert_eq!(ok(real.path(), PUBLISH)["counts"]["inserts"], 1);
+
+    let fake = fixture(&case);
+    let plan = ok(fake.path(), PREVIEW);
+    put(fake.path(), ONE, &TIMED.replace("Initial", "Edited"));
+    refused(fake.path(), &publish_reviewed(&plan), CHANGED);
+    ok(fake.path(), PUBLISH);
     assert!(stub.calls().is_empty());
 }

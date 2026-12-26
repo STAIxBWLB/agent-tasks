@@ -6,7 +6,7 @@ use crate::{
     storage::atomic,
     text,
 };
-use anyhow::{Context, Result, ensure};
+use anyhow::{Context, Result, bail, ensure};
 use atask_frontmatter::Document;
 use chrono::{DateTime, Duration, NaiveDate, NaiveDateTime, TimeZone, Utc};
 use chrono_tz::Tz;
@@ -455,8 +455,15 @@ pub struct CalendarAction {
     pub action: &'static str,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub event_id: Option<String>,
-    #[serde(skip)]
+    /// The values the record is queued with, under its name in the record.
+    #[serde(rename = "calendar", skip_serializing_if = "Option::is_none")]
     payload: Option<Value>,
+}
+
+impl CalendarAction {
+    fn published(&self) -> bool {
+        !matches!(self.action, "skipForeign" | "skipAllDay" | "pending")
+    }
 }
 
 #[derive(Serialize, Default)]
@@ -468,6 +475,9 @@ pub struct CalendarPlan {
     pub counts: Value,
     pub superseded: BTreeSet<String>,
     pub held: BTreeMap<String, String>,
+    /// Hash of what publishing this plan queues and adopts. Not of `superseded`:
+    /// a live publication is refused while a record waits, so it drops none.
+    pub fingerprint: String,
     #[serde(skip)]
     ledger_changed: bool,
     #[serde(skip)]
@@ -1067,7 +1077,7 @@ fn plan_sync(
             rel_path: path,
             action,
             event_id: id,
-            payload: Some(data),
+            payload: (action != "pending").then_some(data),
         });
     }
     // Replay checks the notes behind every queued record. Report the same holds
@@ -1157,7 +1167,10 @@ fn plan_sync(
         "adopted": count("adopt"), "skippedForeign": count("skipForeign"),
         "skippedAllDay": count("skipAllDay")
     });
+    let published: Vec<_> = actions.iter().filter(|a| a.published()).collect();
+    let fingerprint = crate::revision(&serde_json::to_vec(&(destination, published))?);
     Ok(CalendarPlan {
+        fingerprint,
         destination: destination.into(),
         dry_run: true,
         actions,
@@ -1170,7 +1183,13 @@ fn plan_sync(
 }
 
 impl Workspace {
-    pub fn calendar_sync(&self, requested: Option<&str>, simulate: bool) -> Result<CalendarPlan> {
+    /// `reviewed` is the fingerprint of the preview a person approved.
+    pub fn calendar_sync(
+        &self,
+        requested: Option<&str>,
+        simulate: bool,
+        reviewed: Option<&str>,
+    ) -> Result<CalendarPlan> {
         let sim = Simulation::open(self, simulate)?;
         let (_, dest) = sim.destination(requested)?;
         let mut ledger = Ledger::load(self)?;
@@ -1179,12 +1198,31 @@ impl Workspace {
         if !simulate {
             return Ok(plan);
         }
+        if sim.live() {
+            // Settling a record can change the plan, so nothing may wait.
+            if let Some(waiting) = records.iter().find(|r| r.data["status"] != "synced") {
+                bail!(
+                    "outbox record {} is still waiting. Run google drain --dry-run and finish every record that is not listed as none, then review a new calendar sync --dry-run",
+                    waiting.id()
+                );
+            }
+            ensure!(
+                reviewed.is_some(),
+                "publishing to the real calendar needs the plan you reviewed. Run calendar sync --dry-run, review it, then pass its fingerprint with --plan"
+            );
+        }
+        if let Some(reviewed) = reviewed {
+            ensure!(
+                reviewed == plan.fingerprint,
+                "the plan is no longer the one you reviewed, so nothing was queued. Run calendar sync --dry-run again, review it and pass its new fingerprint with --plan"
+            );
+        }
         plan.dry_run = false;
         let now = Utc::now().to_rfc3339();
         let mut queue = Vec::new();
         let mut ledger_changed = plan.ledger_changed;
         for a in &plan.actions {
-            if matches!(a.action, "skipForeign" | "skipAllDay" | "pending") {
+            if !a.published() {
                 continue;
             }
             if a.action == "adopt" {

@@ -107,6 +107,9 @@ enum CalendarCommand {
         /// Enqueue; google drain sends it
         #[arg(long)]
         simulate: bool,
+        /// Fingerprint of the reviewed --dry-run plan. Needed with provider: gws
+        #[arg(long, value_name = "FINGERPRINT", conflicts_with = "dry_run")]
+        plan: Option<String>,
         #[arg(long)]
         destination: Option<String>,
     },
@@ -191,11 +194,14 @@ fn run(cli: Cli) -> Result<()> {
             let plan = match command {
                 CalendarCommand::Sync {
                     simulate,
+                    plan,
                     destination,
                     ..
-                } => serde_json::to_value(
-                    workspace.calendar_sync(destination.as_deref(), simulate)?,
-                )?,
+                } => serde_json::to_value(workspace.calendar_sync(
+                    destination.as_deref(),
+                    simulate,
+                    plan.as_deref(),
+                )?)?,
                 CalendarCommand::Bridge { destination, .. } => {
                     workspace.calendar_bridge(destination.as_deref())?
                 }

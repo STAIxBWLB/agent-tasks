@@ -17,7 +17,7 @@ Columns: **stdout** = what a success prints; **exit** = success / failure / usag
 | `move PATH BUCKET` | JSON row | 0 / 1 / 2 | none | |
 | `complete PATH` | JSON row | 0 / 1 / 2 | `warning: ...` when a Today projection or Google link could not be updated | The note is saved. The warning names the next step |
 | `reopen PATH` | JSON row | 0 / 1 / 2 | same as `complete` | |
-| `calendar sync --dry-run\|--simulate` | JSON plan | 0 / 1 / 2 | none | One of the two flags is required |
+| `calendar sync --dry-run\|--simulate [--plan FINGERPRINT]` | JSON plan | 0 / 1 / 2 | none | One of the two flags is required. `calendar` in an action has the values it queues. `--plan` goes with `--simulate`: if the plan no longer has that `fingerprint`, the command exits 1 and changes nothing. With `provider: gws` it is required, and a record that is not `synced` also exits 1 |
 | `calendar bridge --dry-run` | JSON plan | 0 / 1 / 2 | none | |
 | `google status` | JSON array | 0 / 1 / 2 | none | View command. `webHold` is null, or the reason why only the desktop app may finish the record |
 | `google drain [--settle-only] [ID=INTENT...]` | JSON report (`synced`, `failed`, `held`, `discarded`) | 0 / 1 / 2 | none | Held and failed records are results, not a failed invocation. See differences. A name that matches no record exits 1 and changes nothing, and so does `provider: gws` without names. With `--settle-only` a record that needs a provider call is held instead |
