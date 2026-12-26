@@ -4971,8 +4971,8 @@ mod gws_recovery {
         assert_eq!(stub.calls().len(), 1);
     }
 
-    // Settling one record also sends every other record that is ready, so
-    // docs/live-run.md asks for google status and an approval before the drain.
+    // Settling one record also sends every other record that is ready, which is
+    // one reason docs/live-run.md allows no live drain yet.
     #[test]
     fn a_drain_that_settles_a_confirmed_insert_sends_the_rest_of_the_queue() {
         let stub = Stub::new();
