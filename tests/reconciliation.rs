@@ -7884,6 +7884,38 @@ fn a_live_web_record_of_unknown_outcome_offers_no_command() {
     assert!(stub.calls().is_empty());
 }
 
+// Only its web action keeps this record from being sent.
+#[cfg(unix)]
+#[test]
+fn a_live_drain_sends_the_plain_record_beside_a_ready_web_record() {
+    use gws_stub::*;
+    let stub = Stub::new();
+    let tmp = live(&json!({"notes":{(ONE):TIMED,(TWO):TIMED}}), &stub);
+    let root = tmp.path();
+    let mut record = insert_record(false, "web", ONE);
+    save(root, &record_path("web"), &record);
+    save(
+        root,
+        &record_path("plain"),
+        &insert_record(true, "plain", TWO),
+    );
+    for row in ok(root, VIEW)["records"].as_array().unwrap() {
+        assert_eq!(row["outcome"], "send", "{row}");
+    }
+    record = web(record);
+    save(root, &record_path("web"), &record);
+    let bytes = fs::read(root.join(record_path("web"))).unwrap();
+    let names = [name_of(root, "web"), name_of(root, "plain")];
+    let report = viewed_drain(root, &[&names[0], &names[1]]);
+    let why = report["held"]["web"].as_str().unwrap();
+    assert!(why.contains(LEAVE), "{why}");
+    assert_eq!(report["synced"], json!(["plain"]), "{report}");
+    assert_eq!(fs::read(root.join(record_path("web"))).unwrap(), bytes);
+    let calls = stub.calls();
+    assert_eq!(calls.len(), 1, "{calls:?}");
+    assert!(format!("{calls:?}").contains("events"), "{calls:?}");
+}
+
 #[cfg(unix)]
 fn publish_reviewed(plan: &Value) -> Vec<&str> {
     let mut args = PUBLISH.to_vec();
@@ -8090,9 +8122,18 @@ fn gws_holds_the_queued_delete_of_a_note_that_is_live_again() {
     assert_eq!(snapshot(root), before);
     assert!(stub.calls().is_empty());
 
-    // The delete goes out once the note no longer claims the event.
+    // An all-day note claims it too, and the message points at this delete.
+    put(root, ONE, &linked(ALL_DAY, "evt-a"));
+    let plan = ok(root, PREVIEW);
+    let why = plan["held"]["calendarEvent:evt-a"].as_str().unwrap();
+    assert!(why.contains("queued update or delete"), "{plan}");
+    held(root, &id, "has a live note");
+
+    // The delete goes out once the note no longer claims the event, and no
+    // second one is left to queue.
     put(root, ONE, &cancelled);
     assert_eq!(ok(root, DRAIN)["synced"], json!([id]));
+    assert_eq!(ok(root, PREVIEW)["counts"]["deletes"], 0);
     assert_eq!(stub.calls().len(), 1);
 }
 
@@ -8118,7 +8159,7 @@ fn gws_deletes_an_all_day_event_in_the_order_the_message_prints() {
     let queued = pending_for(root, ONE)["id"].as_str().unwrap().to_owned();
     let all_day = linked(ALL_DAY, "evt-a");
     put(root, ONE, &all_day);
-    let steps = "until any queued update is synced. Then review calendar sync --dry-run, queue the delete with calendar sync --simulate --plan FINGERPRINT";
+    let steps = "until any queued update or delete of the event is synced. If calendar sync --dry-run then still shows a delete, review it, queue it with calendar sync --simulate --plan FINGERPRINT";
     held(root, &queued, steps);
     let plan = ok(root, PREVIEW);
     let event = plan["held"]["calendarEvent:evt-a"].as_str().unwrap();
