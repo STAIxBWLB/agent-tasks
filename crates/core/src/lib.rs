@@ -562,7 +562,7 @@ impl Workspace {
             let claim = self.checked(format!(".maru/task-execution/{id}.json"))?;
             ensure!(
                 !claim.try_exists()?,
-                "task {id} has a desktop execution claim. Make this change in the Maru desktop app"
+                "task {id} has a desktop execution claim, so only the desktop app (Maru) may change its note. With provider gws keep the app closed and leave the claim and every record as they are until the person decides: see \"While a live record is not settled\" in docs/live-run.md"
             );
         }
         Ok(())
@@ -583,10 +583,10 @@ impl Workspace {
             );
         }
         if let Some(v) = doc.field("taskId") {
-            let id = v.as_str().context("invalid taskId type. Check the original identity and quote it as a YAML string in Maru")?;
+            let id = v.as_str().context("invalid taskId type. Check the original identity and quote it as a YAML string in the note")?;
             ensure!(
                 !id.is_empty() && id.trim() == id,
-                "invalid taskId. Verify the identity in Maru and use a non-empty string without surrounding whitespace"
+                "invalid taskId. Verify the original identity and use a non-empty string without surrounding whitespace"
             );
             let file = self.checked(format!(
                 ".maru/task-completion/policies/{}.json",

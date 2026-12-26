@@ -86,6 +86,24 @@ const EARLIER_NO_EFFECT: [&str; 5] = [
     "gws could not be started. Nothing was applied. Check task_management.gws_binary. Next, check that the original note of an insert or update is still at the record's taskPath (put it back if it moved; if another note is there, do not retry), then run google retry with this id",
 ];
 
+/// The present wording of a lastError value, so that no reader is told to retry
+/// by an earlier one. The record keeps what was saved.
+pub(crate) fn present_wording(error: &str) -> &str {
+    // In the order of EARLIER_NO_EFFECT.
+    const PRESENT: [&str; 5] = [
+        BAD_REQUEST,
+        RATE_LIMITED,
+        API_DISABLED,
+        SIGN_IN,
+        NOT_STARTED,
+    ];
+    if error == EARLIER_PERMISSION_DENIED {
+        return PERMISSION_DENIED;
+    }
+    let earlier = EARLIER_NO_EFFECT.iter().position(|e| *e == error);
+    earlier.map_or(error, |i| PRESENT[i])
+}
+
 /// Whether a lastError value is a recognized no-effect failure.
 pub(crate) fn no_effect(error: &str) -> bool {
     matches!(

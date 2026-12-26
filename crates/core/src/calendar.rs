@@ -95,12 +95,21 @@ impl Ledger {
         self.0["events"].get(id).is_some()
     }
 
+    // Another event the ledger already has for this note.
+    fn other_event(&self, path: &str, dest: &str, receipt: Option<&str>) -> Option<&str> {
+        let mut events = self.0["events"].as_object().unwrap().iter();
+        events
+            .find(|(event, entry)| {
+                entry["calendarId"] == dest
+                    && entry["relPath"] == path
+                    && Some(event.as_str()) != receipt
+            })
+            .map(|(event, _)| event.as_str())
+    }
+
     fn check_insert_path(&self, path: &str, dest: &str, receipt: Option<&str>) -> Result<()> {
-        for (event, entry) in self.0["events"].as_object().unwrap() {
-            ensure!(
-                entry["calendarId"] != dest
-                    || entry["relPath"] != path
-                    || Some(event.as_str()) == receipt,
+        if let Some(event) = self.other_event(path, dest, receipt) {
+            anyhow::bail!(
                 "calendar note {path:?} already has a ledger event {event}. Restore the backref to keep the event, then run calendar sync --dry-run again. Without it that preview shows the delete of the event, and this note gets no new event before that delete is synced"
             );
         }
@@ -128,6 +137,12 @@ impl Ledger {
         let dest = Self::destination(sim, r)?;
         let id = r["googleTaskId"].as_str().unwrap();
         let owner = live_owner(ws, sim, id, dest, false)?;
+        // Live, the hold says to leave the links alone, so name only the cause.
+        if sim.live()
+            && let Some(event) = self.other_event(&owner, dest, Some(id))
+        {
+            anyhow::bail!("calendar note {owner:?} already has a ledger event {event}");
+        }
         self.check_insert_path(&owner, dest, Some(id))?;
         ws.ensure_unclaimed(&read_replay_note(ws, &owner)?)?;
         Ok(owner)
@@ -674,6 +689,8 @@ fn delete_targets(
 // Both a linked retry and a moved receipt need a unique, live backref.
 // Ignored files participate in this check too.
 // Settling a receipt changes only local files, so an all-day note may own it.
+// A live retry would send once its link is repaired, so its hold names the
+// cause without that step (issue #52).
 fn live_owner(
     ws: &Workspace,
     sim: &Simulation,
@@ -681,6 +698,7 @@ fn live_owner(
     dest: &str,
     settling: bool,
 ) -> Result<String> {
+    let step = |step: &'static str| if settling || !sim.live() { step } else { "" };
     let mut owner = None;
     for path in all_note_paths(ws)? {
         let doc = read_replay_note(ws, &path)?;
@@ -689,21 +707,32 @@ fn live_owner(
         }
         ensure!(
             owner.is_none(),
-            "duplicate backref for {id} at {path:?}. Reconcile both event links before replay"
+            "duplicate backref for {id} at {path:?}{}",
+            step(". Reconcile both event links before replay")
         );
         ensure!(
             calendar(&doc).is_none_or(|c| sim.matches_calendar(&c, dest)),
-            "event {id} at {path:?} targets another calendar. Check the destination before replay"
+            "event {id} at {path:?} targets another calendar{}",
+            step(". Check the destination before replay")
         );
         ensure!(
             !cancelled(&doc)
                 && ((settling && all_day(&doc, &path)?) || payload(&doc, &path, sim)?.is_some()),
-            "event {id} at {path:?} is inactive. Reconcile the timed note before replay"
+            "event {id} at {path:?} is inactive{}",
+            step(". Reconcile the timed note before replay")
         );
         owner = Some(path);
     }
     owner.with_context(|| {
-        format!("no live backref for {id}. Restore the original event link before replay")
+        format!(
+            "no live backref for {id}{}",
+            // For a receipt the caller names the way out itself.
+            if sim.live() {
+                ""
+            } else {
+                ". Restore the original event link before replay"
+            }
+        )
     })
 }
 

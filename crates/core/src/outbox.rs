@@ -597,7 +597,7 @@ const SETTLE_ONLY: &str = "this record needs a provider call and a drain with --
 // The records a drain may settle or send. No names means every record. A
 // record that changed since its name was shown stops the whole drain.
 fn chosen(records: &[Record], named: &[String]) -> Result<BTreeSet<String>> {
-    const VIEW: &str = "Nothing was sent or changed. Run google drain --dry-run again, with --settle-only if this drain had it, and pass the names it shows";
+    const VIEW: &str = "Nothing was sent or changed. Run google drain --dry-run again, with --settle-only if this drain had it, and pass the names it shows. Before a live drain that sends, also compare every record with the reviewed plan again: step 5 of \"The first live run\" in docs/live-run.md";
     if named.is_empty() {
         return Ok(records.iter().map(|r| r.id().to_owned()).collect());
     }
@@ -1004,12 +1004,19 @@ impl Workspace {
                 let file = r.path.display().to_string();
                 let web_hold = r.web_hold(&sim);
                 let v = r.data;
+                // The present wording, so that no live record tells its reader
+                // to retry. The two texts of a fixture run keep their cause.
+                let error = v["lastError"].as_str().map(|e| match e {
+                    FAILED | RELEASED_DELETE if sim.live() => e.split_once(". ").unwrap().0,
+                    _ => crate::provider::present_wording(e),
+                });
                 // The destination and record file are what a held live
                 // record's recovery tells the operator to inspect.
                 json!({
                     "id": v["id"], "op": v["op"], "status": v["status"],
                     "googleTaskId": v["googleTaskId"], "attempts": v["attempts"],
-                    "lastError": v["lastError"], "nextRetryAt": v["nextRetryAt"],
+                    "lastError": error.map_or(v["lastError"].clone(), Value::from),
+                    "nextRetryAt": v["nextRetryAt"],
                     "calendarId": v["calendarId"], "googleTaskListId": v["googleTaskListId"],
                     "taskPath": v["taskPath"], "recordFile": file,
                     "intent": crate::simulation::intent(&v),

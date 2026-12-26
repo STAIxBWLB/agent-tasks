@@ -127,6 +127,9 @@ fn no_live_send(root: &Path, text: &str) {
         "confirmed or released",
         "Q1 describes",
         "drain its",
+        // Linking the note lets a drain send, and the app sends what is queued.
+        "original event link",
+        "in the Maru desktop app",
     ];
     // Only these two drains send nothing. `google drain -- NAME` does send.
     let text = &["--dry-run", "--settle-only"]
@@ -150,7 +153,10 @@ fn no_live_send(root: &Path, text: &str) {
 fn no_live_sends(root: &Path, report: &Value) {
     let rows = report["records"].as_array().into_iter().flatten();
     let holds = report["held"].as_object().into_iter().flatten();
+    // google status is a list of records with the error each one saved.
+    let saved = report.as_array().into_iter().flatten();
     let texts = rows.map(|r| &r["reason"]).chain(holds.map(|(_, v)| v));
+    let texts = texts.chain(saved.map(|r| &r["lastError"]));
     for text in texts.filter_map(Value::as_str) {
         no_live_send(root, text);
     }
@@ -4815,14 +4821,30 @@ fn gws_holds_an_earlier_wording_like_the_present_one() {
             let before = fs::read(&file).unwrap();
             let retry = cli(root, &["google", "retry", &id]).output().unwrap();
             let end = (retry.status.success(), String::from_utf8(retry.stderr));
-            fs::write(file, before).unwrap();
-            (why, end)
+            fs::write(&file, &before).unwrap();
+            let shown = ok(root, STATUS)[0]["lastError"].clone();
+            assert_eq!(fs::read(file).unwrap(), before, "{mode}");
+            (why, end, shown)
         };
         let now = says();
         record["lastError"] = json!(earlier);
         save(root, &record_path(&id), &record);
         assert_eq!(says(), now, "{mode}");
         assert_eq!(stub.calls().len(), calls, "{mode}");
+        // The errors of a fixture run name no step here, and a value that is
+        // no text is shown as it is.
+        for (saved, shown) in [
+            (json!("simulated failure. Run google retry with this id"), json!("simulated failure")),
+            (
+                json!("previous outcome not recorded. Check the fixture before replay"),
+                json!("previous outcome not recorded"),
+            ),
+            (json!(7), json!(7)),
+        ] {
+            record["lastError"] = saved;
+            save(root, &record_path(&id), &record);
+            assert_eq!(ok(root, STATUS)[0]["lastError"], shown);
+        }
     }
 }
 
@@ -6683,6 +6705,58 @@ mod gws_recovery {
         }
     }
 
+    // The timed note with the link to an event ID that YAML has to quote.
+    fn linked_to(event: &str) -> String {
+        linked(TIMED, &json!(event).to_string())
+    }
+    fn id_of_event(record: &Value) -> String {
+        record["googleTaskId"].as_str().unwrap().to_owned()
+    }
+
+    // A desktop execution claim stops a live record, settled by its receipt or
+    // not, and no text sends the person into the app.
+    #[test]
+    fn a_claim_on_a_live_record_does_not_lead_into_the_app() {
+        for receipt in [true, false] {
+            let stub = Stub::new();
+            let (tmp, id) = pending("calendar insert", &stub);
+            let root = tmp.path();
+            if receipt {
+                let mut record = get(root, &record_path(&id));
+                record["status"] = json!("syncing");
+                record["attempts"] = json!(1);
+                record["lastError"] = json!(MARKERS[0]);
+                save(root, &record_path(&id), &record);
+                confirm(root, &id, "evt-1").unwrap();
+            }
+            put(root, ONE, &TIMED.replacen("---\n", "---\ntaskId: t1\n", 1));
+            let calls = stub.calls().len();
+            for lifecycle in ["active", "released"] {
+                let claim = json!({"taskId":"t1","taskPath":ONE,"lifecycle":lifecycle});
+                save(root, ".maru/task-execution/t1.json", &claim);
+                let name = name_of(root, &id);
+                let report = viewed(root, SETTLE_ONLY, &[&name]);
+                let preview = ok(root, PREVIEW);
+                for text in [&report["held"][&id], &preview["held"][&id]] {
+                    let text = text.as_str().unwrap();
+                    assert!(
+                        text.contains("execution claim")
+                            && text.contains("keep the app closed")
+                            && text.contains("docs/live-run.md"),
+                        "{text}"
+                    );
+                }
+                refused(root, &publish_reviewed(&preview), "");
+            }
+            assert_eq!(stub.calls().len(), calls);
+            // Without the claim the receipt settles, still without a call.
+            fs::remove_file(root.join(".maru/task-execution/t1.json")).unwrap();
+            let report = viewed(root, SETTLE_ONLY, &[&name_of(root, &id)]);
+            assert_eq!(report["synced"] == json!([id]), receipt, "{report}");
+            assert_eq!(stub.calls().len(), calls);
+        }
+    }
+
     // A failed write-back of an unbound event waits for its link or its due
     // time (Q1). Until then the hold names the live check as well.
     #[test]
@@ -6705,6 +6779,47 @@ mod gws_recovery {
             }
             save(root, &record_path(&id), &record);
             let calls = stub.calls().len();
+            if !linked {
+                // Whatever is wrong with the link, the hold names the cause
+                // and no step that repairs it.
+                let own = linked_to(&id_of_event(&record));
+                let (ledger, other) = (get(root, LEDGER), "evt-other");
+                for (one, two, cause) in [
+                    (own.clone(), Some(own.clone()), "duplicate backref for"),
+                    (
+                        own.replacen("---\n", "---\nstatus: cancelled\n", 1),
+                        None,
+                        "is inactive",
+                    ),
+                    (
+                        own.replacen("---\n", "---\ncalendarId: readonly\n", 1),
+                        None,
+                        "targets another calendar",
+                    ),
+                    (own.clone(), None, "already has a ledger event evt-other"),
+                ] {
+                    put(root, ONE, &one);
+                    if let Some(two) = &two {
+                        put(root, TWO, two);
+                    }
+                    if cause.contains(other) {
+                        let mut taken = ledger.clone();
+                        taken["events"][other] = json!({"calendarId":DEFAULT,"relPath":ONE,"payload":record["calendar"]});
+                        save(root, LEDGER, &taken);
+                    }
+                    let report = held(root, &id, cause);
+                    let text = report["held"][&id].as_str().unwrap();
+                    assert!(
+                        text.contains("leave the note unlinked")
+                            && !text.contains("before replay")
+                            && !text.contains("Restore the backref"),
+                        "{text}"
+                    );
+                    let _ = fs::remove_file(root.join(TWO));
+                }
+                save(root, LEDGER, &ledger);
+                put(root, ONE, TIMED);
+            }
             let report = held(root, &id, reason);
             let text = refusal(root, &["google", "retry", "--", &id]);
             for text in [report["held"][&id].as_str().unwrap(), &text] {
@@ -8398,35 +8513,68 @@ fn the_first_live_run_works_in_the_order_it_is_written() {
     assert_eq!(outcomes(), [json!("none")]);
     let plan = ok(root, PREVIEW);
     ok(root, &publish_reviewed(&plan));
-    let view = ok(root, VIEW);
-    let sends = view["records"].as_array().unwrap().iter();
-    let sends: Vec<_> = sends.filter(|r| r["outcome"] == "send").collect();
     let sum = ["inserts", "patches", "deletes"].map(|k| plan["counts"][k].as_u64().unwrap());
     assert_eq!(sum, [1, 1, 1], "{plan}");
-    assert_eq!(sends.len(), 3, "{view}");
-    // Step 5: each record is one insert, patch or delete of the plan.
-    let rows = ok(root, STATUS);
-    let mut actions = plan["actions"].as_array().unwrap().clone();
-    for send in &sends {
-        assert!(send["reason"].is_null(), "{send}");
-        let row = rows.as_array().unwrap().iter();
-        let row = row.clone().find(|r| r["id"] == send["id"]).unwrap();
-        let at = actions.iter().position(|a| {
-            let op = match a["action"].as_str().unwrap() {
-                "insert" | "patch" => "calendarUpsert",
-                "delete" => "calendarDelete",
-                _ => return false,
-            };
-            row["op"] == op
-                && row["taskPath"] == a["relPath"]
-                && row["calendarId"] == plan["destination"]
-                && row["googleTaskId"].as_str().unwrap() == a["eventId"].as_str().unwrap_or("")
-        });
-        let action = actions.remove(at.unwrap_or_else(|| panic!("{row} {plan}")));
-        let record = get(root, &record_path(row["id"].as_str().unwrap()));
-        assert_eq!(record["calendar"], action["calendar"], "{record} {action}");
-    }
-    let names: Vec<_> = sends.iter().map(|r| r["name"].as_str().unwrap()).collect();
+    // Step 5: the names to approve, or none unless the records that are not
+    // done are, one to one, the inserts, patches and deletes of the plan.
+    let compared = || -> Option<Vec<String>> {
+        let (view, rows) = (ok(root, VIEW), ok(root, STATUS));
+        let open = view["records"].as_array().unwrap().iter();
+        let open: Vec<_> = open.filter(|r| r["outcome"] != "none").collect();
+        let mut actions = plan["actions"].as_array().unwrap().clone();
+        if open.len() as u64 != sum.iter().sum::<u64>() {
+            return None;
+        }
+        for send in &open {
+            if send["outcome"] != "send" || !send["reason"].is_null() {
+                return None;
+            }
+            let mut row = rows.as_array().unwrap().iter();
+            let row = row.find(|r| r["id"] == send["id"]).unwrap();
+            let record = get(root, &record_path(row["id"].as_str().unwrap()));
+            let at = actions.iter().position(|a| {
+                let op = match a["action"].as_str().unwrap() {
+                    "insert" | "patch" => "calendarUpsert",
+                    "delete" => "calendarDelete",
+                    _ => return false,
+                };
+                row["op"] == op
+                    && row["taskPath"] == a["relPath"]
+                    && row["calendarId"] == plan["destination"]
+                    && row["googleTaskId"].as_str().unwrap() == a["eventId"].as_str().unwrap_or("")
+                    && record["calendar"] == a["calendar"]
+            })?;
+            actions.remove(at);
+        }
+        let names = open.iter().map(|r| r["name"].as_str().unwrap().to_owned());
+        Some(names.collect())
+    };
+    let approved = compared().expect("the outbox is the plan");
+    let names: Vec<_> = approved.iter().map(String::as_str).collect();
+    // One record is gone before the drain. The approved command is refused and
+    // points back to the comparison, which the rest no longer passes, although
+    // a view gives valid names for it.
+    let lost = root.join(record_path(names[0].split_once('=').unwrap().0));
+    let saved = fs::read(&lost).unwrap();
+    fs::remove_file(&lost).unwrap();
+    let drain = [DRAIN, &["--"], names.as_slice()].concat();
+    refused(
+        root,
+        &drain,
+        "compare every record with the reviewed plan again",
+    );
+    let left = ok(root, VIEW);
+    let left = left["records"].as_array().unwrap().iter();
+    assert_eq!(left.filter(|r| r["outcome"] == "send").count(), 2);
+    assert_eq!(compared(), None);
+    // The same for a record that no longer has the values of the plan.
+    let mut other: Value = serde_json::from_slice(&saved).unwrap();
+    other["taskPath"] = json!("tasks/active/other.md");
+    fs::write(&lost, other.to_string()).unwrap();
+    assert_eq!(compared(), None);
+    assert!(stub.calls().is_empty());
+    fs::write(&lost, saved).unwrap();
+    assert_eq!(compared().unwrap(), approved);
     let report = viewed_drain(root, &names);
     assert_eq!(report["synced"].as_array().unwrap().len(), 3, "{report}");
     let after = ok(root, PREVIEW);
