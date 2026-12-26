@@ -3411,6 +3411,7 @@ case "$mode" in
   refusedworker) (sleep 0.5; echo x > "$here/effect") >/dev/null 2>&1 & printf '{{"error":{{"code":429}}}}\n' >&2; exit 1 ;;
   silent) ;;
   quickworker) (echo x > "$here/effect") >/dev/null 2>&1 & ;;
+  cut429) printf '{{"id":"evt-1",'; printf '{{"error":{{"code":429}}}}\n' >&2; exit 1 ;;
   torn) printf '{{"id":"evt-torn"}}\n'; printf '{{"error":{{"code":500}}}}\n' >&2 ;;
 esac
 "#,
@@ -3551,6 +3552,13 @@ fn gws_failures_map_to_recognized_states_without_leaking_output() {
             false,
         ),
         ("server", "authBlocked", "provider_outcome_unknown:", false),
+        // A result that is cut off may have landed, whatever else was printed.
+        (
+            "cut429",
+            "authBlocked",
+            "provider_outcome_unknown: gws printed a JSON object that is cut off",
+            false,
+        ),
         // A server error wins over a stray rate-limit warning in the output.
         ("mixed", "authBlocked", "provider_outcome_unknown:", false),
         (
@@ -3624,9 +3632,30 @@ fn gws_failures_map_to_recognized_states_without_leaking_output() {
         }
 
         // Nothing is resent on the next drain: no-effect failures wait for
-        // google retry, unknown outcomes for a person.
+        // google retry, unknown outcomes for a person. The hold that names
+        // google retry repeats the note check, and so does google confirm.
         stub.mode("ok");
         let again = ok(root, DRAIN);
+        if failed {
+            let check = format!(
+                "check that its original note is at the record's taskPath (put it back if it moved; if another note is there, keep the record held), run google retry {id}"
+            );
+            assert!(
+                again["held"][&id].as_str().unwrap().contains(&check),
+                "{mode}: {again}"
+            );
+            let intent = ok(root, STATUS)[0]["intent"].as_str().unwrap().to_owned();
+            let confirm = [
+                "google",
+                "confirm",
+                &id,
+                "--intent",
+                &intent,
+                "--remote-id",
+                "evt-1",
+            ];
+            assert!(refusal(root, &confirm).contains(&check), "{mode}");
+        }
         assert_eq!(again["synced"], json!([]), "{mode}: {again}");
         assert_eq!(stub.calls().len(), 1, "{mode}");
 
@@ -4095,6 +4124,7 @@ fn gws_results_that_disagree_stay_unknown() {
     // The first insert of the stub is evt-1, which the patch then saves.
     let (same, other) = (r#"{"id":"evt-1"}"#, r#"{"id":"evt-2"}"#);
     const NONE: &str = "provider_outcome_unknown: gws succeeded without a readable result ID";
+    const CUT: &str = "provider_outcome_unknown: gws printed a JSON object that is cut off";
     // A result cut off inside an attendee names no item.
     let torn = r#"{"attendees":[{"id":"evt-2"}"#;
     let whole = serde_json::to_string_pretty(&json!({
@@ -4111,7 +4141,10 @@ fn gws_results_that_disagree_stay_unknown() {
         (false, format!("{same}\n{same}"), "", None),
         (false, format!("{{}}\n{same}"), "", None),
         (false, format!("{{}}\n{same}{other}"), "", Some(MANY)),
-        (false, torn.into(), "", Some(NONE)),
+        (false, torn.into(), "", Some(CUT)),
+        (true, torn.into(), "", Some(CUT)),
+        (true, same.into(), r#"{"error":{"code":"#, Some(CUT)),
+        (true, same.into(), "warning: {loose} text", None),
         (false, same.into(), other, Some(MANY)),
         (false, same.into(), same, None),
         (false, String::new(), other, Some(NONE)),
@@ -4535,7 +4568,7 @@ mod gws_recovery {
                 );
                 assert_eq!(
                     text.contains("check that its original note is at"),
-                    insert,
+                    insert || op == "calendar patch",
                     "{at}: {text}"
                 );
             }
@@ -4827,6 +4860,25 @@ fn gws_blank_task_list_is_held_without_a_call() {
         record["googleTaskListId"] = json!(list);
         save(root, &record_path("rec"), &record);
         held(root, "rec", "invalid ready task list");
+        // Nor does a confirmation copy it to the note.
+        record["status"] = json!("authBlocked");
+        record["attempts"] = json!(1);
+        record["lastError"] = json!("provider_outcome_unknown: cut");
+        save(root, &record_path("rec"), &record);
+        let intent = ok(root, STATUS)[0]["intent"].as_str().unwrap().to_owned();
+        let before = snapshot(root);
+        let confirm = [
+            "google",
+            "confirm",
+            "rec",
+            "--intent",
+            &intent,
+            "--remote-id",
+            "found",
+        ];
+        let error = refusal(root, &confirm);
+        assert!(error.contains("invalid authBlocked task list"), "{error}");
+        assert_eq!(snapshot(root), before);
     }
     assert!(stub.calls().is_empty());
 }

@@ -209,6 +209,15 @@ impl Gws {
                 "gws printed more than {} MiB or its output could not be read to the end, so its result was not used",
                 OUTPUT_LIMIT >> 20
             )),
+            // Beside a rejection or a success, it may be the rest of a result
+            // or an error.
+            Run::Exit {
+                streams: Some(streams),
+                ..
+            } if streams.iter().any(|out| broken(out)) => unknown(
+                "gws printed a JSON object that is cut off or malformed, so its result was not used"
+                    .into(),
+            ),
             Run::Exit {
                 code: Some(0),
                 streams: Some(streams),
@@ -590,9 +599,20 @@ fn unknown(detail: String) -> Called {
     ))
 }
 
-/// Every JSON object in one output stream, wherever it starts.
+/// Every whole JSON object in one output stream, wherever it starts.
 fn objects(out: &[u8]) -> Vec<Value> {
+    scan(out).0
+}
+
+/// Whether an object in one output stream could not be read to its end. A
+/// brace in loose text counts only when a key or nothing follows it.
+fn broken(out: &[u8]) -> bool {
+    scan(out).1
+}
+
+fn scan(out: &[u8]) -> (Vec<Value>, bool) {
     let mut found = Vec::new();
+    let mut broken = false;
     let mut at = 0;
     while let Some(open) = out[at..].iter().position(|b| *b == b'{') {
         at += open;
@@ -602,10 +622,14 @@ fn objects(out: &[u8]) -> Vec<Value> {
                 at += stream.byte_offset();
                 found.push(value);
             }
-            _ => at += 1,
+            _ => {
+                at += 1;
+                let rest = out[at..].trim_ascii_start();
+                broken |= rest.is_empty() || rest[0] == b'"';
+            }
         }
     }
-    found
+    (found, broken)
 }
 
 /// Only a structured rejection counts as no effect. gws prints every failure

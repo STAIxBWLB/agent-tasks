@@ -229,6 +229,34 @@ impl Record {
         format!("google retry {end}{id}")
     }
 
+    // What to check on the note before any replay. An insert links whatever
+    // note is at its path, and replay of a saved task ID needs its live link.
+    fn note_check(&self) -> &'static str {
+        if self.new_insert() || self.data["op"] == "calendarUpsert" {
+            "check that its original note is at the record's taskPath (put it back if it moved; if another note is there, keep the record held), "
+        } else if self.data["op"] == "upsert" {
+            "check that its note carries the record's googleTaskId (look for the original note, which may have moved, and put it back at the record's taskPath; if another note is there, keep the record held; add the ID to the original only if no note carries that ID and it has none; if it has a different one, or another note carries the ID, stop and reconcile both), "
+        } else {
+            ""
+        }
+    }
+
+    // The desktop sends a blank list ID as is. Never redirect it to the
+    // default list or copy it to a note: hold the record instead.
+    fn check_task_list(&self) -> Result<()> {
+        let list = &self.data["googleTaskListId"];
+        ensure!(
+            self.calendar()
+                || list.is_null()
+                || list
+                    .as_str()
+                    .is_some_and(|v| !v.is_empty() && v.trim() == v),
+            "invalid {} task list. Restore the original list ID",
+            self.data["status"].as_str().unwrap()
+        );
+        Ok(())
+    }
+
     // Clearing the ID leaves an ordinary retryNeeded insert, so name the
     // retry step when drain alone would hold it again.
     fn link_retry_guidance(&self) -> String {
@@ -315,15 +343,7 @@ impl Record {
                     self.path.display()
                 );
             }
-            // An insert links whatever note is at its path. Replay of a saved
-            // task ID also needs its live note link.
-            let link = if self.new_insert() {
-                "check that its original note is at the record's taskPath (put it back if it moved; if another note is there, keep the record held), "
-            } else if r["op"] == "upsert" {
-                "check that its note carries the record's googleTaskId (look for the original note, which may have moved, and put it back at the record's taskPath; if another note is there, keep the record held; add the ID to the original only if no note carries that ID and it has none; if it has a different one, or another note carries the ID, stop and reconcile both), "
-            } else {
-                ""
-            };
+            let link = self.note_check();
             if crate::provider::permission_denied(error) {
                 bail!(
                     "the provider refused the request of record {id}, so nothing was applied. Restore the access that lastError in google status names, then {link}clear lastError and run {next}"
@@ -352,7 +372,8 @@ impl Record {
         } else {
             ensure!(
                 status == "ready" || self.due(),
-                "record {id} is {status} and has no receipt. Verify no effect was committed, then run {} and google drain",
+                "record {id} is {status} and has no receipt. Verify no effect was committed, then {}run {} and google drain",
+                self.note_check(),
                 self.retry_command()
             );
         }
@@ -781,6 +802,7 @@ impl Workspace {
         if let Some(reason) = record.missing_calendar_note(self) {
             bail!("{reason}. The confirmation needs the note there as well");
         }
+        record.check_task_list()?;
         ensure!(
             record.new_insert() || !record.calendar() || ledger.owns(saved),
             "saved event ID on {id} has no ledger entry. Restore its ownership as docs/outbox-recovery.md Q1 describes before confirming"
@@ -1002,17 +1024,8 @@ impl Workspace {
                 "missing task upsert payload. Repair the outbox before replay"
             );
         }
-        // The desktop sends a blank list ID as is. Never redirect it to the
-        // default list: hold the record before any call instead.
-        if !record.calendar() && receipt.is_none() {
-            ensure!(
-                data["googleTaskListId"].is_null()
-                    || data["googleTaskListId"]
-                        .as_str()
-                        .is_some_and(|v| !v.is_empty() && v.trim() == v),
-                "invalid {} task list. Restore the original list ID",
-                data["status"].as_str().unwrap()
-            );
+        if receipt.is_none() {
+            record.check_task_list()?;
         }
         if data["status"] == "prepared" && !self.prepared_landed(record)? {
             return Ok(Replay::Discard);
