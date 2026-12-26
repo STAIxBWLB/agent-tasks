@@ -40,11 +40,20 @@ Receipts for the same note or item settle in the order of their record IDs, befo
 
 A record that was changed after its call no longer matches its receipt, and none of its fields says what the call was for. It holds every call and every receipt of a later record ID, tasks and calendar events alike, so it stops unrelated sends too. A prepared record whose change never landed is still discarded, whatever else is held, because that makes no call. The exception is a prepared record of a web action, which stays held. If the changed record belongs to a web action, leave it held (issue #49). Otherwise restore its original values, settle it with `--settle-only`, then run the view again. The fixture's drain without names does not wait for a receipt it cannot settle.
 
+## Checking for unfinished web actions
+
+A drain can write into a note, and the desktop app then refuses a web action that waits for the same note. The outbox does not show an action that the app has not applied yet, and the app's own list can be out of date. So look at the files, with the app closed and every sync and pull stopped, from the workspace root:
+
+    find shared/web/task-actions/pending .maru/today/web-actions -type f
+
+Go on only if it prints nothing but `.maru/today/web-actions/applied.jsonl`. An error that one of the two directories does not exist is fine. With any other file or error, nothing is sent, settled or published. Leave the files as they are, do not open the app for this check, and stop until the person decides: there is no safe way to finish a web action yet (issues #49 and #50).
+
 ## Choosing what a live drain sends
 
-1. Run `google drain --dry-run`.
+1. Do the check under "Checking for unfinished web actions", then run `google drain --dry-run`.
 2. Choose the records for one drain, which either only settles or sends. Settle first, because a call can wait for a receipt.
    - To settle, name only records listed as `settle` or `discard` and use `--settle-only`.
+   - For an `upsert` or `calendarUpsert`, to settle or to send, first compare the note at its `taskPath` in `google status` with the queued values in its `recordFile`. Unless the note already carries the ID of the item, atask links whatever unlinked note is at that path, and the views do not show that another note has taken it. If it is another note, or you are not sure, do not name the record and stop until the person decides.
    - To send, name only records listed as `send` that have no `reason`. For one with a `reason`, first repair what it says. Such a drain can send every record it names, whatever the view showed for it, so never add one with another outcome.
 3. Run the view again with only these names and the same option: `google drain --dry-run --settle-only -- NAME...` or `google drain --dry-run -- NAME...`. A record can have another outcome when an earlier one is left out. Go on only if every named record still has the outcome you chose it for and no `send` has a `reason`.
 4. **Approval: this drain.** The person approves the exact command with these names and their outcomes.
@@ -66,8 +75,9 @@ Until then the app and every scheduled sync, `maru calendar-sync` included, stay
 
 Each approval is given by the person and recorded before its step runs. Issue #19 tracks them. The desktop app and every scheduled sync, `maru calendar-sync` included, stay stopped from step 1 until the person starts them as described in "Starting the desktop app and the syncs again", however the run ends.
 
-1. **Approval: first live preview.** It covers steps 1 and 2, but no drain. Before you quit the desktop app, check that it reports no unfinished web action. If it reports one, the run waits: there is no safe way to finish one yet (issues #49 and #50).
-   - Quit the app and pause every scheduled sync.
+1. **Approval: first live preview.** It covers steps 1 and 2, but no drain.
+   - Quit the app and pause every scheduled sync, pulls of the workspace included. Change no task in the web app until the run has ended.
+   - Do the check under "Checking for unfinished web actions".
    - Back up `workspace.config.yaml` and `.maru/today/`.
    - Set `provider: gws` and the absolute `gws_binary` under `task_management`. Without `provider: gws` atask looks at the offline fixture and not at the real outbox.
    - Run `google drain --dry-run`. It refuses a `gws_binary` that is not an absolute path to a file. It does not start gws, so it does not check the login.
@@ -80,6 +90,7 @@ Each approval is given by the person and recorded before its step runs. Issue #1
 2. **Preview.** Run `calendar sync --dry-run` and keep the output.
 3. **Human review of the plan.** Check the destination calendar, every insert, patch and delete, and that no delete names a foreign event.
    - `calendar` in each action holds the values that are queued: the title (`summary`), `startIso`, `endIso` and `timeZone`. Compare them with what the event should have, because defaults fill what the note leaves out: the file name for a title, one hour for an end and the configured time zone or UTC.
+   - `primary` as the destination means the calendar of whatever account gws uses in that shell. The preview does not start gws, so neither it nor the fingerprint shows the account. Before you approve step 4, and again before step 5, check the account with gws itself in the shell that will run the drain, because credentials in the environment or a `.env` file can select another one than the last login. A concrete calendar ID in `workspace.config.yaml` names the calendar whatever the account is.
    - An `adopt` action queues no call, but publishing the plan saves it to the ledger, and atask can patch or delete the event from then on. For each one, compare its `eventId`, its note (`relPath`), the destination and the `calendar` values with the real event. atask takes these values as what the event has, so a later plan does not show a difference you leave.
    - Read `held` as well: what it lists is not queued.
    - If the plan has no insert, patch or delete, the run ends here without a live write, and nothing is published. A later plan with a change starts again at step 1.

@@ -6060,8 +6060,9 @@ mod gws_recovery {
         }
     }
 
-    // With another kind of op the record no longer reserves its note, so the next
-    // sync queues a second insert for it. That one never reaches the provider.
+    // With another kind of op the record no longer reserves its note. Publishing
+    // waits for it, so the test saves a second insert itself to show that the drain
+    // alone keeps that one from the provider.
     #[test]
     fn a_changed_insert_does_not_let_a_second_one_out() {
         let stub = Stub::new();
@@ -7996,10 +7997,12 @@ fn gws_refuses_a_plan_made_before_an_old_receipt_was_settled() {
         &["google", "confirm", "--intent", &intent, remote, "--", &id],
     );
     let queued = get(root, &record_path(&id));
+    put(root, TWO, TIMED);
+    let intact = ok(root, PREVIEW);
+    assert_eq!(intact["counts"]["inserts"], 0, "{intact}");
     let mut damaged = queued.clone();
     damaged["calendar"]["summary"] = json!("Edited");
     save(root, &record_path(&id), &damaged);
-    put(root, TWO, TIMED);
 
     let old = ok(root, PREVIEW);
     assert_eq!(old["counts"]["inserts"], 0, "{old}");
@@ -8008,7 +8011,9 @@ fn gws_refuses_a_plan_made_before_an_old_receipt_was_settled() {
     let report = viewed(root, SETTLE_ONLY, &[&name_of(root, &id)]);
     assert_eq!(report["synced"], json!([id]));
 
-    refused(root, &publish_reviewed(&old), CHANGED);
+    for plan in [&intact, &old] {
+        refused(root, &publish_reviewed(plan), CHANGED);
+    }
     let new = ok(root, PREVIEW);
     assert_eq!(new["counts"]["inserts"], 1, "{new}");
     ok(root, &publish_reviewed(&new));
