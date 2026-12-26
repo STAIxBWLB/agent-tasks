@@ -18,7 +18,7 @@ This describes the commands. The procedure for using them on a real account is i
 
 - `send`: the drain makes a provider call for it. A landed `prepared` record is one of these. If the row also has a `reason`, the drain still makes the call, but the note or the ledger cannot take the result, so the record is held afterwards.
 - `settle`: atask holds its receipt, so the drain records the result without a call.
-- `hold`: the drain leaves it unchanged. `reason` says why and what to do.
+- `hold`: the drain leaves it unchanged. `reason` says why and what to do. A record of a web action (`webActionId` in its file) is always one of these until it is `synced`, because only the desktop app may finish it.
 - `discard`: a preparation whose note edit never landed. The drain removes it without a call.
 - `none`: it is already `synced`.
 
@@ -32,12 +32,11 @@ What the view does not promise:
 
 - A name does not fix the outcome, which can change with the note, the retry time or another record. A record shown as `discard` can be sent by the same name once its note edit lands, and one held as not due yet once that time has passed. Only `--settle-only` rules a call out.
 - The view takes every call as successful. If a call fails, a later record it listed as `send` can be held instead, for example a new insert behind one with an unknown outcome.
-- It does not check whether the desktop app still waits for the acknowledgement of a web action (issue #38). It lists such a record as `send`.
 - The drain works through all named records before it reports. When it shows a failed or held record, later independent records may already have been sent.
 
 Receipts for the same note or item settle in the order of their record IDs, before any new call for it. A record behind a receipt that is not named, or that is named and held, is therefore held as well. Tasks and calendar events count separately here: a task completion does not wait for the calendar receipt of the same note.
 
-A record that was changed after its call no longer matches its receipt, and none of its fields says what the call was for. It holds every call and every receipt of a later record ID, tasks and calendar events alike, so it stops unrelated sends too. A prepared record whose change never landed is still discarded, whatever else is held, because that makes no call. Restore its original values, settle it with `--settle-only`, then run the view again. The fixture's drain without names does not wait for a receipt it cannot settle.
+A record that was changed after its call no longer matches its receipt, and none of its fields says what the call was for. It holds every call and every receipt of a later record ID, tasks and calendar events alike, so it stops unrelated sends too. A prepared record whose change never landed is still discarded, whatever else is held, because that makes no call. The exception is a prepared record of a web action, which stays held. Restore the original values of the changed record, settle it with `--settle-only`, then run the view again. The fixture's drain without names does not wait for a receipt it cannot settle.
 
 ## What the adapter does
 
@@ -76,12 +75,12 @@ Some hold messages and `docs/outbox-recovery.md` still name the offline fixture.
 These rules hold from the moment a live call fails or is held, whatever the reason, until `google status` shows every record in the outbox as `synced`:
 
 - Keep the desktop app quit and every scheduled sync paused, `maru calendar-sync` included. They do not read atask's receipts or know its holds. They can send a held record again, a new insert for a note that moved, or a change you already recorded with `google confirm`. A confirmation alone does not settle a record, so it does not end this.
-- "Keep the record held" or "leave the record held", here, in `docs/outbox-recovery.md` or in a message, means change nothing in the record and keep all of them stopped. Do not edit its `status` or delete its file so that they can start again. Never set it to `synced` by hand either: atask then takes the record as settled, does not compare it with its receipt and can send other records. Never rename its file or change its `id`: atask finds a receipt by the ID, so it would no longer see that receipt. Other records could then be sent, and this one a second time if its `status` changes too. No command settles a record whose change can neither be sent nor confirmed, so they stay stopped until the person decides what to do.
-- atask does not check for unfinished web actions. If a record that is not `synced` has a `webActionId` in its `recordFile`, do not edit it, unless Maru showed that action as applied before you quit it. See "Draining with atask" in `docs/desktop-adoption.md`.
+- "Keep the record held" or "leave the record held", here, in `docs/outbox-recovery.md` or in a message, means change nothing in the record and keep all of them stopped. Do not edit its `status` or delete its file so that they can start again. Never set it to `synced` by hand either, except in the steps of "Records of web actions" in `docs/outbox-recovery.md`: atask then takes the record as settled, does not compare it with its receipt and can send other records. Never rename its file or change its `id`: atask finds a receipt by the ID, so it would no longer see that receipt. Other records could then be sent, and this one a second time if its `status` changes too. No command settles a record whose change can neither be sent nor confirmed, so they stay stopped until the person decides what to do.
+- A record with a `webActionId` in its `recordFile` stays held here until it is `synced`. No command settles it, and its reason names the steps. Follow "Records of web actions" in `docs/outbox-recovery.md` and edit it only as described there.
 
 ### Recovering an uncertain live call
 
-A record held with `provider_outcome_unknown:`, `provider_succeeded_local_commit_failed:` or `write_back_failed:` and no receipt may or may not have reached Google. `google drain` and `google retry ID` give the same message for every operation and state, with one command to record an effect you found applied. `google retry` prints it as plain text. Copy the command from there, because the JSON of `google drain` escapes its quotes. Nobody writes a receipt by hand.
+A record held with `provider_outcome_unknown:`, `provider_succeeded_local_commit_failed:` or `write_back_failed:` and no receipt may or may not have reached Google. `google drain` and `google retry ID` give the same message for every operation and state, with one command to record an effect you found applied. `google retry` prints it as plain text. Copy the command from there, because the JSON of `google drain` escapes its quotes. Only a record of a web action has a message of its own, without a command (see above). Nobody writes a receipt by hand.
 
 1. Quit the desktop app and pause every scheduled sync, and follow "While a live record is not settled" above until every record is `synced`. Then make sure no `gws` or `node` process from that call is still running. One that is could apply the call after you looked.
 2. Run `google status`. It lists the record's `op`, `googleTaskId`, `calendarId`, `googleTaskListId`, `taskPath`, `recordFile` and `intent`. The destination is `calendarId` for a calendar record and `googleTaskListId` (`@default` when absent) for a task. What was sent is in `recordFile`. An item matches only if every field that was sent does:

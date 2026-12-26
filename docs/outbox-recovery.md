@@ -100,6 +100,8 @@ against done (`tasks.rs:1513-1524`). The offline reader requires a recognized
 explicit status and excludes bucket defaults. Any such status other than done
 matches P03 for reopen and P02 for complete. Reopen fixtures include the
 earlier synced completion. A matching link elsewhere vetoes task deletion.
+No row covers a record with a `webActionId`, which is always held. See
+"Records of web actions" below.
 
 | Case | Operation | Status | Error | Receipt | ID | Note or location | Result | Calls | Final | Evidence |
 | --- | --- | --- | --- | --- | --- | --- | --- | ---: | --- | --- |
@@ -143,6 +145,57 @@ earlier synced completion. A matching link elsewhere vetoes task deletion.
 | P38 | calendarUpsert | prepared | - | yes | - | timed, unlinked | held | 0 | same | Receipt exists. Reconcile the original note and outbox with the recorded event |
 | P39 | upsert | prepared | - | - | - | missing, parent gone | held | 0 | same | Offline, missing subtree |
 | P40 | complete | prepared | - | - | T | linked, done, claimed | held | 0 | same | Offline, inspect in Maru |
+
+## Records of web actions
+
+A record with a `webActionId` was queued by the desktop app (Maru) for an
+action taken on the web. The app may only treat that action as done, or repeat
+it, by comparing its own evidence with the exact bytes of the record. atask
+therefore holds such a record in every state until it is `synced`: it does not
+send, settle, discard or change it, and `google retry` and `google confirm`
+refuse it. This also covers a clean preparation that the table above discards,
+and an ID that is not a UUID, which the app itself would send. The record keeps
+blocking the records it would block without the ID. A later change of the same
+item that nothing else holds is still sent while a web record that was never
+tried waits, so finish the web record first if both change the same fields.
+
+**If the reason says to open the app**, the record was never tried. Run
+`google drain --dry-run` first: the app does not know atask's holds and can
+send a held record again, so no other record may have a receipt or an unknown
+outcome. Check the remaining records too, because **Apply web changes** also
+sends every other record that is due. Then open the app and choose Today > Sync
+status > Apply web changes.
+
+**If the reason says to keep the app closed**, a call may already have been
+made, for example by atask 0.2.0, which does not hold these records. No command
+settles such a record, so a person does it by hand:
+
+1. Quit the app, pause every scheduled sync and make sure that no `gws` or
+   `node` process of the call is still running.
+2. Copy the record file and the note to a place outside the workspace.
+3. Look at the item in the destination and compare it with the record as in
+   step 2 of "Recovering an uncertain live call" in [live-run.md](live-run.md).
+   Web actions only queue `upsert` and `complete`. If atask has a receipt for
+   the record, its `result` is the item's ID and the call was applied. If a
+   reason says that the record no longer matches its receipt, restore its
+   original values before you go on, or treat it as step 6.
+4. **Applied**: write down what a drain would have. For an `upsert` whose note
+   has no `googleTaskId`, put the item's ID there and, if the record names one,
+   its `googleTaskListId`. If the note has another ID, stop and leave
+   everything as it is. Then set the record's `googleTaskId` to the item's ID
+   and its `status` to `synced`, and remove `lastError` and `nextRetryAt`.
+   Leave its other fields and the receipt alone.
+5. **Certainly not applied**, and no receipt: put the record back as it was
+   before the call. Set `attempts` to 0 and `updatedAt` to the value of
+   `createdAt`, remove `lastError` and `nextRetryAt`, and set `status` to
+   `ready` unless it is `prepared`. The view then says to open the app.
+6. **You cannot tell**: change nothing and keep the app closed.
+7. Run `google drain --dry-run` again before anything else is sent.
+
+After step 4 the app can report "Web action held" for the action if it had not
+acknowledged it before the call. It makes no call for a `synced` record. Leave
+that message, and never edit the files under `.maru/today/web-actions/` to
+clear it.
 
 ## Replay and interrupted writes
 

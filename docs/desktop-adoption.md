@@ -46,7 +46,9 @@ Maru references are under `src-tauri/src/` at that commit unless they name
    issue #20 is one recorded run of this test, without the skip line,
    covering both writer orders against the released atask 0.2.0
    executable. A platform with no released atask binary is not part of R2.
-   Any check on another platform is separate evidence and does not stand in
+   The test uses its own disposable workspaces, so it does not check that both
+   tools use the same task folder in your configuration. Any check on another
+   platform is separate evidence and does not stand in
    for R2. Until R2 is recorded, treat the pair as verified only by the
    fixture checks below and the desktop's own tests.
 4. On the CLI side, run `cargo test --locked --test offline` (see
@@ -127,7 +129,9 @@ f92bb1b5:
    crates names any of these paths.
 3. The desktop holds a ready outbox row that carries a web action ID until
    its receipt is acknowledged, and does not send it while held
-   (`today_outbox.rs:1433-1447`, `README.md:345-346`).
+   (`today_outbox.rs:1433-1447`, `README.md:345-346`). This holds only for an
+   ID that is a valid UUID. A row with an older ID of another form is sent
+   like any other row (`web_actions/receipt_intent.rs:19-27`).
 4. That ready row lives in the shared outbox directory
    `.maru/today/outbox/` (`today_outbox.rs:203-204`). The intent keeps only
    a fingerprint of it, not the row (`README.md:341-343`).
@@ -142,25 +146,48 @@ does not restate it.
 On the offline fixture `atask google drain` sends every row in
 `.maru/today/outbox/` that it finds eligible. With `provider: gws` it sends
 only the rows named on the command line, and `atask google drain --dry-run`
-lists what each row would do. With `--settle-only` it sends nothing. None of
-these checks whether a row is waiting for a web receipt to be acknowledged
-(crates/core `outbox.rs:414,902,977` at v0.2.0). The names, the view and
-`--settle-only` came after v0.2.0. In v0.2.0, the version this guide pins,
-`atask google drain` takes no arguments and with `provider: gws` it sends every
-eligible row. Do not run it there: `docs/live-run.md` bans every live drain
-for now. A drain
-can exit with status 0 while leaving rows unsent: the command prints its
-report as JSON with the lists `synced`, `held`, `failed` and `discarded`
+lists what each row would do. With `--settle-only` it sends nothing. The
+names, the view, `--settle-only` and the rule for web actions below came
+after v0.2.0. In v0.2.0, the version this guide pins, `atask google drain`
+takes no arguments and with `provider: gws` it sends every eligible row. Do
+not run it there: `docs/live-run.md` bans every live drain for now. A drain
+can exit with status 0 while leaving rows unsent. The command prints its
+report as JSON: `synced`, `failed` and `discarded` are lists of record IDs,
+and `held` is an object that maps each held record ID to its reason
 (`outbox.rs:280-285`, crates/cli `main.rs:185`). Read all four before
 concluding what changed.
 
-**Warning: let the desktop reconcile interrupted web actions before
-running `atask google drain`.** If atask sends a row the desktop is holding
-for an unacknowledged web action, the desktop can no longer match the row
-to its intent and holds the receipt for review. If Maru reports an
-unacknowledged or held web action, apply or review it in the desktop
-first, and drain with atask only after it is resolved. The behavior change
-is tracked in issue #38 (Refs #38).
+**Rule after v0.2.0: atask leaves every row of a web action to the
+desktop.** A row with any `webActionId`, UUID or not, is held until it is
+`synced`. atask does not send, settle, discard or change it, whatever its
+status. The rest of the queue is drained as usual. The reason in `held` and
+in the view says whether to open the desktop or to keep it closed.
+`google retry` and `google confirm` refuse the row with the same reason. The
+steps for both cases are under "Records of web actions" in
+[outbox-recovery.md](outbox-recovery.md).
+
+**Warning for v0.2.0: let the desktop reconcile interrupted web actions
+before running `atask google drain`.** That version does not check for web
+actions (crates/core `outbox.rs:414,902,977` at v0.2.0). If it sends a row
+the desktop is holding for an unacknowledged web action, the desktop can no
+longer match the row to its intent and holds the receipt for review. If Maru
+reports an unacknowledged or held web action, apply or review it in the
+desktop first, and drain only after it is resolved.
+
+**Do not edit or move the note of an interrupted web action with any
+version.** The desktop also compares the note with its intent. After an
+interrupted web upsert, an edit or a move of its note with atask stops the
+automatic acknowledgement just as a changed row does
+(`web_actions/receipt_intent.rs:547-560`). atask does not check for this.
+Apply the web action in the desktop first.
+
+**The desktop drains more than the row you act on.** Apply web changes, Retry
+on one row and Refresh all in Today > Sync status each end with a drain of
+every due row, and so does the desktop's calendar sync
+(`src/components/today/TodaySyncStatus.tsx:189,229,255`,
+`calendar_sync.rs:621`). Only rows of an unacknowledged web action are left
+out. Before you use one of them, make sure that atask holds no row with a
+receipt or an unknown outcome.
 
 ## Remaining work
 
