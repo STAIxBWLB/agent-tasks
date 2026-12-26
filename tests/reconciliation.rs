@@ -7523,8 +7523,7 @@ fn preview_reads_the_links_a_receipt_will_write() {
 }
 
 const WEB: &str = "8a3c5f0e-7a51-4c0b-9b1e-2f6d0c4b9a17";
-const APP: &str = "before you open it, then use Today > Sync status > Apply web changes";
-const STAY: &str = "Keep the app closed and leave the record held";
+const LEAVE: &str = "Leave the record as it is. Opening the app can send more than atask shows";
 
 fn web(mut record: Value) -> Value {
     record["webActionId"] = json!(WEB);
@@ -7546,42 +7545,37 @@ fn a_web_record_is_left_to_the_desktop_in_every_state() {
     let mut landed = task_delete("web", "x");
     landed["op"] = json!("complete");
     let due = json!("2020-01-01T00:00:00Z");
-    for (at, base, change, next) in [
-        ("ready", &upsert, json!({}), APP),
+    for (at, base, change) in [
+        ("ready", &upsert, json!({})),
         (
             "due",
             &upsert,
             json!({"status":"retryNeeded","attempts":1,"nextRetryAt":due}),
-            STAY,
         ),
-        ("not landed", &landed, json!({"status":"prepared"}), APP),
+        ("not landed", &landed, json!({"status":"prepared"})),
         (
             "contradictory",
             &landed,
             json!({"status":"prepared","attempts":1}),
-            STAY,
         ),
-        ("syncing", &landed, json!({"status":"syncing"}), STAY),
-        ("new syncing", &upsert, json!({"status":"syncing"}), STAY),
+        ("syncing", &landed, json!({"status":"syncing"})),
+        ("new syncing", &upsert, json!({"status":"syncing"})),
         (
             "unlinked",
             &upsert,
             json!({"status":"syncing","googleTaskId":"saved"}),
-            STAY,
         ),
         (
             "unknown",
             &upsert,
             json!({"status":"authBlocked","attempts":1,
             "lastError":"provider_outcome_unknown: test"}),
-            STAY,
         ),
         (
             "unrecognized",
             &upsert,
             json!({"status":"authBlocked","attempts":1,
             "lastError":"something else"}),
-            STAY,
         ),
     ] {
         let tmp = fixture(&json!({"notes":{(ONE):task_note("active"),(TWO):TIMED}}));
@@ -7620,8 +7614,10 @@ fn a_web_record_is_left_to_the_desktop_in_every_state() {
             let report = viewed(root, drain, named);
             let why = report["held"]["web"].as_str().unwrap();
             assert!(why.contains("belongs to a web action"), "{at}: {why}");
-            assert!(why.contains(next), "{at}: {why}");
-            assert!(!why.contains("google retry"), "{at}: {why}");
+            assert!(why.contains(LEAVE), "{at}: {why}");
+            for step in ["google retry", "Sync status"] {
+                assert!(!why.contains(step), "{at}: {why}");
+            }
             assert_eq!(listed, *why, "{at}");
             assert_eq!(report["discarded"], json!([]), "{at}");
             let sent = drain == DRAIN && named.is_empty();
@@ -7629,10 +7625,10 @@ fn a_web_record_is_left_to_the_desktop_in_every_state() {
             let synced = if sent { json!(["plain"]) } else { json!([]) };
             assert_eq!(report["synced"], synced, "{at}");
         }
-        refused(root, &["google", "retry", "web"], next);
+        refused(root, &["google", "retry", "web"], LEAVE);
         // Also here, where confirm is not for the fixture's other records.
         let confirm = ["google", "confirm", "--intent=x", "--remote-id=y"];
-        refused(root, &[&confirm[..], &["web"]].concat(), next);
+        refused(root, &[&confirm[..], &["web"]].concat(), LEAVE);
         refused(
             root,
             &[&confirm[..], &["plain"]].concat(),
@@ -7643,15 +7639,15 @@ fn a_web_record_is_left_to_the_desktop_in_every_state() {
 }
 
 // The app writes null for its own records, and an empty ID names no action.
-// Any other value may name one, but the app cannot read one that is no string.
+// Any other value may name one.
 #[test]
 fn only_a_web_action_id_holds_a_record() {
-    for (id, next) in [
-        (Value::Null, None),
-        (json!(""), None),
-        (json!("legacy-opaque"), Some(APP)),
-        (json!(7), Some(STAY)),
-        (json!(false), Some(STAY)),
+    for (id, held) in [
+        (Value::Null, false),
+        (json!(""), false),
+        (json!("legacy-opaque"), true),
+        (json!(7), true),
+        (json!(false), true),
     ] {
         let tmp = pair();
         let root = tmp.path();
@@ -7660,9 +7656,8 @@ fn only_a_web_action_id_holds_a_record() {
         save(root, &record_path("a"), &record);
         let report = viewed_drain(root, &[]);
         let why = report["held"]["a"].as_str();
-        assert_eq!(why.is_some(), next.is_some(), "{id}: {report}");
-        assert!(why.unwrap_or_default().contains(next.unwrap_or_default()));
-        assert_eq!(call_count(root), usize::from(next.is_none()), "{id}");
+        assert_eq!(why.is_some_and(|w| w.contains(LEAVE)), held, "{report}");
+        assert_eq!(call_count(root), usize::from(!held), "{id}");
     }
 }
 
@@ -7679,64 +7674,6 @@ fn a_synced_web_record_is_history() {
     assert_eq!(ok(root, VIEW)["records"][0]["outcome"], "none");
     ok(root, DRAIN);
     assert_eq!(snapshot(root), before);
-}
-
-// The app skips a record that it cannot read, so it would never finish it.
-#[test]
-fn a_web_record_the_app_cannot_read_names_no_app() {
-    let payload = |due: Value| json!({"title":"T","notes":"","due":due});
-    let calendar = insert_record(true, "a", ONE)["calendar"].clone();
-    for (op, at, value, next) in [
-        ("upsert", "payload", payload(json!("2026-01-01")), APP),
-        ("upsert", "payload", payload(json!(1)), STAY),
-        ("upsert", "payload", json!({"title":"T"}), STAY),
-        ("upsert", "payload", Value::Null, STAY),
-        ("upsert", "payload", json!({"title":1,"notes":""}), STAY),
-        ("upsert", "googleTaskListId", json!(1), STAY),
-        ("upsert", "calendarId", json!(1), STAY),
-        ("upsert", "calendar", calendar, STAY),
-        ("complete", "payload", payload(Value::Null), APP),
-        ("complete", "payload", Value::Null, APP),
-        ("complete", "payload", json!({"title":"T"}), STAY),
-        // It reads this one, but has no web action of this kind.
-        ("reopen", "payload", payload(Value::Null), STAY),
-    ] {
-        let tmp = pair();
-        let root = tmp.path();
-        let mut record = web(insert_record(false, "a", ONE));
-        record["op"] = json!(op);
-        if op != "upsert" {
-            record["googleTaskId"] = json!("x");
-        }
-        record[at] = value.clone();
-        save(root, &record_path("a"), &record);
-        let report = viewed_drain(root, &[]);
-        let why = report["held"]["a"].as_str().unwrap();
-        assert!(why.contains(next), "{op} {at} {value}: {why}");
-        assert_eq!(call_count(root), 0);
-    }
-}
-
-// The app takes a record as never tried only with these times.
-#[test]
-fn a_web_record_without_proof_that_it_was_never_tried_names_no_app() {
-    let at = json!("2026-01-01T00:00:00Z");
-    for (created, updated) in [
-        (Value::Null, Value::Null),
-        (at.clone(), json!("2026-01-02T00:00:00Z")),
-        (json!("yesterday"), json!("yesterday")),
-    ] {
-        let tmp = pair();
-        let root = tmp.path();
-        let mut record = web(insert_record(false, "a", ONE));
-        record["createdAt"] = created.clone();
-        record["updatedAt"] = updated;
-        save(root, &record_path("a"), &record);
-        let report = viewed_drain(root, &[]);
-        let why = report["held"]["a"].as_str().unwrap();
-        assert!(why.contains(STAY), "{created}: {why}");
-        assert_eq!(call_count(root), 0);
-    }
 }
 
 // Waiting for another record's receipt must not hide that this one is not
@@ -7763,7 +7700,7 @@ fn a_web_record_behind_another_receipt_keeps_its_own_reason() {
         let report = viewed(root, drain, &[&name_of(root, "b")]);
         let why = report["held"]["b"].as_str().unwrap();
         assert!(why.contains("record a has a receipt"), "{why}");
-        assert!(why.contains(STAY), "{why}");
+        assert!(why.contains(LEAVE), "{why}");
     }
 }
 
@@ -7801,7 +7738,7 @@ fn a_web_record_with_a_receipt_stays_held() {
                 assert!(why.contains("Records of web actions"), "{id}: {report}");
             }
             let why = report["held"]["a"].as_str().unwrap();
-            assert!(why.contains(STAY), "{why}");
+            assert!(why.contains(LEAVE), "{why}");
             assert_eq!(why.contains("no longer matches"), changed, "{why}");
             let alone = viewed(root, drain, &[&names[0]]);
             assert_eq!(alone["held"]["a"], *why);
@@ -7833,8 +7770,7 @@ fn a_web_insert_beside_another_one_keeps_its_reason() {
         }
         let before = snapshot(root);
         let report = ok(root, DRAIN);
-        let next = if calendar { STAY } else { APP };
-        assert!(report["held"]["b"].as_str().unwrap().contains(next));
+        assert!(report["held"]["b"].as_str().unwrap().contains(LEAVE));
         for id in ["a", "c"] {
             assert!(report["held"][id].is_string(), "{report}");
         }
@@ -7862,7 +7798,12 @@ fn calendar_commands_leave_a_web_record_alone() {
         assert_eq!(ok(root, args)["superseded"], json!([]), "{args:?}");
         assert_eq!(get(root, &record_path(id)), deletion);
     }
-    assert!(ok(root, DRAIN)["held"][id].as_str().unwrap().contains(STAY));
+    assert!(
+        ok(root, DRAIN)["held"][id]
+            .as_str()
+            .unwrap()
+            .contains(LEAVE)
+    );
 
     let tmp = fixture(&json!({"notes":{(ONE):TIMED}}));
     let root = tmp.path();
@@ -7876,7 +7817,7 @@ fn calendar_commands_leave_a_web_record_alone() {
     let report = ok(root, DRAIN);
     for id in [id.as_str(), "z"] {
         let why = report["held"][id].as_str().unwrap();
-        assert!(why.contains(STAY), "{id}: {why}");
+        assert!(why.contains(LEAVE), "{id}: {why}");
     }
     assert_eq!(snapshot(root), before);
 }
@@ -7896,14 +7837,14 @@ fn a_live_web_record_of_unknown_outcome_offers_no_command() {
     let report = viewed_drain(root, &[&name_of(root, "a")]);
     let why = report["held"]["a"].as_str().unwrap();
     assert!(
-        why.contains(STAY) && !why.contains("google confirm"),
+        why.contains(LEAVE) && !why.contains("google confirm"),
         "{why}"
     );
     // Also with an old intent, whose own advice is to run confirm again.
     let shown = ok(root, STATUS)[0]["intent"].as_str().unwrap().to_owned();
     for intent in [&shown, "old"] {
         let args = ["google", "confirm", "--intent", intent, "--remote-id=item"];
-        refused(root, &[&args[..], &["a"]].concat(), STAY);
+        refused(root, &[&args[..], &["a"]].concat(), LEAVE);
     }
     assert_eq!(get(root, &record_path("a")), record);
     // A missing note has a reason of its own, which must not add the command.
@@ -7917,7 +7858,7 @@ fn a_live_web_record_of_unknown_outcome_offers_no_command() {
     assert_eq!(plan["held"]["a"], report["held"]["a"], "{plan}");
     let why = report["held"]["a"].as_str().unwrap();
     assert!(
-        why.contains(STAY) && !why.contains("google confirm"),
+        why.contains(LEAVE) && !why.contains("google confirm"),
         "{why}"
     );
     assert!(stub.calls().is_empty());

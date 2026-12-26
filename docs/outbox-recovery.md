@@ -150,67 +150,43 @@ No row covers a record with a `webActionId`, which is always held. See
 
 A record with a `webActionId` was queued by the desktop app (Maru) for an
 action taken on the web. The app may only treat that action as done, or repeat
-it, by comparing its own evidence with the exact bytes of the record. atask
-therefore holds such a record in every state until it is `synced`: it does not
-send, settle, discard or change it, and `google retry` and `google confirm`
-refuse it. This also covers a clean preparation that the table above discards,
-and an ID that is not a UUID, which the app itself would send. The record keeps
-blocking the records it would block without the ID. A later change of the same
-item that nothing else holds is still sent while a web record that was never
-tried waits, so finish the web record first if both change the same fields.
+it, by comparing its own evidence with the record. atask therefore holds such a
+record in every state until it is `synced`: it does not send, settle, discard or
+change it, and `google retry` and `google confirm` refuse it. This also covers a
+clean preparation that the table above discards, and an ID that is not a UUID,
+which the app itself would send. The record keeps blocking the records it would
+block without the ID. A later change of the same item that nothing else holds is
+still sent, so the two can reach Google in the wrong order.
 
-**If the reason names Today > Sync status > Apply web changes**, the record
-was never tried. The app does not know atask's holds, and **Apply web changes**
-also sends every other record that is due. Before you open the app:
-
-1. Run `google drain --dry-run` without names. Go on only if it lists no
-   record as `settle`, and none as `hold` except those with this reason. A
-   `synced` record is listed as `none` and can be ignored, also with
-   `receipt: true`. Otherwise keep the app closed and leave the record held.
-   Do not settle another record just to go on: that can write into the note
-   that the app still has to compare, and with `provider: gws` "No live drain
-   yet" in [live-run.md](live-run.md) also covers `--settle-only`.
-2. Check every record listed as `send` or with this reason against its note.
-   The app sends a completion that is already acknowledged also when the task
-   was reopened since. If a change is no longer wanted, or two of these records
-   without a `googleTaskId` name the same note (the app would create the item
-   twice), keep the app closed and leave the record held.
-3. Look for a `complete` or `reopen` among the same records, unrelated ones
-   included. The app sends those as a full update (PUT) that carries only the
-   status, and Google can then clear the title, notes and due date of the task.
-   atask would use PATCH, so the view does not show this. If there is one, keep
-   the app closed and leave the record held until the person decides.
-
-Then open the app and choose Today > Sync status > Apply web changes. The app
-shows that button only while an action or a Top change from the web waits to be
-applied. It is missing when the app has already taken over the action but could
-not send the record, for example because it could not start gws. **Refresh all**
-in the same place then sends it, but first puts every failed or blocked record
-back to `ready` and sends those too. If one of them is a create of unknown
-outcome without an ID, the app refuses and sends nothing at all. Use it only if
-all of this holds:
-
-- Nothing has changed since you did steps 1 to 3.
-- The record is `ready`. Refresh all leaves a `prepared` one alone.
-- `google status` shows no record as `retryNeeded` or `authBlocked`.
-
-Otherwise quit the app and leave the record held. Do the same if the record is
-not `synced` afterwards.
-
-**If the reason says to keep the app closed**, a call may already have been
-made, for example by atask 0.2.0, which does not hold these records, or the app
-cannot finish the record: it cannot read it, or its `op` is not one that the
-app takes from the web (`upsert` and `complete`). No command settles such a
-record, and there is no safe procedure by hand yet (issue #49). Quit the app,
-pause every scheduled sync, and leave the record, its note and its receipt as
-they are until the person decides what to do. Do not set the
-record to `synced`, and do not clear its error, its `attempts` or its times to
-make it look never tried. Either can let atask or the app send a change that is
-outdated or was already applied. If the record has a receipt, the records that
+**Leave the record, its note and its receipt as they are.** No atask command
+settles it, and there is no safe procedure by hand yet (issue #49). Do not set
+the record to `synced`, and do not clear its error, its `attempts` or its times
+to make it look never tried. Either can let atask or the app send a change that
+is outdated or was already applied. Never edit the files under
+`.maru/today/web-actions/` either. If the record has a receipt, the records that
 wait for that receipt stay held too. If the reason says that it no longer
 matches its receipt, every other call and every later receipt waits on the real
-client and in a drain with named records. Never edit
-the files under `.maru/today/web-actions/` either.
+client and in a drain with named records.
+
+**Only the desktop app can finish the record, and atask cannot say that opening
+the app is safe.** These risks are known for the version pinned in
+[desktop-adoption.md](desktop-adoption.md), and other versions can differ:
+
+- The app sends more than atask shows. Applying the web actions first queues
+  those that are not in the outbox yet, and then sends every record that is due,
+  also the ones that atask holds for a reason of its own. Retrying or refreshing
+  puts failed and blocked records back in the queue as well.
+- A completion or reopening goes out as a full update (PUT) that carries only
+  the status. Google can then clear the title, notes and due date of the task.
+- If a call was already made for the record, for example by atask 0.2.0, which
+  does not hold these records, the app can hold it for review or send it again.
+- If the app fails to finish one action, it still sends the other records. That
+  can change the note that the next attempt has to compare, and the action then
+  stays held.
+
+The view of atask cannot rule out any of them. The person decides whether to
+open the app. Until then keep it closed and pause every scheduled sync. Issue
+#50 decides how the app can finish such a record safely.
 
 ## Replay and interrupted writes
 
@@ -438,7 +414,7 @@ while a record is held, and do not run `google drain` for any step below.
 See "No live drain yet" in [live-run.md](live-run.md).
 
 None of these steps, and none under "Reviewed decisions" above, applies to a
-record with a `webActionId`. Do not edit it. Follow "Records of web actions".
+record with a `webActionId`. Do not edit it. See "Records of web actions".
 
 - For the `unknown`, `commit` and `writeback` markers or a conflicting receipt, verify the fixture result and restore the matching receipt before `google drain`, subject to the reviewed Q1 exception above.
 - For an unrecognized `lastError`, inspect the record with `google status`. Keep it held unless you can verify nothing was applied for that record. After verification, clear `lastError`, run `google retry ID` and then `google drain`. If the record is already `ready`, go directly to `google drain` after clearing the error. All ownership and note checks still apply.

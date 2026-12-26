@@ -55,6 +55,10 @@ pub(crate) enum Replay {
 /// nothing was applied, but a live call may have been.
 const OLD_FAILURE: &str = "previous attempt failed";
 
+/// Said with every hold of a web record. It must not call the app safe: the app
+/// also sends what atask cannot see (issue #50).
+const WEB_RISK: &str = "Opening the app can send more than atask shows, so read \"Records of web actions\" in docs/outbox-recovery.md first";
+
 impl Record {
     pub fn id(&self) -> &str {
         self.data["id"].as_str().unwrap()
@@ -82,36 +86,13 @@ impl Record {
         if !self.web_action() || self.data["status"] == "synced" {
             return None;
         }
-        // The app only finishes a task upsert or completion that it can read and
-        // can tell was never tried (Maru `describes` and `unsent_web_record`).
-        let r = &self.data;
-        let optional = |v: &Value| v.is_null() || v.is_string();
-        let payload = &r["payload"];
-        let readable = optional(&r["googleTaskListId"])
-            && r["calendarId"].is_null()
-            && r["calendar"].is_null()
-            && (r["op"] == "complete" && payload.is_null()
-                || payload["title"].is_string()
-                    && payload["notes"].is_string()
-                    && optional(&payload["due"]));
-        let untried = readable
-            && (r["op"] == "upsert" || r["op"] == "complete")
-            && (r["status"] == "ready" || r["status"] == "prepared")
-            && self.preparation_conflicts(sim).is_empty()
-            && r["webActionId"].is_string()
-            && r["createdAt"] == r["updatedAt"]
-            && r["createdAt"]
-                .as_str()
-                .is_some_and(|s| chrono::DateTime::parse_from_rfc3339(s).is_ok());
-        let next = if sim.receipt(r).is_err() {
-            "It no longer matches its receipt, so what its call changed is unknown and other records may wait for it. Keep the app closed and leave the record held. See \"Records of web actions\" in docs/outbox-recovery.md"
-        } else if !untried {
-            "Its call may already have been applied, so the app could send it again, or the app cannot finish a record of this form. Keep the app closed and leave the record held. See \"Records of web actions\" in docs/outbox-recovery.md"
+        let mismatch = if sim.receipt(&self.data).is_err() {
+            "It no longer matches its receipt, so what its call changed is unknown and other records may wait for it. "
         } else {
-            "The app sends other waiting records too, also ones that atask holds. Follow \"Records of web actions\" in docs/outbox-recovery.md before you open it, then use Today > Sync status > Apply web changes"
+            ""
         };
         Some(format!(
-            "record {} belongs to a web action (webActionId in its file), which only the desktop app (Maru) may finish. atask does not send, settle, discard or change it. {next}",
+            "record {} belongs to a web action (webActionId in its file), which only the desktop app (Maru) may finish. atask does not send, settle, discard or change it. {mismatch}Leave the record as it is. {WEB_RISK}",
             self.id()
         ))
     }
@@ -709,7 +690,7 @@ impl Unsettled {
     fn reason(&self) -> String {
         if self.web {
             return format!(
-                "record {} has a receipt and belongs to a web action of the desktop app (Maru), so atask does not settle it, and {} for it. Keep the app closed and leave both records held. See \"Records of web actions\" in docs/outbox-recovery.md",
+                "record {} has a receipt and belongs to a web action of the desktop app (Maru), so atask does not settle it, and {} for it. Leave both records as they are. {WEB_RISK}",
                 self.id,
                 if self.mismatched {
                     "it no longer matches that receipt. Other records wait"

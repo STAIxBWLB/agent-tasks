@@ -160,27 +160,25 @@ concluding what changed.
 **Rule after v0.2.0: atask leaves every row of a web action to the
 desktop.** A row with any `webActionId`, UUID or not, is held until it is
 `synced`. atask does not send, settle, discard or change it, whatever its
-status. The rest of the queue is drained as usual. The reason in `held`, in
-the view and in `webHold` of `google status` says whether to open the desktop
-or to keep it closed.
-`google retry` and `google confirm` refuse the row with the same reason. What
-to do in both cases is under "Records of web actions" in
+status. The rest of the queue is drained as usual. `held`, the view and
+`webHold` of `google status` give the reason, and `google retry` and
+`google confirm` refuse the row with the same one. What to leave alone, and the
+risks of opening the desktop, are under "Records of web actions" in
 [outbox-recovery.md](outbox-recovery.md).
 
-**Warning for v0.2.0: let the desktop reconcile interrupted web actions
-before running `atask google drain`.** That version does not check for web
+**Warning for v0.2.0: do not run `atask google drain` while a web action is
+unfinished.** That version does not check for web
 actions (crates/core `outbox.rs:414,902,977` at v0.2.0). If it sends a row
 the desktop is holding for an unacknowledged web action, the desktop can no
 longer match the row to its intent and holds the receipt for review. If Maru
-reports an unacknowledged or held web action, apply or review it in the
-desktop first, and drain only after it is resolved.
+reports an unacknowledged or held web action, drain only after it is resolved.
 
 **Do not edit or move the note of an interrupted web action with any
 version.** The desktop also compares the note with its intent. After an
 interrupted web upsert, an edit or a move of its note with atask stops the
 automatic acknowledgement just as a changed row does
 (`web_actions/receipt_intent.rs:547-560`). atask does not check for this.
-Apply the web action in the desktop first.
+Leave the note alone until the desktop has finished the web action.
 
 **The desktop drains more than the row you act on.** Apply web changes, Retry
 on one row and Refresh all in Today > Sync status each end with a drain of
@@ -191,8 +189,8 @@ out. Refresh all also puts every failed or blocked row back to `ready` first,
 or refuses and sends nothing if one of them is a create of unknown outcome
 without an ID. A completion or reopening goes out as a PUT with only the status,
 which can clear the title, notes and due date of the task in Google.
-Before you use one of them, follow the checks under "Records of web actions" in
-[outbox-recovery.md](outbox-recovery.md).
+Read the risks under "Records of web actions" in
+[outbox-recovery.md](outbox-recovery.md) before you use one of them.
 
 ## Remaining work
 
