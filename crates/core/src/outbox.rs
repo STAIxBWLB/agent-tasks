@@ -350,8 +350,35 @@ impl Record {
                 );
             }
             if error == crate::provider::NOT_FOUND {
+                // An insert has no item yet, and the note of a delete may be
+                // gone or linked to something else by now.
+                let place = if self.calendar() { "calendar" } else { "list" };
+                let delete = matches!(r["op"].as_str(), Some("delete" | "calendarDelete"));
+                let (target, check, gone) = if delete {
+                    (
+                        format!("the item or its {place}"),
+                        format!(
+                            "the {place} and the googleTaskId, and that the gws login can open the {place}. The note needs no check"
+                        ),
+                        "If the item is already gone, nothing is left to delete, but no command settles the record yet, so keep it held",
+                    )
+                } else if self.new_insert() {
+                    (
+                        format!("the {place}"),
+                        format!("the {place} and that the gws login can open it"),
+                        "If it is gone for good, keep the record held and reconcile the note by hand",
+                    )
+                } else {
+                    (
+                        format!("the item or its {place}"),
+                        format!(
+                            "the {place} and the googleTaskId, that the gws login can open them, and that the note still carries that ID"
+                        ),
+                        "If it is gone for good, keep the record held and reconcile the note by hand",
+                    )
+                };
                 bail!(
-                    "the provider did not find the item or the calendar or list of record {id}, so nothing was applied. Sending the record again fails the same way until its target can be found. In google status check the calendar or list and the googleTaskId, that the gws login can open them, and that the note still carries that ID. Once the target can be found again, {link}clear lastError and run {next}. If it is gone for good, keep the record held and reconcile the note by hand"
+                    "the provider did not find {target} for record {id}, so nothing was applied. Sending the record again fails the same way until its target can be found. In google status check {check}. Once the target can be found again, {link}clear lastError and run {next}. {gone}"
                 );
             }
             bail!(
@@ -815,15 +842,21 @@ impl Workspace {
         // The same match a replay needs (validate_task), so a note that only
         // shares the ID never vouches for a transition.
         if matches!(r["op"].as_str(), Some("complete" | "reopen")) {
-            let linked = all_note_paths(self)?
-                .iter()
-                .filter_map(|path| self.task_note(path).ok())
-                .filter(|doc| {
-                    text(doc, "googleTaskId").as_deref() == Some(saved)
-                        && task_list(text(doc, "googleTaskListId").as_deref())
-                            == task_list(r["googleTaskListId"].as_str())
-                })
-                .count();
+            let mut linked = 0;
+            for path in all_note_paths(self)? {
+                // A note that cannot be read may carry the same link, so the
+                // count would prove nothing without it.
+                let doc = self.task_note(&path).with_context(|| {
+                    format!(
+                        "confirming {id} needs the task links of every note. Repair the note named here, then run the same google confirm again"
+                    )
+                })?;
+                linked += usize::from(
+                    text(&doc, "googleTaskId").as_deref() == Some(saved)
+                        && task_list(text(&doc, "googleTaskListId").as_deref())
+                            == task_list(r["googleTaskListId"].as_str()),
+                );
+            }
             ensure!(
                 linked == 1,
                 "{linked} notes carry the saved googleTaskId and task list of {id}, and confirming needs exactly one. Its note may have been linked to another task since. Reconcile the items by hand before confirming"

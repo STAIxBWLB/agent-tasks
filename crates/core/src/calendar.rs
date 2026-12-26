@@ -817,6 +817,10 @@ fn plan_sync(
             // Reserve the fake insert ID even for a damaged receipt. An
             // independent adoption must not publish an unverified binding.
             receipt_ids.insert(format!("fake-{}", crate::revision(record.id().as_bytes())));
+            // A live or confirmed receipt names the provider's own event ID.
+            if let Ok(Some(event)) = sim.receipt(&record.data) {
+                receipt_ids.insert(event);
+            }
         }
         if sim.has_receipt(record.id()) {
             continue;

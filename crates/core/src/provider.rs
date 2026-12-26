@@ -644,18 +644,18 @@ fn scan(out: &[u8]) -> (Vec<Value>, bool) {
     (found, broken)
 }
 
-/// Only a structured rejection counts as no effect. gws prints every failure
-/// as `{"error": {"code", "message", "reason"}}`; the API's own shape nests
-/// reasons in `errors`. Loose text such as a warning proves nothing, so
-/// anything else, including a signal or a server error, stays held.
-/// A structured error in either stream contradicts a successful exit.
+/// An error of any shape in either stream contradicts a successful exit.
 fn printed_error(streams: &Streams) -> bool {
     streams
         .iter()
         .flat_map(|out| objects(out))
-        .any(|value| value["error"].is_object())
+        .any(|value| !value["error"].is_null())
 }
 
+/// Only a structured rejection counts as no effect. gws prints every failure
+/// as `{"error": {"code", "message", "reason"}}`; the API's own shape nests
+/// reasons in `errors`. Loose text such as a warning proves nothing, so
+/// anything else, including a signal or a server error, stays held.
 fn classify(code: Option<i32>, streams: &Streams, calendar: bool) -> Called {
     let Some(exit) = code else {
         return unknown("gws was terminated by a signal".into());
@@ -664,7 +664,7 @@ fn classify(code: Option<i32>, streams: &Streams, calendar: bool) -> Called {
     let errors: Vec<&Value> = printed
         .iter()
         .map(|value| &value["error"])
-        .filter(|error| error.is_object())
+        .filter(|error| !error.is_null())
         .collect();
     let code = |e: &Value| e["code"].as_u64().unwrap_or(0);
     // A server error may have been applied, whatever else was printed.
@@ -682,7 +682,8 @@ fn classify(code: Option<i32>, streams: &Streams, calendar: bool) -> Called {
     let Some(error) = errors.first() else {
         return unknown(format!("gws exited with status {exit}"));
     };
-    // Several errors that disagree prove no single rejection.
+    // Several errors that disagree prove no single rejection. Neither does
+    // one of another shape, such as a string, for which there is no verdict.
     let verdict = rejection(error, calendar);
     match verdict {
         Some(text)
@@ -1084,6 +1085,26 @@ mod tests {
             (
                 true,
                 r#"{"error":{"code":429}}"#,
+                r#"{"error":{"code":429}}"#,
+                RATE_LIMITED,
+            ),
+            // An error of another shape contradicts it, in any order. A null
+            // one is no error.
+            (
+                true,
+                r#"{"error":"timed out"}"#,
+                r#"{"error":{"code":429}}"#,
+                UNKNOWN,
+            ),
+            (
+                true,
+                r#"{"error":{"code":429}}"#,
+                r#"{"error":"timed out"}"#,
+                UNKNOWN,
+            ),
+            (
+                true,
+                r#"{"error":null}"#,
                 r#"{"error":{"code":429}}"#,
                 RATE_LIMITED,
             ),

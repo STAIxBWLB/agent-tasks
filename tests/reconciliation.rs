@@ -4159,6 +4159,62 @@ fn gws_error_beside_an_id_stays_unknown() {
     }
 }
 
+// An error that is not an object contradicts exit 0 as well, beside an ID or
+// on a delete, which needs no ID. A null error is no error.
+#[cfg(unix)]
+#[test]
+fn gws_error_of_another_shape_contradicts_success() {
+    use gws_stub::*;
+    const EXITED: &str = "provider_outcome_unknown: gws reported an error and exited with status 0";
+    let result = r#"{"id":"evt-1"}"#;
+    let text = r#"{"error":"backend timed out"}"#;
+    let null = r#"{"error":null}"#;
+    for (delete, say, tell, held) in [
+        (false, result, text, true),
+        (false, r#"{"id":"evt-1","error":"partial"}"#, "", true),
+        (false, result, r#"{"error":["x"]}"#, true),
+        (false, result, null, false),
+        (true, text, "", true),
+        (true, "", text, true),
+        (true, "", null, false),
+    ] {
+        let at = format!("delete {delete}, {say}, {tell}");
+        let stub = Stub::new();
+        let tmp = live(&json!({"notes":{(ONE):TIMED}}), &stub);
+        let root = tmp.path();
+        ok(root, PUBLISH);
+        if delete {
+            ok(root, DRAIN);
+            let note = fs::read_to_string(root.join(ONE)).unwrap();
+            let cancelled = note.replace("title: Initial", "title: Initial\nstatus: cancelled");
+            put(root, ONE, &cancelled);
+            ok(root, PUBLISH);
+        }
+        let record = pending_for(root, ONE);
+        assert_eq!(record["op"] == "calendarDelete", delete, "{at}");
+        let id = record["id"].as_str().unwrap().to_owned();
+        fs::write(stub.dir.path().join("say"), say).unwrap();
+        fs::write(stub.dir.path().join("tell"), tell).unwrap();
+        stub.mode("tell");
+        let report = run(root, DRAIN);
+        if !held {
+            assert_eq!(report["synced"], json!([id]), "{at}: {report}");
+            continue;
+        }
+        let reason = report["held"][&id].as_str().unwrap();
+        assert!(reason.starts_with(EXITED), "{at}: {report}");
+        assert_eq!(
+            get(root, &record_path(&id))["status"],
+            "authBlocked",
+            "{at}"
+        );
+        assert!(
+            !root.join(RECEIPTS).exists() || get(root, RECEIPTS)["receipts"][&id].is_null(),
+            "{at}"
+        );
+    }
+}
+
 // Every result the client printed has to name the same item.
 #[cfg(unix)]
 #[test]
@@ -4561,6 +4617,32 @@ mod gws_recovery {
                     let error = refused(&root, remote, &at);
                     assert!(error.contains("2 notes carry"), "{at}: {error}");
 
+                    // A note that cannot be read may carry the same link, so
+                    // nothing is confirmed until it can, even beside one
+                    // readable match.
+                    let raw = fs::read(root.join(TWO)).unwrap();
+                    let plain = String::from_utf8(raw.clone()).unwrap();
+                    let merged = plain.replacen("---\n", "---\n<<: {owner: me}\n", 1);
+                    let binary = [raw.as_slice(), b"\xff\n"].concat();
+                    for (path, damaged) in [
+                        (ONE, binary.as_slice()),
+                        (TWO, binary.as_slice()),
+                        (TWO, merged.as_bytes()),
+                    ] {
+                        fs::remove_file(root.join(TWO)).unwrap();
+                        fs::write(root.join(path), damaged).unwrap();
+                        let error = refused(&root, remote, &at);
+                        assert!(
+                            error.contains(&format!("{path:?}"))
+                                && error.contains("run the same google confirm again"),
+                            "{at}: {error}"
+                        );
+                        fs::write(root.join(ONE), &raw).unwrap();
+                        fs::write(root.join(TWO), "---\ntitle: Other\n---\n").unwrap();
+                    }
+                    confirm(&root, &id, remote).unwrap_or_else(|e| panic!("{at}: {e}"));
+                    run(&root, &["google drain".into()], 0, &at);
+
                     // The effect still counts after the note has changed.
                     let (_outer, root) = stuck(status, marker);
                     let note = fs::read_to_string(root.join(ONE)).unwrap();
@@ -4623,6 +4705,75 @@ mod gws_recovery {
             }
             clear(&root);
             run(&root, &steps(status), 1, &at);
+        }
+    }
+
+    // A target that was not found is checked by what the record does. The
+    // steps printed for each kind release it once the target is back.
+    #[test]
+    fn a_target_not_found_prints_the_checks_of_its_operation() {
+        const NOTE_ID: &str = "the note still carries that ID";
+        const NO_ITEM: &str = "the googleTaskId";
+        for op in [
+            "calendar insert",
+            "calendar patch",
+            "calendar delete",
+            "task insert",
+            "task patch",
+            "task complete",
+            "task reopen",
+            "task delete",
+        ] {
+            let stub = Stub::new();
+            let (tmp, id) = pending(op, &stub);
+            let root = tmp.path();
+            let file = record_path(&id);
+            stub.mode("gone");
+            let report = run(root, DRAIN);
+            let sent = stub.calls().len();
+            let text = refusal(root, &["google", "retry", "--", &id]);
+            for text in [report["held"][&id].as_str().unwrap(), &text] {
+                assert!(text.contains("so nothing was applied"), "{op}: {text}");
+                let place = if op.starts_with("calendar") {
+                    "check the calendar"
+                } else {
+                    "check the list"
+                };
+                assert!(text.contains(place), "{op}: {text}");
+                let (insert, delete) = (op.ends_with("insert"), op.ends_with("delete"));
+                assert_eq!(text.contains(NO_ITEM), !insert, "{op}: {text}");
+                assert_eq!(text.contains(NOTE_ID), !insert && !delete, "{op}: {text}");
+                assert_eq!(text.contains("The note needs no check"), delete, "{op}");
+                assert_eq!(text.contains("reconcile the note by hand"), !delete, "{op}");
+                assert_eq!(
+                    text.contains("no command settles the record yet, so keep it held"),
+                    delete,
+                    "{op}: {text}"
+                );
+            }
+            // Nothing settles it while the target is gone.
+            let before = snapshot(root);
+            confirm(root, &id, ODD).expect_err(op);
+            assert_eq!(snapshot(root), before, "{op}");
+
+            let mut record = get(root, &file);
+            record.as_object_mut().unwrap().remove("lastError");
+            save(root, &file, &record);
+            stub.mode("ok");
+            let end = if id.starts_with('-') { "-- " } else { "" };
+            let steps = [format!("google retry {end}{id}"), "google drain".to_owned()];
+            assert!(
+                text.contains(&format!(
+                    "clear lastError and run {}",
+                    steps.join(", then ")
+                )),
+                "{op}: {text}"
+            );
+            for step in steps {
+                shell(root, &format!("atask --workspace . {step}"), "").unwrap();
+            }
+            assert_eq!(get(root, &file)["status"], "synced", "{op}");
+            assert_eq!(stub.calls().len(), sent + 1, "{op}");
         }
     }
 
@@ -4943,6 +5094,62 @@ fn actions_for(plan: &Value, id: &str) -> Vec<String> {
         .filter(|a| a["eventId"] == id)
         .map(|a| a["action"].as_str().unwrap().to_owned())
         .collect()
+}
+
+// The receipt of a confirmed insert names the provider's own event. A note
+// that carries that ID, moved or not the original, waits for the drain that
+// settles the receipt and is not adopted before it.
+#[cfg(unix)]
+#[test]
+fn gws_receipt_id_is_reserved_until_its_insert_settles() {
+    use gws_stub::*;
+    for moved in [true, false] {
+        let stub = Stub::new();
+        let tmp = live(&json!({"notes":{(ONE):TIMED}}), &stub);
+        let root = tmp.path();
+        ok(root, PUBLISH);
+        let id = pending_for(root, ONE)["id"].as_str().unwrap().to_owned();
+        stub.mode("slow");
+        run(root, DRAIN);
+        stub.mode("ok");
+        let intent = ok(root, STATUS)[0]["intent"].as_str().unwrap().to_owned();
+        let args = [
+            "google",
+            "confirm",
+            &id,
+            "--intent",
+            &intent,
+            "--remote-id",
+            "evt-found",
+        ];
+        ok(root, &args);
+        if moved {
+            fs::remove_file(root.join(ONE)).unwrap();
+        }
+        put(root, MOVED, &linked(TIMED, "evt-found"));
+
+        let before = snapshot(root);
+        let plan = ok(root, PREVIEW);
+        assert_eq!(
+            actions_for(&plan, "evt-found"),
+            ["pending"],
+            "moved {moved}: {plan}"
+        );
+        ok(root, PUBLISH);
+        assert_eq!(snapshot(root), before, "moved {moved}");
+        if !moved {
+            // The original is still there, so the other note has to give the
+            // link back before the receipt can settle.
+            assert!(run(root, DRAIN)["held"][&id].is_string());
+            put(root, MOVED, "---\ntitle: Other\n---\n");
+        }
+        assert_eq!(ok(root, DRAIN)["synced"], json!([id]), "moved {moved}");
+        assert_eq!(stub.calls().len(), 1, "moved {moved}");
+        let plan = ok(root, PREVIEW);
+        for key in ["inserts", "deletes", "patches", "pending"] {
+            assert_eq!(plan["counts"][key], 0, "moved {moved}: {plan}");
+        }
+    }
 }
 
 #[test]
