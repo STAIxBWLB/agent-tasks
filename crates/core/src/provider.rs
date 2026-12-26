@@ -116,8 +116,11 @@ const CALENDAR_SCOPE_DENIED: &str = "provider_permission_denied: the gws login m
 /// Tasks write scope or the list is not the account's own.
 const TASKS_PERMISSION_DENIED: &str = "provider_permission_denied: the signed-in account may not change this task list. Sign in to gws again with the same account granting the Google Tasks scope (https://www.googleapis.com/auth/tasks), and check googleTaskListId names one of the account's own lists";
 /// Not recognized on purpose: replaying cannot fix a missing remote object,
-/// so the record stays held for a person instead of retrying.
-pub(crate) const NOT_FOUND: &str = "provider_rejected_not_found: the remote object or list does not exist. Inspect it with google status and reconcile the note";
+/// so the record stays held for a person instead of retrying. v0.2.0 saved
+/// "...: the remote object or list does not exist. ..." for loose text too,
+/// even beside a result ID. This text must differ, so that such a record keeps
+/// the hold that asks to verify the effect first.
+pub(crate) const NOT_FOUND: &str = "provider_rejected_not_found: Google reported that the item or its calendar or list does not exist. Nothing was applied. Inspect it with google status and reconcile the note";
 
 pub(crate) struct Gws {
     bin: PathBuf,

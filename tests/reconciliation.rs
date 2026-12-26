@@ -4777,6 +4777,67 @@ mod gws_recovery {
         }
     }
 
+    // v0.2.0 saved this text for loose output too, even beside the ID of an
+    // insert that landed, so it proves nothing about the effect.
+    #[test]
+    fn a_not_found_saved_by_an_older_version_is_verified_first() {
+        for op in [
+            "calendar insert",
+            "calendar patch",
+            "calendar delete",
+            "task insert",
+            "task patch",
+            "task complete",
+            "task reopen",
+            "task delete",
+        ] {
+            let stub = Stub::new();
+            let (tmp, id) = pending(op, &stub);
+            let root = tmp.path();
+            let file = record_path(&id);
+            let mut record = get(root, &file);
+            record["status"] = json!("retryNeeded");
+            record["attempts"] = json!(1);
+            record["lastError"] = json!(
+                "provider_rejected_not_found: the remote object or list does not exist. Inspect it with google status and reconcile the note"
+            );
+            save(root, &file, &record);
+            let sent = stub.calls().len();
+            let report = ok(root, DRAIN);
+            let before = snapshot(root);
+            let text = refusal(root, &["google", "retry", "--", &id]);
+            assert_eq!(snapshot(root), before, "{op}");
+            for text in [report["held"][&id].as_str().unwrap(), &text] {
+                assert!(
+                    text.contains("Verify nothing was applied for this record")
+                        && text.contains("If you cannot verify that, keep the record held")
+                        && !text.contains("so nothing was applied"),
+                    "{op}: {text}"
+                );
+            }
+            assert_eq!(get(root, &file)["lastError"], record["lastError"], "{op}");
+            assert_eq!(stub.calls().len(), sent, "{op}");
+
+            // Once a person has verified that, the printed steps send it once.
+            record.as_object_mut().unwrap().remove("lastError");
+            save(root, &file, &record);
+            let end = if id.starts_with('-') { "-- " } else { "" };
+            let steps = [format!("google retry {end}{id}"), "google drain".to_owned()];
+            assert!(
+                text.contains(&format!(
+                    "clear lastError and run {}",
+                    steps.join(", then ")
+                )),
+                "{op}: {text}"
+            );
+            for step in steps {
+                shell(root, &format!("atask --workspace . {step}"), "").unwrap();
+            }
+            assert_eq!(get(root, &file)["status"], "synced", "{op}");
+            assert_eq!(stub.calls().len(), sent + 1, "{op}");
+        }
+    }
+
     // A delete whose event lost its ledger entry has no proof of ownership.
     // Restoring the entry, as Q1 says, makes the same confirmation work.
     #[test]
