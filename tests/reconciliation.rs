@@ -3672,6 +3672,29 @@ fn gws_failures_map_to_recognized_states_without_leaking_output() {
             assert_eq!(ok(root, DRAIN)["synced"], json!([]), "{mode}");
             assert_eq!(stub.calls().len(), 1, "{mode}");
         }
+        // No remedy may send the rest of the queue with another login.
+        let cause = record["lastError"].as_str().unwrap();
+        assert!(!cause.contains("sign in to gws with"), "{mode}: {cause}");
+        if mode == "auth" {
+            assert!(cause.contains("with the same account"), "{cause}");
+        }
+        // A target that was not found is a known cause with its own steps,
+        // which release the record once the target is back.
+        if mode == "gone" {
+            let text = refusal(root, &["google", "retry", &id]);
+            assert!(
+                text.contains("Once the target can be found again, check that its original note")
+                    && text.contains("If it is gone for good, keep the record held")
+                    && !text.contains("unrecognized lastError"),
+                "{text}"
+            );
+            let mut record = record.clone();
+            record.as_object_mut().unwrap().remove("lastError");
+            save(root, &record_path(&id), &record);
+            ok(root, &["google", "retry", &id]);
+            assert_eq!(ok(root, DRAIN)["synced"], json!([id]));
+            assert_eq!(stub.calls().len(), 2);
+        }
         // A refusal for missing permission was sent but applied nothing. Its
         // printed steps release it once access is back.
         if error.starts_with("provider_permission_denied:") {

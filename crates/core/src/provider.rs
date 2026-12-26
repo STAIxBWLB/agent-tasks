@@ -79,8 +79,9 @@ pub(crate) const RATE_LIMITED: &str =
 const API_DISABLED: &str = retryable!(
     "provider API disabled. Nothing was applied. Enable the Google Calendar or Tasks API for the gws project and wait a few minutes"
 );
-const SIGN_IN: &str =
-    retryable!("provider login expired. Nothing was applied. Sign in to gws again");
+const SIGN_IN: &str = retryable!(
+    "provider login expired. Nothing was applied. Sign in to gws again with the same account"
+);
 const NOT_STARTED: &str =
     retryable!("gws could not be started. Nothing was applied. Check task_management.gws_binary");
 
@@ -105,16 +106,18 @@ pub(crate) fn permission_denied(error: &str) -> bool {
 /// starts by checking for it. The marker saved before a call says so too.
 pub(crate) const STRAY: &str = "a client may still be running";
 const UNKNOWN: &str = "provider_outcome_unknown:";
-/// Not recognized on purpose: retrying cannot fix a missing permission.
-const PERMISSION_DENIED: &str = "provider_permission_denied: the signed-in account may not change this event or calendar. Ask the calendar owner for edit access (\"Make changes to events\"), or for an event you do not organize, sign in to gws with the organizer's account";
+/// Not recognized on purpose: retrying cannot fix a missing permission. No
+/// advice here may switch accounts: a drain sends the whole queue with the
+/// current login, and `primary` and `@default` would then name other places.
+const PERMISSION_DENIED: &str = "provider_permission_denied: the signed-in account may not change this event or calendar. Ask the calendar owner for edit access (\"Make changes to events\"), or for an event you do not organize, ask its organizer to allow the change or to make it. Do not switch gws to another account, since google drain sends every queued record with that login";
 /// The login itself lacks the Calendar write scope, whoever owns the event.
-const CALENDAR_SCOPE_DENIED: &str = "provider_permission_denied: the gws login may not write to Google Calendar. Sign in to gws again granting the Google Calendar scope (https://www.googleapis.com/auth/calendar), and check the account may edit this calendar";
+const CALENDAR_SCOPE_DENIED: &str = "provider_permission_denied: the gws login may not write to Google Calendar. Sign in to gws again with the same account granting the Google Calendar scope (https://www.googleapis.com/auth/calendar), and check the account may edit this calendar";
 /// Tasks has no shared owner to ask: a denial means the gws login lacks the
 /// Tasks write scope or the list is not the account's own.
-const TASKS_PERMISSION_DENIED: &str = "provider_permission_denied: the signed-in account may not change this task list. Sign in to gws again granting the Google Tasks scope (https://www.googleapis.com/auth/tasks), and check googleTaskListId names one of the account's own lists";
+const TASKS_PERMISSION_DENIED: &str = "provider_permission_denied: the signed-in account may not change this task list. Sign in to gws again with the same account granting the Google Tasks scope (https://www.googleapis.com/auth/tasks), and check googleTaskListId names one of the account's own lists";
 /// Not recognized on purpose: replaying cannot fix a missing remote object,
 /// so the record stays held for a person instead of retrying.
-const NOT_FOUND: &str = "provider_rejected_not_found: the remote object or list does not exist. Inspect it with google status and reconcile the note";
+pub(crate) const NOT_FOUND: &str = "provider_rejected_not_found: the remote object or list does not exist. Inspect it with google status and reconcile the note";
 
 pub(crate) struct Gws {
     bin: PathBuf,
@@ -350,9 +353,7 @@ fn finished(child: &mut std::process::Child, deadline: Instant) -> Option<ExitSt
 fn outlived(child: &std::process::Child, #[cfg(windows)] job: &Option<job::Job>) -> bool {
     #[cfg(unix)]
     {
-        // SAFETY: signal 0 only checks the group this call created.
-        let found = unsafe { libc::kill(-(child.id() as libc::pid_t), 0) } == 0;
-        found || std::io::Error::last_os_error().raw_os_error() != Some(libc::ESRCH)
+        !group_gone(child)
     }
     #[cfg(windows)]
     {
@@ -365,6 +366,15 @@ fn outlived(child: &std::process::Child, #[cfg(windows)] job: &Option<job::Job>)
     }
 }
 
+/// Whether the call's process group has no member left. Any answer but "no
+/// such group" counts as a member, such as one atask may not signal.
+#[cfg(unix)]
+fn group_gone(child: &std::process::Child) -> bool {
+    // SAFETY: signal 0 only checks the group this call created.
+    let found = unsafe { libc::kill(-(child.id() as libc::pid_t), 0) } == 0;
+    !found && std::io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH)
+}
+
 /// Stop the client and everything it started, and report whether that is
 /// confirmed. Unix signals the process group created at spawn, Windows
 /// terminates the job object, and both check that no process is left in it.
@@ -373,13 +383,11 @@ fn kill_tree(child: &mut std::process::Child, #[cfg(windows)] job: &Option<job::
     let stopped = {
         let group = -(child.id() as libc::pid_t);
         // SAFETY: plain signal delivery to the group this call created.
-        let signal = |number| unsafe { libc::kill(group, number) } == 0;
-        let sent = signal(libc::SIGKILL)
+        let sent = unsafe { libc::kill(group, libc::SIGKILL) } == 0
             || std::io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH);
         let _ = child.kill();
         let reaped = reap(child);
-        // Signal 0 to the group fails once no member is left.
-        let gone = within_two_seconds(|| (!signal(0)).then_some(()));
+        let gone = within_two_seconds(|| group_gone(child).then_some(()));
         sent && reaped && gone.is_some()
     };
     #[cfg(windows)]
@@ -703,7 +711,11 @@ fn exits_with(status: i32, rejection: &str) -> bool {
 /// The lastError one structured error stands for, or None when it does not
 /// say that the request was refused, or gives reasons with different remedies.
 fn rejection(error: &Value, calendar: bool) -> Option<&'static str> {
-    let nested = error["errors"].as_array().into_iter().flatten();
+    // Older errors list reasons in `errors`, newer ones in `details`.
+    let nested = ["errors", "details"]
+        .into_iter()
+        .filter_map(|key| error[key].as_array())
+        .flatten();
     let reasons: Vec<&str> = std::iter::once(error)
         .chain(nested)
         .filter_map(|e| e["reason"].as_str())
@@ -717,9 +729,10 @@ fn rejection(error: &Value, calendar: bool) -> Option<&'static str> {
                 "rateLimitExceeded"
                 | "userRateLimitExceeded"
                 | "quotaExceeded"
-                | "dailyLimitExceeded" => RATE_LIMITED,
+                | "dailyLimitExceeded"
+                | "RATE_LIMIT_EXCEEDED" => RATE_LIMITED,
                 // A disabled API is a 403 that signing in cannot fix.
-                "accessNotConfigured" => API_DISABLED,
+                "accessNotConfigured" | "SERVICE_DISABLED" => API_DISABLED,
                 _ if !calendar => TASKS_PERMISSION_DENIED,
                 "insufficientPermissions" | "ACCESS_TOKEN_SCOPE_INSUFFICIENT" => {
                     CALENDAR_SCOPE_DENIED
@@ -958,22 +971,70 @@ mod tests {
         assert!(!dir.path().join("late").exists());
     }
 
-    // Stopped means that the job is already empty, not only told to end.
+    /// The ping the launcher started, found by its parent rather than by the
+    /// job, as a handle that keeps naming it after it ended.
+    #[cfg(windows)]
+    fn ping_of(launcher: u32) -> Option<std::os::windows::io::OwnedHandle> {
+        use std::os::windows::io::FromRawHandle;
+        use windows_sys::Win32::System::{
+            Diagnostics::ToolHelp::{
+                CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW,
+                TH32CS_SNAPPROCESS,
+            },
+            Threading::{OpenProcess, PROCESS_SYNCHRONIZE},
+        };
+        let owned = |handle| {
+            // SAFETY: called only with a valid handle nothing else owns.
+            unsafe { std::os::windows::io::OwnedHandle::from_raw_handle(handle) }
+        };
+        // SAFETY: PROCESSENTRY32W is sized as the API requires, and both
+        // handles are checked before they are owned.
+        unsafe {
+            let snapshot = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+            assert!(!snapshot.is_null() && snapshot as isize != -1);
+            let _close = owned(snapshot);
+            let mut entry: PROCESSENTRY32W = std::mem::zeroed();
+            entry.dwSize = std::mem::size_of::<PROCESSENTRY32W>() as u32;
+            let mut more = Process32FirstW(snapshot, &mut entry) != 0;
+            while more {
+                let name = String::from_utf16_lossy(&entry.szExeFile).to_lowercase();
+                if entry.th32ParentProcessID == launcher && name.starts_with("ping.exe") {
+                    let handle = OpenProcess(PROCESS_SYNCHRONIZE, 0, entry.th32ProcessID);
+                    return (!handle.is_null()).then(|| owned(handle));
+                }
+                more = Process32NextW(snapshot, &mut entry) != 0;
+            }
+        }
+        None
+    }
+
+    // Stopped means that a process the launcher started has ended, not only
+    // that it was told to. The launch follows the same steps as a call.
     #[cfg(windows)]
     #[test]
     fn windows_job_is_empty_once_it_is_reported_stopped() {
+        use std::os::windows::{io::AsRawHandle, process::CommandExt};
+        use windows_sys::Win32::System::Threading::{CREATE_SUSPENDED, WaitForSingleObject};
         for _ in 0..10 {
             let mut child = Command::new("cmd")
                 .args(["/c", "ping -n 30 127.0.0.1 >nul"])
                 .stdin(Stdio::null())
+                .creation_flags(CREATE_SUSPENDED)
                 .spawn()
                 .unwrap();
             let job = job::Job::attach(&child);
-            assert!(job.is_some());
-            // Give the launcher time to start its own child in the job.
-            thread::sleep(Duration::from_millis(100));
+            assert!(job.is_some() && job::resume(&child));
+            let ping = within_two_seconds(|| ping_of(child.id())).expect("ping did not start");
+            assert!(!job.as_ref().unwrap().empty_but(child.id()));
             assert!(kill_tree(&mut child, &job));
-            assert!(job.unwrap().empty_but(child.id()));
+            assert!(job.as_ref().unwrap().empty_but(child.id()));
+            // Left alone, it would run for 30s. The job is still open here,
+            // so closing it is not what ended ping.
+            // SAFETY: the handle is open until the end of this block.
+            assert_eq!(
+                unsafe { WaitForSingleObject(ping.as_raw_handle(), 1000) },
+                0
+            );
         }
     }
 
@@ -1101,6 +1162,25 @@ mod tests {
                 "",
                 r#"{"error":{"code":403,"errors":[{"reason":"forbiddenForNonOrganizer"},{"reason":"insufficientPermissions"}]}}"#,
                 UNKNOWN,
+            ),
+            // Google's ErrorInfo in `details` counts like any other reason.
+            (
+                true,
+                "",
+                r#"{"error":{"code":403,"errors":[{"reason":"rateLimitExceeded"}],"details":[{"reason":"SERVICE_DISABLED"}]}}"#,
+                UNKNOWN,
+            ),
+            (
+                true,
+                "",
+                r#"{"error":{"code":403,"errors":[{"reason":"rateLimitExceeded"}],"details":[{"reason":"RATE_LIMIT_EXCEEDED"}]}}"#,
+                RATE_LIMITED,
+            ),
+            (
+                true,
+                "",
+                r#"{"error":{"code":403,"errors":[{"reason":"accessNotConfigured"}],"details":[{"reason":"SERVICE_DISABLED"},{"links":[]}]}}"#,
+                API_DISABLED,
             ),
             // Loose text never releases a record, alone or beside an error.
             (true, "rateLimitExceeded", "", UNKNOWN),

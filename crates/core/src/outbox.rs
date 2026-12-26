@@ -349,6 +349,11 @@ impl Record {
                     "the provider refused the request of record {id}, so nothing was applied. Restore the access that lastError in google status names, then {link}clear lastError and run {next}"
                 );
             }
+            if error == crate::provider::NOT_FOUND {
+                bail!(
+                    "the provider did not find the item or the calendar or list of record {id}, so nothing was applied. Sending the record again fails the same way until its target can be found. In google status check the calendar or list and the googleTaskId, that the gws login can open them, and that the note still carries that ID. Once the target can be found again, {link}clear lastError and run {next}. If it is gone for good, keep the record held and reconcile the note by hand"
+                );
+            }
             bail!(
                 "record {id} has an unrecognized lastError and an uncertain outcome. Inspect it with google status. Verify nothing was applied for this record, then {link}clear lastError and run {next}. If you cannot verify that, keep the record held"
             );
