@@ -650,8 +650,7 @@ fn scan(out: &[u8]) -> (Vec<Value>, bool) {
 /// the rest of `{name}` in a warning. No result or error looks like that.
 fn placeholder(rest: &[u8]) -> bool {
     let word = |b: &u8| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_');
-    let end = rest.iter().position(|b| !word(b)).unwrap_or(rest.len());
-    end > 0 && rest[end..].starts_with(b"}")
+    rest.iter().find(|b| !word(b)) == Some(&b'}')
 }
 
 /// An error of any shape in either stream contradicts a successful exit.
