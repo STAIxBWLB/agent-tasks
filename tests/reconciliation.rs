@@ -5894,21 +5894,26 @@ mod gws_recovery {
         let mut changed = queued.clone();
         changed["googleTaskListId"] = json!("other");
         save(root, &record_path("m"), &changed);
+        save(root, &record_path("new"), &insert_record(true, "new", TWO));
         let mut lost = insert_record(true, "lost", ONE);
         lost["status"] = json!("syncing");
-        lost["lastError"] = json!("provider_outcome_unknown: no result was recorded");
-        save(root, &record_path("lost"), &lost);
-        save(root, &record_path("new"), &insert_record(true, "new", TWO));
-        let plan = run(root, PREVIEW);
-        let report = viewed_drain(root, &[]);
-        for (id, own) in [
-            ("lost", "google confirm --intent"),
-            ("new", "insert lost remains unresolved"),
+        for (error, steps) in [
+            (
+                "provider_outcome_unknown: no result was recorded",
+                "google confirm --intent",
+            ),
+            ("odd", "clear lastError and run google retry lost"),
         ] {
-            let why = report["held"][id].as_str().unwrap();
-            assert!(why.starts_with("record m no longer matches"), "{why}");
-            assert_eq!(why.matches(own).count(), 1, "{why}");
-            assert_eq!(plan["held"][id], report["held"][id]);
+            lost["lastError"] = json!(error);
+            save(root, &record_path("lost"), &lost);
+            let plan = run(root, PREVIEW);
+            let report = viewed_drain(root, &[]);
+            for (id, own) in [("lost", steps), ("new", "insert lost remains unresolved")] {
+                let why = report["held"][id].as_str().unwrap();
+                assert!(why.starts_with("record m no longer matches"), "{why}");
+                assert_eq!(why.matches(own).count(), 1, "{why}");
+                assert_eq!(plan["held"][id], report["held"][id]);
+            }
         }
         assert_eq!(stub.calls().len(), 1);
     }
