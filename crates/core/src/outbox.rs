@@ -760,7 +760,7 @@ impl Workspace {
             let quoted = ['"', '\'']
                 .iter()
                 .any(|q| v.starts_with(*q) && v.ends_with(*q));
-            !quoted && v.bytes().any(|b| b.is_ascii_alphanumeric())
+            !quoted && v.trim() == v && v.bytes().any(|b| b.is_ascii_alphanumeric())
         };
         let saved = r["googleTaskId"].as_str().unwrap();
         ensure!(

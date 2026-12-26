@@ -162,23 +162,20 @@ impl Gws {
         let outcome = self.run(&args(record));
         let called = match outcome {
             Run::Spawn => blocked(NOT_STARTED.into()),
-            Run::Timeout { stopped, streams } => {
-                let cause = format!("gws did not finish within {}s", self.timeout.as_secs());
-                // The client succeeded and named the item, but a process it
-                // left behind kept a pipe open. That ID proves the effect; a
-                // bare success does not, since the call may have still been
-                // running in the process that was stopped.
-                match named_id(&streams, &existing) {
-                    Ok(Some(id)) => Called::Done(id),
-                    _ if stopped => unknown(format!(
-                        "{cause} and it and its child processes were stopped"
-                    )),
-                    _ => unknown(format!(
+            Run::Cut { exited, stopped } => {
+                let cause = if exited {
+                    "gws exited while a process it started was still running".into()
+                } else {
+                    format!("gws did not finish within {}s", self.timeout.as_secs())
+                };
+                unknown(if stopped {
+                    format!("{cause}, so every process of the call was stopped")
+                } else {
+                    format!(
                         "{cause} and stopping its child processes could not be confirmed, so {STRAY}. Check for gws or node processes before any recovery"
-                    )),
-                }
+                    )
+                })
             }
-            // The timeout path drops the output of these two, so both agree.
             Run::Exit { streams: None, .. } => unknown(format!(
                 "gws printed more than {} MiB or its output could not be read to the end, so its result was not used",
                 OUTPUT_LIMIT >> 20
@@ -265,55 +262,63 @@ impl Gws {
         let status = loop {
             match child.try_wait() {
                 Ok(Some(status)) => break Some(status),
-                Ok(None) if Instant::now() < deadline => thread::sleep(Duration::from_millis(20)),
+                Ok(None) if Instant::now() < deadline => {
+                    let left = deadline.saturating_duration_since(Instant::now());
+                    thread::sleep(left.min(Duration::from_millis(20)));
+                }
                 _ => break None,
             }
         };
-        // A killed client can leave grandchildren holding the pipes. Do not
-        // wait for them: the timeout bounds the whole call.
-        let Some(status) = status else {
-            return Run::Timeout {
-                stopped: kill_tree(
-                    &mut child,
-                    #[cfg(windows)]
-                    &job,
-                ),
-                streams: Default::default(),
-            };
-        };
-        // A descendant can keep a pipe open after gws exits. It is stopped at
-        // the same deadline, so nothing it does later counts. What was
-        // already written is then read to the end, for a bounded time.
-        let mut stopped = None;
-        let mut until = deadline;
-        while readers.iter().flatten().any(|r| !r.is_finished()) {
-            if Instant::now() < until {
-                thread::sleep(Duration::from_millis(20));
-            } else if stopped.is_none() {
-                stopped = Some(kill_tree(
-                    &mut child,
-                    #[cfg(windows)]
-                    &job,
-                ));
-                until = Instant::now() + Duration::from_millis(500);
-            } else {
-                break;
-            }
+        // The call is over once the client exits. Whatever it left running may
+        // still apply the change or fail to, so it is stopped at once and
+        // nothing that was printed settles the call.
+        let exited = status.is_some();
+        if !exited
+            || outlived(
+                &child,
+                #[cfg(windows)]
+                &job,
+            )
+        {
+            let stopped = kill_tree(
+                &mut child,
+                #[cfg(windows)]
+                &job,
+            );
+            return Run::Cut { exited, stopped };
+        }
+        // Nothing of the call is left to write, so the pipes only have to be
+        // emptied. The wait is bounded in case a process that left the group
+        // still holds one.
+        let until = Instant::now() + Duration::from_millis(500);
+        while readers.iter().flatten().any(|r| !r.is_finished()) && Instant::now() < until {
+            thread::sleep(Duration::from_millis(10));
         }
         let [out, err] = readers.map(|r| r.map_or(Some(Vec::new()), whole));
-        let streams = out.zip(err).map(<[_; 2]>::from);
-        match stopped {
-            Some(stopped) => Run::Timeout {
-                stopped,
-                streams: streams
-                    .filter(|streams| status.success() && !printed_error(streams))
-                    .unwrap_or_default(),
-            },
-            None => Run::Exit {
-                code: status.code(),
-                streams,
-            },
+        Run::Exit {
+            code: status.and_then(|s| s.code()),
+            streams: out.zip(err).map(<[_; 2]>::from),
         }
+    }
+}
+
+/// Whether a process the client started is still running after the client
+/// exited and was reaped. When that cannot be told, it counts as running.
+fn outlived(child: &std::process::Child, #[cfg(windows)] job: &Option<job::Job>) -> bool {
+    #[cfg(unix)]
+    {
+        // SAFETY: signal 0 only checks the group this call created.
+        let found = unsafe { libc::kill(-(child.id() as libc::pid_t), 0) } == 0;
+        found || std::io::Error::last_os_error().raw_os_error() != Some(libc::ESRCH)
+    }
+    #[cfg(windows)]
+    {
+        !job.as_ref().is_some_and(|job| job.empty_but(child.id()))
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = child;
+        true
     }
 }
 
@@ -383,8 +388,9 @@ mod job {
         },
         System::JobObjects::{
             AssignProcessToJobObject, CreateJobObjectW, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
-            JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JobObjectExtendedLimitInformation,
-            SetInformationJobObject, TerminateJobObject,
+            JOBOBJECT_BASIC_PROCESS_ID_LIST, JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
+            JobObjectBasicProcessIdList, JobObjectExtendedLimitInformation,
+            QueryInformationJobObject, SetInformationJobObject, TerminateJobObject,
         },
         System::Threading::{OpenThread, ResumeThread, THREAD_SUSPEND_RESUME},
     };
@@ -424,8 +430,7 @@ mod job {
     pub(super) struct Job(HANDLE);
 
     impl Job {
-        /// None when the job cannot be set up; the timeout then reports the
-        /// cleanup as unconfirmed.
+        /// None when the job cannot be set up; the client is then not started.
         pub(super) fn attach(child: &std::process::Child) -> Option<Self> {
             // SAFETY: plain Win32 calls on handles this function owns or
             // borrows from a live Child; the job handle is closed on drop.
@@ -448,6 +453,27 @@ mod job {
             }
         }
 
+        /// Whether the job holds no process but the exited launcher, which
+        /// may still be listed. More than one does not fit and fails the call.
+        pub(super) fn empty_but(&self, launcher: u32) -> bool {
+            // SAFETY: the buffer is a live, writable struct of the given size
+            // and self.0 is a valid job handle until drop.
+            unsafe {
+                let mut list: JOBOBJECT_BASIC_PROCESS_ID_LIST = std::mem::zeroed();
+                let read = QueryInformationJobObject(
+                    self.0,
+                    JobObjectBasicProcessIdList,
+                    (&raw mut list).cast(),
+                    std::mem::size_of::<JOBOBJECT_BASIC_PROCESS_ID_LIST>() as u32,
+                    std::ptr::null_mut(),
+                );
+                read != 0
+                    && (list.NumberOfAssignedProcesses == 0
+                        || list.NumberOfAssignedProcesses == 1
+                            && list.ProcessIdList[0] == launcher as usize)
+            }
+        }
+
         pub(super) fn terminate(&self) -> bool {
             // SAFETY: self.0 is a valid job handle until drop.
             unsafe { TerminateJobObject(self.0, 1) != 0 }
@@ -467,12 +493,11 @@ mod job {
 
 enum Run {
     Spawn,
-    /// `streams` is what a client that exited with success had printed. It is
-    /// empty when the client also printed an error, which contradicts it, or
-    /// when either stream was not read whole.
-    Timeout {
+    /// The call was cut short: the client ran into the timeout, or it exited
+    /// before a process it started. `stopped` is whether all are gone.
+    Cut {
+        exited: bool,
         stopped: bool,
-        streams: Streams,
     },
     Exit {
         code: Option<i32>,
@@ -609,35 +634,28 @@ fn rejection(error: &Value, calendar: bool) -> Option<&'static str> {
     Some(match error["code"].as_u64()? {
         429 => RATE_LIMITED,
         403 => {
-            let kind = |reason: &&str| match *reason {
+            // Any other 403 is a permission the login or the account lacks.
+            let remedy = |reason: &str| match reason {
                 "rateLimitExceeded"
                 | "userRateLimitExceeded"
                 | "quotaExceeded"
-                | "dailyLimitExceeded" => Some(RATE_LIMITED),
+                | "dailyLimitExceeded" => RATE_LIMITED,
                 // A disabled API is a 403 that signing in cannot fix.
-                "accessNotConfigured" => Some(API_DISABLED),
-                _ => None,
-            };
-            let first = reasons.first().and_then(kind);
-            if reasons.iter().any(|r| kind(r) != first) {
-                return None;
-            }
-            let scope = |r: &&str| {
-                matches!(
-                    *r,
-                    "insufficientPermissions" | "ACCESS_TOKEN_SCOPE_INSUFFICIENT"
-                )
-            };
-            // Any other 403 is a permission the login or the account lacks.
-            match first {
-                Some(text) => text,
-                None if !calendar => TASKS_PERMISSION_DENIED,
-                None if reasons.iter().any(scope)
-                    || message.contains("insufficient authentication scopes") =>
-                {
+                "accessNotConfigured" => API_DISABLED,
+                _ if !calendar => TASKS_PERMISSION_DENIED,
+                "insufficientPermissions" | "ACCESS_TOKEN_SCOPE_INSUFFICIENT" => {
                     CALENDAR_SCOPE_DENIED
                 }
-                None => PERMISSION_DENIED,
+                _ => PERMISSION_DENIED,
+            };
+            let text = remedy(reasons.first().copied().unwrap_or_default());
+            if reasons.iter().any(|r| remedy(r) != text) {
+                return None;
+            }
+            if text == PERMISSION_DENIED && message.contains("insufficient authentication scopes") {
+                CALENDAR_SCOPE_DENIED
+            } else {
+                text
             }
         }
         401 => SIGN_IN,
@@ -786,8 +804,37 @@ pub(crate) fn args(r: &Value) -> Vec<String> {
 mod tests {
     use super::*;
 
-    // The launcher exits at once, as gws.cmd does, and its child keeps the
-    // pipe open. Any failure to suspend, assign or resume ends as Spawn.
+    // A clean exit must not read as a process left behind.
+    #[cfg(windows)]
+    #[test]
+    fn windows_job_is_empty_after_a_clean_exit() {
+        let dir = tempfile::tempdir().unwrap();
+        let bin = dir.path().join("gws.cmd");
+        std::fs::write(
+            &bin,
+            "@echo off\r\ncmd /c exit 0\r\necho {\"id\":\"evt-job\"}\r\n",
+        )
+        .unwrap();
+        let gws = Gws::open(
+            bin.to_str().unwrap(),
+            Some(30),
+            dir.path().join("receipts.json"),
+        )
+        .unwrap();
+        for _ in 0..10 {
+            let Run::Exit {
+                code: Some(0),
+                streams: Some(streams),
+            } = gws.run(&[])
+            else {
+                panic!("a clean exit was not read as one");
+            };
+            assert_eq!(named_id(&streams, ""), Ok(Some("evt-job".into())));
+        }
+    }
+
+    // The launcher exits at once and its child stays behind. Any failure to
+    // suspend, assign or resume ends as Spawn.
     #[cfg(windows)]
     #[test]
     fn windows_job_stops_a_child_that_outlives_the_launcher() {
@@ -805,17 +852,15 @@ mod tests {
         .unwrap();
         let gws = Gws::open(
             bin.to_str().unwrap(),
-            Some(4),
+            Some(30),
             dir.path().join("receipts.json"),
         )
         .unwrap();
         let start = Instant::now();
-        let Run::Timeout { stopped, streams } = gws.run(&[]) else {
-            panic!("the child did not hold the pipe until the timeout");
+        let Run::Cut { exited, stopped } = gws.run(&[]) else {
+            panic!("the child left behind was not noticed");
         };
-        assert!(stopped && start.elapsed() < Duration::from_secs(8));
-        assert_eq!(created_id(&streams[0]).as_deref(), Some("evt-job"));
-        assert!(dir.path().join("started").exists());
+        assert!(exited && stopped && start.elapsed() < Duration::from_secs(8));
         // Left alone, the child would write this about 8s after it started.
         thread::sleep(Duration::from_secs(7));
         assert!(!dir.path().join("late").exists());
@@ -932,6 +977,18 @@ mod tests {
                 false,
                 "",
                 r#"{"error":{"code":403,"errors":[{"reason":"insufficientPermissions"},{"reason":"quotaExceeded"}]}}"#,
+                UNKNOWN,
+            ),
+            (
+                true,
+                "",
+                r#"{"error":{"code":403,"errors":[{"reason":"insufficientPermissions"},{"reason":"forbiddenForNonOrganizer"}]}}"#,
+                UNKNOWN,
+            ),
+            (
+                true,
+                "",
+                r#"{"error":{"code":403,"errors":[{"reason":"forbiddenForNonOrganizer"},{"reason":"insufficientPermissions"}]}}"#,
                 UNKNOWN,
             ),
             // Loose text never releases a record, alone or beside an error.

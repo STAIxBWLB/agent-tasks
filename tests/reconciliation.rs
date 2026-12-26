@@ -3402,15 +3402,13 @@ case "$mode" in
   garbled) printf 'not json {SECRET}\n' ;;
   say) cat "$here/say" ;;
   tell) cat "$here/say"; cat "$here/tell" >&2 ;;
-  telllate) (sleep 5) & cat "$here/say"; cat "$here/tell" >&2 ;;
   flood) cat "$here/say"; head -c 3000000 /dev/zero | tr '\0' ' ' ;;
   behind) sleep 30 >/dev/null & printf '{{"id":"evt-behind"}}\n' ;;
   other) printf '{{"id":"evt-other"}}\n' ;;
-  othersoon) (sleep 0.3) & printf '{{"id":"evt-other"}}\n' ;;
-  torn) (sleep 5) & printf '{{"id":"evt-torn"}}\n'; printf '{{"error":{{"code":500}}}}\n' >&2 ;;
-  lateworker) (sleep 1.2; echo x > "$here/effect"; printf '{{"id":"evt-late"}}\n') & ;;
-  tornsoon) (sleep 0.3) & printf '{{"id":"evt-torn"}}\n'; printf '{{"error":{{"code":500}}}}\n' >&2 ;;
-  tornnow) printf '{{"id":"evt-torn"}}\n'; printf '{{"error":{{"code":500}}}}\n' >&2 ;;
+  worker) (sleep 0.5; echo x > "$here/effect"; printf '{{"id":"evt-late"}}\n') & ;;
+  quietworker) (sleep 0.5; echo x > "$here/effect") >/dev/null 2>&1 & ;;
+  refusedworker) (sleep 0.5; echo x > "$here/effect") >/dev/null 2>&1 & printf '{{"error":{{"code":429}}}}\n' >&2; exit 1 ;;
+  torn) printf '{{"id":"evt-torn"}}\n'; printf '{{"error":{{"code":500}}}}\n' >&2 ;;
 esac
 "#,
                 here = dir.path().display()
@@ -3775,7 +3773,7 @@ fn gws_timeout_kills_the_whole_process_tree() {
         record["lastError"]
             .as_str()
             .unwrap()
-            .contains("it and its child processes were stopped"),
+            .contains("every process of the call was stopped"),
         "{record}"
     );
     record.as_object_mut().unwrap().remove("lastError");
@@ -3987,72 +3985,79 @@ fn gws_interrupted_call_stays_held_and_names_the_running_client() {
     assert_eq!(stub.calls().len(), 1, "{:?}", stub.calls());
 }
 
-// The client exits with an ID, but its child keeps stderr ("behind") or
-// stdout ("lingering") open until the timeout ends the call.
+// The client exits before a process it started, which holds stdout
+// ("lingering") or stderr ("behind"), or neither pipe, and may still send the
+// request. The process is stopped at once, and nothing the client printed or
+// returned settles the call.
 #[cfg(unix)]
 #[test]
-fn gws_result_survives_a_process_the_client_left_behind() {
+fn gws_work_left_behind_never_lands_or_settles() {
     use gws_stub::*;
-    for (mode, event) in [("behind", "evt-behind"), ("lingering", "evt-x")] {
-        let stub = Stub::new();
-        let tmp = live(&json!({"notes":{(ONE):TIMED}}), &stub);
-        let root = tmp.path();
-        ok(root, PUBLISH);
-        let id = pending_for(root, ONE)["id"].as_str().unwrap().to_owned();
-        stub.mode(mode);
-        assert_eq!(ok(root, DRAIN)["synced"], json!([id]), "{mode}");
-        assert_eq!(get(root, &record_path(&id))["googleTaskId"], event);
+    for patch in [false, true] {
+        for mode in [
+            "behind",
+            "lingering",
+            "worker",
+            "quietworker",
+            "refusedworker",
+        ] {
+            let at = format!("{mode}, patch {patch}");
+            let stub = Stub::new();
+            let tmp = live(&json!({"notes":{(ONE):TIMED}}), &stub);
+            let root = tmp.path();
+            ok(root, PUBLISH);
+            if patch {
+                ok(root, DRAIN);
+                let note = fs::read_to_string(root.join(ONE)).unwrap();
+                put(root, ONE, &note.replace("Initial", "Edited"));
+                ok(root, PUBLISH);
+            }
+            let id = pending_for(root, ONE)["id"].as_str().unwrap().to_owned();
+            stub.mode(mode);
+            let report = run(root, DRAIN);
+            let held = report["held"][&id].as_str().unwrap();
+            assert!(
+                held.starts_with(
+                    "provider_outcome_unknown: gws exited while a process it started was still running, so every process of the call was stopped"
+                ),
+                "{at}: {report}"
+            );
+            assert!(
+                !root.join(RECEIPTS).exists() || get(root, RECEIPTS)["receipts"][&id].is_null(),
+                "{at}"
+            );
+            if mode.ends_with("worker") {
+                std::thread::sleep(Duration::from_millis(700));
+                assert!(!stub.dir.path().join("effect").exists(), "{at}");
+            }
+        }
     }
 }
 
-// An error printed beside the ID contradicts it, so the ID is not kept,
-// whether the pipes close at once, before the timeout or not in time.
+// An error printed beside the ID contradicts it, and a saved ID does not make
+// that output, or another item's ID, a success.
 #[cfg(unix)]
 #[test]
 fn gws_error_beside_an_id_stays_unknown() {
     use gws_stub::*;
     const EXITED: &str = "provider_outcome_unknown: gws reported an error and exited with status 0";
-    for (mode, reason) in [
-        (
-            "torn",
-            "provider_outcome_unknown: gws did not finish within 1s",
-        ),
-        ("tornsoon", EXITED),
-        ("tornnow", EXITED),
-    ] {
-        let stub = Stub::new();
-        let tmp = live(&json!({"notes":{(ONE):TIMED}}), &stub);
-        let root = tmp.path();
-        ok(root, PUBLISH);
-        let id = pending_for(root, ONE)["id"].as_str().unwrap().to_owned();
-        stub.mode(mode);
-        let report = run(root, DRAIN);
-        let held = report["held"][&id].as_str().unwrap();
-        assert!(held.starts_with(reason), "{mode}: {report}");
-        assert!(get(root, RECEIPTS)["receipts"][&id].is_null(), "{mode}");
-    }
-    // A saved ID does not make the same output, or another item's ID, a
-    // success. The client may exit at once or leave the pipe open past the
-    // timeout.
     const OTHER: &str =
         "provider_outcome_unknown: gws succeeded but named another item than the saved ID";
-    for (mode, reason) in [
-        ("tornnow", EXITED),
-        ("other", OTHER),
-        ("othersoon", OTHER),
-        (
-            "lingering",
-            "provider_outcome_unknown: gws did not finish within 1s",
-        ),
+    for (patch, mode, reason) in [
+        (false, "torn", EXITED),
+        (true, "torn", EXITED),
+        (true, "other", OTHER),
     ] {
         let stub = Stub::new();
         let tmp = live(&json!({"notes":{(ONE):TIMED}}), &stub);
         let root = tmp.path();
         ok(root, PUBLISH);
-        ok(root, DRAIN);
-        let note = fs::read_to_string(root.join(ONE)).unwrap();
-        put(root, ONE, &note.replace("Initial", "Edited"));
-        ok(root, PUBLISH);
+        if patch {
+            ok(root, DRAIN);
+            let note = fs::read_to_string(root.join(ONE)).unwrap();
+            put(root, ONE, &note.replace("Initial", "Edited"));
+            ok(root, PUBLISH);
+        }
         let id = pending_for(root, ONE)["id"].as_str().unwrap().to_owned();
         stub.mode(mode);
         let report = run(root, DRAIN);
@@ -4062,36 +4067,11 @@ fn gws_error_beside_an_id_stays_unknown() {
     }
 }
 
-// The launcher exits at once and leaves the request to a child, which would
-// apply it just after the timeout. It is stopped first.
-#[cfg(unix)]
-#[test]
-fn gws_work_left_past_the_timeout_never_lands() {
-    use gws_stub::*;
-    let stub = Stub::new();
-    let tmp = live(&json!({"notes":{(ONE):TIMED}}), &stub);
-    let root = tmp.path();
-    ok(root, PUBLISH);
-    let id = pending_for(root, ONE)["id"].as_str().unwrap().to_owned();
-    stub.mode("lateworker");
-    let report = run(root, DRAIN);
-    let held = report["held"][&id].as_str().unwrap();
-    assert!(
-        held.starts_with("provider_outcome_unknown: gws did not finish within 1s"),
-        "{report}"
-    );
-    assert!(get(root, RECEIPTS)["receipts"][&id].is_null());
-    std::thread::sleep(std::time::Duration::from_millis(700));
-    assert!(!stub.dir.path().join("effect").exists());
-}
-
-// Every result the client printed has to name the same item, on an exit and
-// when a child keeps the pipe open past the timeout.
+// Every result the client printed has to name the same item.
 #[cfg(unix)]
 #[test]
 fn gws_results_that_disagree_stay_unknown() {
     use gws_stub::*;
-    const LATE: &str = "provider_outcome_unknown: gws did not finish within 1s";
     const MANY: &str = "provider_outcome_unknown: gws succeeded but named more than one item";
     const OTHER: &str =
         "provider_outcome_unknown: gws succeeded but named another item than the saved ID";
@@ -4115,35 +4095,32 @@ fn gws_results_that_disagree_stay_unknown() {
         (true, same.into(), other, Some(OTHER)),
         (true, "{}".into(), other, Some(OTHER)),
     ] {
-        for mode in ["tell", "telllate"] {
-            let at = format!("{mode}, patch {patch}, {say}, {tell}");
-            let stub = Stub::new();
-            let tmp = live(&json!({"notes":{(ONE):TIMED}}), &stub);
-            let root = tmp.path();
+        let at = format!("patch {patch}, {say}, {tell}");
+        let stub = Stub::new();
+        let tmp = live(&json!({"notes":{(ONE):TIMED}}), &stub);
+        let root = tmp.path();
+        ok(root, PUBLISH);
+        if patch {
+            ok(root, DRAIN);
+            let note = fs::read_to_string(root.join(ONE)).unwrap();
+            put(root, ONE, &note.replace("Initial", "Edited"));
             ok(root, PUBLISH);
-            if patch {
-                ok(root, DRAIN);
-                let note = fs::read_to_string(root.join(ONE)).unwrap();
-                put(root, ONE, &note.replace("Initial", "Edited"));
-                ok(root, PUBLISH);
-            }
-            let id = pending_for(root, ONE)["id"].as_str().unwrap().to_owned();
-            fs::write(stub.dir.path().join("say"), &say).unwrap();
-            fs::write(stub.dir.path().join("tell"), tell).unwrap();
-            stub.mode(mode);
-            let report = run(root, DRAIN);
-            let Some(reason) = reason else {
-                assert_eq!(report["synced"], json!([id]), "{at}: {report}");
-                continue;
-            };
-            let reason = if mode == "tell" { reason } else { LATE };
-            let held = report["held"][&id].as_str().unwrap();
-            assert!(held.starts_with(reason), "{at}: {report}");
-            assert!(
-                !root.join(RECEIPTS).exists() || get(root, RECEIPTS)["receipts"][&id].is_null(),
-                "{at}"
-            );
         }
+        let id = pending_for(root, ONE)["id"].as_str().unwrap().to_owned();
+        fs::write(stub.dir.path().join("say"), &say).unwrap();
+        fs::write(stub.dir.path().join("tell"), tell).unwrap();
+        stub.mode("tell");
+        let report = run(root, DRAIN);
+        let Some(reason) = reason else {
+            assert_eq!(report["synced"], json!([id]), "{at}: {report}");
+            continue;
+        };
+        let held = report["held"][&id].as_str().unwrap();
+        assert!(held.starts_with(reason), "{at}: {report}");
+        assert!(
+            !root.join(RECEIPTS).exists() || get(root, RECEIPTS)["receipts"][&id].is_null(),
+            "{at}"
+        );
     }
 }
 
@@ -4652,6 +4629,8 @@ mod gws_recovery {
             ("task delete", "--"),
             ("task delete", "\"evt\""),
             ("task delete", "'evt'"),
+            ("task delete", " \"evt\" "),
+            ("task delete", "evt "),
         ] {
             let stub = Stub::new();
             let (tmp, id) = pending(op, &stub);
