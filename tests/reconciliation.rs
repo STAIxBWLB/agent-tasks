@@ -5002,6 +5002,10 @@ fn gws_results_that_disagree_stay_unknown() {
         (false, r#"{"id":"_"}"#.into(), "", Some(NONE)),
         (false, r#"{"id":"evt 1"}"#.into(), "", Some(NONE)),
         (false, r#"{"id":"'evt-1'"}"#.into(), "", Some(NONE)),
+        (false, r#"{"id":" evt-1"}"#.into(), "", Some(NONE)),
+        (false, r#"{"id":"evt-1\n"}"#.into(), "", Some(NONE)),
+        (false, r#"{"id":" "}"#.into(), "", Some(NONE)),
+        (true, r#"{"id":" evt-1 "}"#.into(), "", Some(OTHER)),
         (false, r#"{"id":"_evt-1"}"#.into(), "", None),
         (true, format!("{same}{other}"), "", Some(OTHER)),
         (true, format!("{{}}\n{other}"), "", Some(OTHER)),
@@ -5042,7 +5046,7 @@ fn gws_results_that_disagree_stay_unknown() {
 }
 
 // A rejection counts only when everything else that was printed can be read.
-// An object with an unquoted key is one that cannot.
+// Only a `{word}` is loose text; any other brace may open a result.
 #[cfg(unix)]
 #[test]
 fn gws_unreadable_object_beside_a_rejection_stays_unknown() {
@@ -5057,8 +5061,12 @@ fn gws_unreadable_object_beside_a_rejection_stays_unknown() {
         ("{\n  id:\n", CUT),
         ("{id", CUT),
         ("{", CUT),
+        ("{id, \"id\":\"evt-1\"}", CUT),
+        ("{, \"id\":\"evt-1\"}", CUT),
+        ("{\"id\"}", CUT),
+        ("{/* x */ \"id\":\"evt-1\"}", CUT),
+        ("warning: { in config: x", CUT),
         ("warning: {loose} text", LIMITED),
-        ("warning: { in config: x", LIMITED),
         ("warning: {} text", LIMITED),
         ("", LIMITED),
     ] {

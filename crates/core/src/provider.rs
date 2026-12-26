@@ -619,9 +619,8 @@ fn objects(out: &[u8]) -> Vec<Value> {
     scan(out).0
 }
 
-/// Whether an object in one output stream could not be read to its end. A
-/// brace in loose text counts only when a key, quoted or not, or nothing
-/// follows it.
+/// Whether an object in one output stream could not be read to its end. Any
+/// brace that opens no whole object counts, except in a `{word}` of loose text.
 fn broken(out: &[u8]) -> bool {
     scan(out).1
 }
@@ -640,22 +639,19 @@ fn scan(out: &[u8]) -> (Vec<Value>, bool) {
             }
             _ => {
                 at += 1;
-                broken |= starts_key(&out[at..]);
+                broken |= !placeholder(&out[at..]);
             }
         }
     }
     (found, broken)
 }
 
-/// Whether the text after a brace starts a key or is cut off. An unquoted key
-/// is one word with a colon after it, so `{x}` in a warning is none.
-fn starts_key(rest: &[u8]) -> bool {
-    let rest = rest.trim_ascii_start();
-    let end = rest
-        .iter()
-        .position(|b| b.is_ascii_whitespace() || b"{}:".contains(b));
-    rest.first() == Some(&b'"')
-        || end.is_none_or(|end| end > 0 && rest[end..].trim_ascii_start().starts_with(b":"))
+/// Whether the text after a brace is one word and the closing brace, such as
+/// the rest of `{name}` in a warning. No result or error looks like that.
+fn placeholder(rest: &[u8]) -> bool {
+    let word = |b: &u8| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_');
+    let end = rest.iter().position(|b| !word(b)).unwrap_or(rest.len());
+    end > 0 && rest[end..].starts_with(b"}")
 }
 
 /// An error of any shape in either stream contradicts a successful exit.
@@ -810,10 +806,10 @@ pub(crate) fn google_id(id: &str) -> bool {
         && id.bytes().any(|b| b.is_ascii_alphanumeric())
 }
 
+/// The ID as printed. A padded one is not trimmed into another that fits.
 fn result_id(value: &Value) -> Option<String> {
     value["id"]
         .as_str()
-        .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(str::to_owned)
 }
