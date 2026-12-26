@@ -441,7 +441,8 @@ pub struct DrainView {
 struct RecordView {
     id: String,
     op: String,
-    /// send, settle, discard, hold or none.
+    /// send, settle, discard, hold or none. A send with a reason is held
+    /// after its call.
     outcome: &'static str,
     /// atask holds a receipt that matches this record.
     receipt: bool,
@@ -480,12 +481,14 @@ fn chosen(records: &[Record], named: &[String]) -> Result<BTreeSet<String>> {
     Ok(chosen)
 }
 
-// A receipt left out of a named drain. Settling it later writes its link and
-// ledger entry again, so no other call for its item may overtake it.
+// A receipt that a named drain leaves unsettled, because it is not named or is
+// held. Settling it later writes its link and ledger entry again, so no other
+// call for its item, and no settlement that comes after it, may overtake it.
 struct Unsettled {
     id: String,
     calendar: bool,
     path: Value,
+    list: Value,
     items: [Option<String>; 2],
 }
 
@@ -496,6 +499,7 @@ impl Unsettled {
             id: record.id().to_owned(),
             calendar: record.calendar(),
             path: r["taskPath"].clone(),
+            list: r["googleTaskListId"].clone(),
             items: [
                 r["googleTaskId"].as_str().map(str::to_owned),
                 sim.receipt(r).ok().flatten(),
@@ -503,18 +507,22 @@ impl Unsettled {
         })
     }
 
+    // A task ID names one task only within its list.
     fn shares(&self, record: &Record) -> bool {
         let r = &record.data;
+        let one_list = self.calendar
+            || !distinct_task_lists(self.list.as_str(), r["googleTaskListId"].as_str());
         self.calendar == record.calendar()
             && (self.path.is_string() && self.path == r["taskPath"]
-                || r["googleTaskId"].as_str().is_some_and(|id| {
-                    !id.is_empty() && self.items.iter().flatten().any(|i| i == id)
-                }))
+                || one_list
+                    && r["googleTaskId"].as_str().is_some_and(|id| {
+                        !id.is_empty() && self.items.iter().flatten().any(|i| i == id)
+                    }))
     }
 
     fn reason(&self) -> String {
         format!(
-            "record {} has a receipt for the same note or item and is not named. Settled after this call, it could restore an outdated link. Name it as well, so that it settles first",
+            "record {} has a receipt for the same note or item and is not settled. Settled after this record, it could restore outdated values. Name it as well, and repair it first if it is held, so that it settles first",
             self.id
         )
     }
@@ -526,6 +534,9 @@ pub struct DrainReport {
     discarded: Vec<String>,
     failed: Vec<String>,
     held: BTreeMap<String, String>,
+    /// Every record a call was made for, also one that was held after it.
+    #[serde(skip)]
+    called: BTreeSet<String>,
 }
 
 pub(crate) fn settlement_failed(error: &anyhow::Error) -> String {
@@ -1222,6 +1233,7 @@ impl Workspace {
     /// takes every call it would make as successful.
     pub fn drain_view(&self, named: &[String]) -> Result<DrainView> {
         let sim = Simulation::open(self, false)?;
+        sim.check_adapter()?;
         let mut records = self.records()?;
         let chosen = chosen(&records, named)?;
         records.retain(|r| chosen.contains(r.id()));
@@ -1241,16 +1253,16 @@ impl Workspace {
         let mut report = self.replay(true).drain_locked(sim, named)?;
         for view in &mut views {
             view.reason = report.held.remove(&view.id);
-            view.outcome = if view.reason.is_some() {
+            view.outcome = if report.called.contains(&view.id) {
+                "send"
+            } else if view.reason.is_some() {
                 "hold"
             } else if report.discarded.contains(&view.id) {
                 "discard"
-            } else if !report.synced.contains(&view.id) {
-                "none"
-            } else if view.receipt {
+            } else if report.synced.contains(&view.id) {
                 "settle"
             } else {
-                "send"
+                "none"
             };
         }
         Ok(DrainView {
@@ -1277,11 +1289,18 @@ impl Workspace {
         let mut records = self.records()?;
         // Checked once, because a linked update rewrites its own path.
         let chosen = chosen(&records, named)?;
-        let unsettled: Vec<_> = records
+        let mut unsettled: Vec<_> = records
             .iter()
             .filter(|r| r.data["status"] != "synced" && !chosen.contains(r.id()))
             .filter_map(|r| Unsettled::new(&sim, r))
             .collect();
+        // The fixture's drain without names keeps going past a receipt it has
+        // to hold. A live drain always has names, and so does its view.
+        let left = |sim: &Simulation, record: &Record| {
+            (sim.live() || !named.is_empty())
+                .then(|| Unsettled::new(sim, record))
+                .flatten()
+        };
         let mut report = DrainReport::default();
         let mut holds = Holds::default();
         // Settle every receipt before reserving notes or considering new calls.
@@ -1302,8 +1321,13 @@ impl Workspace {
                     report.held.insert(id, reason.to_owned());
                     continue;
                 }
-                if !settle_only && let Some(first) = unsettled.iter().find(|u| u.shares(record)) {
+                // Receipts settle in the order of their IDs, named or not.
+                if let Some(first) = unsettled
+                    .iter()
+                    .find(|u| (!settle_only || u.id < id) && u.shares(record))
+                {
                     report.held.insert(id, first.reason());
+                    unsettled.extend(left(&sim, record));
                     continue;
                 }
                 let (receipt, targets) = match self.preflight(&sim, &ledger, record) {
@@ -1326,6 +1350,7 @@ impl Workspace {
                     Ok(Replay::Apply { receipt, targets }) => (receipt, targets),
                     Err(error) => {
                         report.held.insert(id, format!("{error:#}"));
+                        unsettled.extend(left(&sim, record));
                         continue;
                     }
                 };
@@ -1346,10 +1371,11 @@ impl Workspace {
                         record.save(self)?;
                     }
                     let called = if self.preview {
-                        Ok(Called::Done(sim.assumed_result(&record.data)))
+                        Ok(Called::Done(sim.assume(&record.data)))
                     } else {
                         sim.call(&record.data)
                     };
+                    report.called.insert(id.clone());
                     let result = match called {
                         Ok(Called::Done(id)) => Some(id),
                         Ok(Called::Failed { status, error }) => {
@@ -1437,6 +1463,7 @@ impl Workspace {
                             holds.block_kind(record, &reason);
                         }
                         report.held.insert(id, reason);
+                        unsettled.extend(left(&sim, record));
                         continue;
                     }
                     record.data["googleTaskId"] = json!(remote_id);

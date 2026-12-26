@@ -3,7 +3,7 @@ use atask_core::Workspace;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     fs,
     path::{Path, PathBuf},
     process::{Command, Stdio},
@@ -139,6 +139,20 @@ fn viewed_drain(root: &Path, named: &[&str]) -> Value {
         run(root, &owned.iter().map(String::as_str).collect::<Vec<_>>())
     };
     let made = call_count(root) - calls;
+    let queued = |f: &&PathBuf| {
+        f.parent() == Some(&root.join(OUTBOX)) && f.extension().is_some_and(|e| e == "json")
+    };
+    let chosen =
+        |id: &str| named.is_empty() || named.iter().any(|n| n.starts_with(&format!("{id}=")));
+    let (mut expected, mut listed) = (BTreeSet::new(), BTreeSet::new());
+    for file in before.keys().filter(queued) {
+        let id = file.file_stem().unwrap().to_str().unwrap();
+        if chosen(id) {
+            expected.insert(id);
+        } else {
+            assert_eq!(fs::read(file).unwrap(), before[file], "{id} is not named");
+        }
+    }
     let tried = |id: &Value| {
         let path = record_path(id.as_str().unwrap());
         let queued: Value = serde_json::from_slice(&before[&root.join(&path)]).unwrap();
@@ -147,19 +161,36 @@ fn viewed_drain(root: &Path, named: &[&str]) -> Value {
     let has = |list: &str, id: &Value| report[list].as_array().unwrap().contains(id);
     let rows = view["records"].as_array().unwrap();
     let sends: Vec<_> = rows.iter().filter(|r| r["outcome"] == "send").collect();
-    // The view takes every call as successful, so a call that was made and did
-    // not sync its record ends the match. Without one the two have to agree.
-    if sends
-        .iter()
-        .any(|r| !has("synced", &r["id"]) && tried(&r["id"]))
-    {
+    // The view takes every call as successful. A call that failed can change
+    // what happens to later records of its kind, and to nothing else.
+    let kind = |r: &Value| r["op"].as_str().unwrap().starts_with("calendar");
+    let failed = |r: &Value| r["outcome"] == "send" && !has("synced", &r["id"]) && tried(&r["id"]);
+    if rows.iter().any(failed) {
         assert!(made > 0 && made <= sends.len(), "{view} {report}");
-        return report;
+    } else {
+        assert_eq!(made, sends.len(), "{view} {report}");
     }
-    assert_eq!(made, sends.len(), "{view} {report}");
-    for row in rows {
+    let state = live_client(root).is_none().then(|| get(root, STATE));
+    for (at, row) in rows.iter().enumerate() {
         let id = &row["id"];
+        assert!(listed.insert(id.as_str().unwrap()), "{id} is listed twice");
+        if ["send", "hold"].iter().any(|o| row["outcome"] == *o)
+            && rows[..=at]
+                .iter()
+                .any(|r| failed(r) && kind(r) == kind(row))
+        {
+            continue;
+        }
+        // The live stub logs no record ID, so there only the count is checked.
+        if let Some(state) = &state {
+            let called = state["calls"].as_array().map_or(0, |c| {
+                c[calls..].iter().filter(|c| c["record"] == *id).count()
+            });
+            assert_eq!(called, usize::from(row["outcome"] == "send"), "{row}");
+        }
         let outcome = match row["outcome"].as_str().unwrap() {
+            // Held after its call, because the note cannot take the result.
+            "send" if row["reason"].is_string() => (false, false, true),
             "send" | "settle" => (true, false, false),
             "discard" => (false, true, false),
             "hold" => (false, false, true),
@@ -179,6 +210,7 @@ fn viewed_drain(root: &Path, named: &[&str]) -> Value {
             "{row}"
         );
     }
+    assert_eq!(listed, expected);
     report
 }
 // Every drain is also a check that the preview just before it listed the same
@@ -284,6 +316,7 @@ fn destination_and_adapter_refusals_do_not_write() {
     refused(root, PUBLISH, "calendar_destination_read_only");
     put(root, "workspace.config.yaml", CONFIG);
     refused(root, DRAIN, "fake-gws");
+    refused(root, VIEW, "fake-gws");
     fs::remove_file(root.join(STATE)).unwrap();
     refused(root, PREVIEW, "fixture");
 }
@@ -1193,6 +1226,59 @@ fn a_named_send_waits_for_an_unnamed_receipt_of_the_same_item() {
     let first = name_of(root, "first");
     let report = viewed_drain(root, &[&second, &first]);
     assert_eq!(report["synced"], json!(["first", "second"]));
+
+    // With both receipts saved, the older one still settles first.
+    let reopen = |id: &str| {
+        let mut record = get(root, &record_path(id));
+        record["status"] = json!("syncing");
+        save(root, &record_path(id), &record);
+        record
+    };
+    let queued = reopen("first");
+    reopen("second");
+    let waits = |report: &Value| {
+        let why = report["held"]["second"].as_str().unwrap();
+        assert!(why.contains("record first has a receipt"), "{report}");
+        assert_eq!(report["synced"], json!([]));
+    };
+    waits(&viewed_drain(root, &[&name_of(root, "second")]));
+    // Naming it is not enough while its own settlement is held.
+    let mut changed = queued.clone();
+    changed["calendar"]["summary"] = json!("Changed after the call");
+    save(root, &record_path("first"), &changed);
+    let both = || ["first", "second"].map(|id| name_of(root, id));
+    let [first, second] = both();
+    let report = viewed_drain(root, &[&first, &second]);
+    assert!(report["held"]["first"].is_string(), "{report}");
+    waits(&report);
+    save(root, &record_path("first"), &queued);
+    // A receipt that settles after it does not hold it back.
+    let [first, second] = both();
+    let report = viewed_drain(root, &[&first]);
+    assert_eq!(report["synced"], json!(["first"]));
+    let report = viewed_drain(root, &[&second]);
+    assert_eq!(report["synced"], json!(["second"]));
+}
+
+#[test]
+fn an_unnamed_receipt_holds_the_same_task_id_only_in_its_own_list() {
+    for (list, waits) in [("other", false), ("list", true), ("@default", true)] {
+        let tmp = pair();
+        let root = tmp.path();
+        save(root, &record_path("a"), &task_delete("a", "shared"));
+        assert_eq!(ok(root, DRAIN)["synced"], json!(["a"]));
+        let mut unsettled = get(root, &record_path("a"));
+        unsettled["status"] = json!("syncing");
+        save(root, &record_path("a"), &unsettled);
+        let mut second = task_delete("b", "shared");
+        second["taskPath"] = json!(TWO);
+        second["googleTaskListId"] = json!(list);
+        save(root, &record_path("b"), &second);
+
+        let report = viewed_drain(root, &[&name_of(root, "b")]);
+        assert_eq!(report["held"]["b"].is_string(), waits, "{list} {report}");
+        assert_eq!(report["synced"] == json!(["b"]), !waits, "{list} {report}");
+    }
 }
 
 #[test]
@@ -2034,8 +2120,9 @@ fn receipt_resumes_failed_task_and_calendar_binding_without_repeating_the_effect
         // The later delete must still run after the binding fails.
         save(root, &record_path("c"), &task_delete("c", "independent"));
         let before = fs::read(root.join(record_path("b"))).unwrap();
-        // The call succeeds in this drain and only then the binding fails.
-        let report = run(root, DRAIN);
+        // The call succeeds in this drain and only then the binding fails. The
+        // view lists that call and holds the insert behind it.
+        let report = viewed_drain(root, &[]);
         assert!(
             report["held"]["a"]
                 .as_str()
@@ -2922,7 +3009,7 @@ fn linked_updates_allow_new_inserts_in_both_orders() {
 // provider state independently of those outputs, including interrupted writes.
 #[test]
 fn recovery_matrix() {
-    let mut seen = std::collections::BTreeSet::new();
+    let mut seen = BTreeSet::new();
     for line in include_str!("../docs/outbox-recovery.md").lines() {
         let Some(body) = line.strip_prefix("| ").and_then(|s| s.strip_suffix(" |")) else {
             continue;

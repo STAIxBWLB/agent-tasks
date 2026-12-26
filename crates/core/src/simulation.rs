@@ -140,18 +140,25 @@ impl Simulation {
             )?)
             .context("check task_management in the fixture workspace.config.yaml")?;
         let settings = config.task_management;
-        if write {
-            ensure!(
-                settings.gws_binary.as_deref() == Some("fake-gws"),
-                "offline writes require task_management.gws_binary: fake-gws in the fixture"
-            );
-        }
-        Ok(Self {
+        let sim = Self {
             _lock: lock,
             write,
             backend: Backend::Fixture { file, fixture },
             settings,
-        })
+        };
+        if write {
+            sim.check_adapter()?;
+        }
+        Ok(sim)
+    }
+
+    /// The fixture takes calls and writes only with its own adapter.
+    pub fn check_adapter(&self) -> Result<()> {
+        ensure!(
+            self.live() || self.settings.gws_binary.as_deref() == Some("fake-gws"),
+            "offline writes require task_management.gws_binary: fake-gws in the fixture"
+        );
+        Ok(())
     }
 
     fn open_gws(ws: &Workspace, write: bool) -> Result<Self> {
@@ -325,14 +332,23 @@ impl Simulation {
         }
     }
 
-    /// The result a preview gives a call it does not make. A live insert gets
-    /// its real ID only from the provider, so it has a stand-in that no other
-    /// record shares.
-    pub fn assumed_result(&self, record: &Value) -> String {
-        match record["googleTaskId"].as_str().unwrap() {
-            "" if self.live() => format!("pending-{}", record["id"].as_str().unwrap()),
+    /// Take a call as successful in a preview, with its receipt in memory only.
+    /// A live insert gets its real ID only from the provider, so it has a
+    /// stand-in that no other record shares.
+    pub fn assume(&mut self, record: &Value) -> String {
+        let key = record["id"].as_str().unwrap();
+        let result = match record["googleTaskId"].as_str().unwrap() {
+            "" if self.live() => format!("pending-{key}"),
             _ => result_id(record),
+        };
+        match &mut self.backend {
+            Backend::Fixture { fixture, .. } => {
+                let receipt = json!({"intent":intent(record),"result":result});
+                fixture.receipts.insert(key.into(), receipt);
+            }
+            Backend::Gws(gws) => gws.stage(key, intent(record), &result),
         }
+        result
     }
 
     pub fn call(&mut self, record: &Value) -> Result<Called> {

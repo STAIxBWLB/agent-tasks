@@ -109,7 +109,7 @@ const UNKNOWN: &str = "provider_outcome_unknown:";
 /// Not recognized on purpose: retrying cannot fix a missing permission. No
 /// advice here may switch accounts: a drain sends the whole queue with the
 /// current login, and `primary` and `@default` would then name other places.
-const PERMISSION_DENIED: &str = "provider_permission_denied: the signed-in account may not change this event or calendar. Ask the calendar owner for edit access (\"Make changes to events\"), or for an event you do not organize, ask its organizer to allow the change or to make it. Do not switch gws to another account, since google drain sends the queued records with that login";
+const PERMISSION_DENIED: &str = "provider_permission_denied: the signed-in account may not change this event or calendar. Ask the calendar owner for edit access (\"Make changes to events\"), or for an event you do not organize, ask its organizer to allow the change or to make it. Do not switch gws to another account, since google drain sends every queued record with that login";
 /// The login itself lacks the Calendar write scope, whoever owns the event.
 const CALENDAR_SCOPE_DENIED: &str = "provider_permission_denied: the gws login may not write to Google Calendar. Sign in to gws again with the same account granting the Google Calendar scope (https://www.googleapis.com/auth/calendar), and check the account may edit this calendar";
 /// Tasks has no shared owner to ask: a denial means the gws login lacks the
