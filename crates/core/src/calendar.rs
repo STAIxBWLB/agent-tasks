@@ -1037,6 +1037,7 @@ fn plan_sync(
                 if r["op"] == "calendarDelete"
                     && r["googleTaskId"] == event
                     && record.never_sent(sim)
+                    && !record.web_action()
                     && ledger.authorize(sim, r, None).is_ok()
                 {
                     require_parent(ws, r["taskPath"].as_str().unwrap())?;

@@ -75,6 +75,18 @@ fn calendar_previews_and_replay_match_the_cli() {
     assert_eq!(pending, cli(root, &["google", "status"]));
     assert_eq!(pending.as_array().unwrap().len(), 1);
     let id = pending[0]["id"].as_str().unwrap();
+    // A record of a web action says so here too, because MCP has no drain view.
+    assert_eq!(pending[0].get("webHold"), Some(&Value::Null));
+    let file = Path::new(OUTBOX).join(format!("{id}.json"));
+    let queued = fs::read(root.join(&file)).unwrap();
+    let mut web = read(root, file.to_str().unwrap());
+    web["webActionId"] = json!("8a3c5f0e-7a51-4c0b-9b1e-2f6d0c4b9a17");
+    fs::write(root.join(&file), web.to_string()).unwrap();
+    let listed = server.call("atask_google_status", json!({}));
+    assert_eq!(listed[0]["status"], "ready");
+    let why = listed[0]["webHold"].as_str().unwrap();
+    assert!(why.contains("belongs to a web action"), "{why}");
+    fs::write(root.join(&file), queued).unwrap();
     let mut state = read(root, STATE);
     assert_eq!(state["calls"], json!([]));
     state["failOnce"] = json!([id]);

@@ -55,12 +55,50 @@ pub(crate) enum Replay {
 /// nothing was applied, but a live call may have been.
 const OLD_FAILURE: &str = "previous attempt failed";
 
+/// Said with every hold of a web record. It must not call the app safe: the app
+/// also sends what atask cannot see (issue #50).
+const WEB_RISK: &str = "Opening the app can send more than atask shows, so read \"Records of web actions\" in docs/outbox-recovery.md first";
+
 impl Record {
     pub fn id(&self) -> &str {
         self.data["id"].as_str().unwrap()
     }
 
+    /// Maru keeps the record of a web action as evidence until it has
+    /// acknowledged that action. Any value counts, also an ID that Maru itself
+    /// would not hold, because atask cannot tell what it means.
+    pub fn web_action(&self) -> bool {
+        let action = &self.data["webActionId"];
+        !action.is_null() && action != ""
+    }
+
+    fn check_writable(&self) -> Result<()> {
+        ensure!(
+            !self.web_action(),
+            "record {} belongs to a web action of the desktop app (Maru), so atask does not write or remove it. Run google drain --dry-run, which names its next step",
+            self.id()
+        );
+        Ok(())
+    }
+
+    /// Why atask leaves this record to Maru, if it does.
+    fn web_hold(&self, sim: &Simulation) -> Option<String> {
+        if !self.web_action() || self.data["status"] == "synced" {
+            return None;
+        }
+        let mismatch = if sim.receipt(&self.data).is_err() {
+            "It no longer matches its receipt, so what its call changed is unknown and other records may wait for it. "
+        } else {
+            ""
+        };
+        Some(format!(
+            "record {} belongs to a web action (webActionId in its file), which only the desktop app (Maru) may finish. atask does not send, settle, discard or change it. {mismatch}Leave the record as it is. {WEB_RISK}",
+            self.id()
+        ))
+    }
+
     pub fn discard_unsent(&self, ws: &Workspace) -> Result<()> {
+        self.check_writable()?;
         if ws.preview {
             return Ok(());
         }
@@ -75,6 +113,7 @@ impl Record {
     }
 
     fn save(&self, ws: &Workspace) -> Result<()> {
+        self.check_writable()?;
         if ws.preview {
             return Ok(());
         }
@@ -257,7 +296,9 @@ impl Record {
     // A hold for another reason still says how to settle a live call that may
     // have landed.
     fn with_live_recovery(&self, sim: &Simulation, reason: String) -> String {
-        if self.awaits_confirmation(sim) {
+        if let Some(reason) = self.web_hold(sim) {
+            reason
+        } else if self.awaits_confirmation(sim) {
             format!("{reason}. {}", self.live_recovery())
         } else {
             reason
@@ -332,6 +373,9 @@ impl Record {
         let r = &self.data;
         let id = self.id();
         let status = r["status"].as_str().unwrap();
+        if let Some(reason) = self.web_hold(sim) {
+            bail!("{reason}");
+        }
         if status == "prepared" {
             ensure!(
                 !retry,
@@ -547,6 +591,8 @@ pub(crate) struct Unsettled {
     assumed: bool,
     /// The record was changed after its call, so no field says what that was for.
     mismatched: bool,
+    /// Only Maru may finish it, so no drain settles it.
+    web: bool,
 }
 
 impl Unsettled {
@@ -584,6 +630,7 @@ impl Unsettled {
             items,
             assumed: false,
             mismatched,
+            web: record.web_action(),
         }
     }
 
@@ -630,7 +677,7 @@ impl Unsettled {
             let r = &record.data;
             let conflict =
                 r["status"] == "prepared" && !record.preparation_conflicts(sim).is_empty();
-            let own = (conflict || record.uncertain(sim))
+            let own = (conflict || record.web_action() || record.uncertain(sim))
                 .then(|| record.check_replay(sim, ledger, false));
             Some(format!("{:#}", own?.err()?))
         });
@@ -641,6 +688,17 @@ impl Unsettled {
     }
 
     fn reason(&self) -> String {
+        if self.web {
+            return format!(
+                "record {} has a receipt and belongs to a web action of the desktop app (Maru), so atask does not settle it, and {} for it. Leave both records as they are. {WEB_RISK}",
+                self.id,
+                if self.mismatched {
+                    "it no longer matches that receipt. Other records wait"
+                } else {
+                    "this record for the same note or item waits"
+                }
+            );
+        }
         if self.mismatched {
             return format!(
                 "record {} no longer matches its receipt, so what its call changed is unknown and other records wait for it. Restore the original values of that record, settle it in a drain of its own with --settle-only and the name google drain --dry-run then shows for it, then run google drain --dry-run again for this record",
@@ -722,6 +780,10 @@ impl Holds {
             let r = &record.data;
             let id = record.id();
             let path = r["taskPath"].as_str().unwrap();
+            let web = record.web_hold(sim);
+            if let Some(reason) = &web {
+                holds.reasons.insert(id.into(), reason.clone());
+            }
             if record.link_retry(sim, ledger) {
                 // The confirmed update itself may run. Keep other inserts
                 // blocked until the binding is durable, in either ID order.
@@ -756,6 +818,7 @@ impl Holds {
                     reason
                 } else if saved_task
                     && r["status"] == "syncing"
+                    && web.is_none()
                     && !record.uncertain(sim)
                     && !sim.has_receipt(id)
                 {
@@ -883,12 +946,13 @@ impl Workspace {
     }
 
     pub fn status(&self) -> Result<Vec<Value>> {
-        let _sim = Simulation::open(self, false)?;
+        let sim = Simulation::open(self, false)?;
         Ok(self
             .records()?
             .into_iter()
             .map(|r| {
                 let file = r.path.display().to_string();
+                let web_hold = r.web_hold(&sim);
                 let v = r.data;
                 // The destination and record file are what a held live
                 // record's recovery tells the operator to inspect.
@@ -898,7 +962,9 @@ impl Workspace {
                     "lastError": v["lastError"], "nextRetryAt": v["nextRetryAt"],
                     "calendarId": v["calendarId"], "googleTaskListId": v["googleTaskListId"],
                     "taskPath": v["taskPath"], "recordFile": file,
-                    "intent": crate::simulation::intent(&v)
+                    "intent": crate::simulation::intent(&v),
+                    // Null but for a record that only the desktop may finish.
+                    "webHold": web_hold
                 })
             })
             .collect())
@@ -1037,16 +1103,16 @@ impl Workspace {
     /// drain then settles it locally without another call.
     pub fn confirm_applied(&self, id: &str, expected_intent: &str, remote_id: &str) -> Result<()> {
         let mut sim = Simulation::open(self, true)?;
+        let record = self.records()?.into_iter().find(|r| r.id() == id);
+        if let Some(reason) = record.as_ref().and_then(|r| r.web_hold(&sim)) {
+            bail!("{reason}");
+        }
         ensure!(
             sim.live(),
             "google confirm applies only to provider gws. Reconcile the offline fixture and restore its receipt instead"
         );
         let ledger = Ledger::load(self)?;
-        let record = self
-            .records()?
-            .into_iter()
-            .find(|r| r.id() == id)
-            .context("unknown outbox id. Run google status")?;
+        let record = record.context("unknown outbox id. Run google status")?;
         let r = &record.data;
         if r["status"] == "synced" || sim.has_receipt(id) {
             record.check_replay(&sim, &ledger, false)?;
@@ -1300,6 +1366,10 @@ impl Workspace {
     ) -> Result<Replay> {
         let data = &record.data;
         let note = data["taskPath"].as_str().unwrap();
+        // The confirmed update below does not go through check_replay.
+        if let Some(reason) = record.web_hold(sim) {
+            bail!("{reason}");
+        }
         if record.link_retry(sim, ledger) {
             self.fixture_note(note)?;
             let owner = ledger.confirmed_owner(self, sim, data).with_context(|| {
@@ -1700,4 +1770,28 @@ fn a_command_never_names_another_workspace() {
     assert!(!reason.contains(char::REPLACEMENT_CHARACTER), "{reason}");
     assert!(reason.contains("atask --workspace \"$WORKSPACE\" google confirm"));
     assert!(reason.contains("set WORKSPACE to the path you gave"));
+}
+
+// Every path to these asks for the hold first. This is what stops a new one.
+#[test]
+fn a_web_record_is_never_written_or_removed() {
+    let dir = tempfile::tempdir().unwrap();
+    fs::create_dir(dir.path().join(".maru")).unwrap();
+    fs::write(dir.path().join("atask-fixture.json"), "{}").unwrap();
+    let ws = Workspace::open_fixture(dir.path()).unwrap();
+    let path = dir.path().join("web.json");
+    fs::write(&path, "original").unwrap();
+    let mut record = Record {
+        path: path.clone(),
+        data: json!({"id":"web","op":"complete","status":"prepared","webActionId":"old"}),
+    };
+    for result in [record.save(&ws), record.discard_unsent(&ws)] {
+        let error = result.unwrap_err().to_string();
+        assert!(error.contains("google drain --dry-run"), "{error}");
+        assert_eq!(fs::read_to_string(&path).unwrap(), "original");
+    }
+    record.data["webActionId"] = json!("");
+    record.save(&ws).unwrap();
+    record.discard_unsent(&ws).unwrap();
+    assert!(!path.exists());
 }

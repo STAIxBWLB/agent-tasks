@@ -78,7 +78,7 @@ const TOOLS: &[Tool] = &[
     },
     Tool {
         name: "atask_google_status",
-        description: "List local outbox records, states and errors.",
+        description: "List local outbox records, states, errors and holds of desktop web actions.",
         read_only: true,
         required: &[],
         optional: &[],
