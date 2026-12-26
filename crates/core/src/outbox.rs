@@ -105,7 +105,7 @@ impl Record {
         fs::remove_file(&self.path).with_context(|| {
             let id = self.id();
             if self.data["status"] == "prepared" {
-                format!("cannot remove unsent prepared record {id}. Check outbox permissions and run google drain again")
+                format!("cannot remove unsent prepared record {id}. Check outbox permissions and run google drain --dry-run, which shows its next step")
             } else {
                 format!("cannot remove superseded record {id}. Check outbox permissions and run calendar sync --dry-run")
             }
@@ -220,7 +220,10 @@ impl Record {
         let next = if self.awaits_confirmation(sim) {
             "Put the note back at that path and leave it there until this record is confirmed and shows synced, then move it. Do not run a drain before the confirmation".to_owned()
         } else if sim.has_receipt(self.id()) {
-            "Put the note back at that path, run google drain, then move it again".to_owned()
+            format!(
+                "Put the note back at that path. {}. Then move it again",
+                self.settle_step()
+            )
         } else {
             let fixture = "Put the note back at that path, run google drain, then move it again";
             self.remedy(sim, || fixture.to_owned())
@@ -403,7 +406,7 @@ impl Record {
         if status == "prepared" {
             ensure!(
                 !retry,
-                "prepared record {id} cannot be retried. Check the original note and outbox, then run google drain instead"
+                "prepared record {id} cannot be retried. Check the original note and outbox, then run google drain --dry-run, which shows its next step"
             );
             let conflicts = self.preparation_conflicts(sim);
             ensure!(
@@ -1036,7 +1039,7 @@ impl Workspace {
         for key in ["googleTaskId", "googleTaskListId"] {
             ensure!(
                 doc.field(key).is_none_or(|v| v.is_string() || v.is_null()),
-                "invalid {key} in {path:?}. Restore a single ID or remove the field, then rerun google drain"
+                "invalid {key} in {path:?}. Restore a single ID or remove the field, then run google drain --dry-run again"
             );
         }
         Ok(doc)
@@ -1490,14 +1493,9 @@ impl Workspace {
     /// provider call is held instead.
     pub fn drain(&self, named: &[String], settle_only: bool) -> Result<DrainReport> {
         let sim = Simulation::open(self, true)?;
-        let (flag, act) = if settle_only {
-            (" --settle-only", "settle")
-        } else {
-            ("", "send")
-        };
         ensure!(
             !sim.live() || !named.is_empty(),
-            "with provider gws, google drain takes only the records it is given, so nothing was sent or changed. Run `{atask} google drain --dry-run{flag}`, check the outcome of every record, then pass the name it shows for each record to {act}: `{atask} google drain{flag} -- NAME...`. \"Rules for every live drain\" in docs/live-run.md says which drains are allowed{note}",
+            "with provider gws a drain takes only the records it is given, so nothing was sent or changed. Run `{atask} google drain --dry-run --settle-only`, check the outcome of every record, then pass the name it shows for each record to settle: `{atask} google drain --settle-only -- NAME...`. Until issue #52 is done, docs/live-run.md allows a drain that sends only in step 5 of \"The first live run\"{note}",
             atask = command(&self.root),
             note = command_note(&self.root)
         );
@@ -1739,7 +1737,7 @@ impl Workspace {
                                         path,
                                         &old,
                                         new,
-                                        "task changed. Inspect the note before resuming google drain",
+                                        "task changed. Inspect the note, then run google drain --dry-run, which shows the next step",
                                     )
                                 })
                             })
@@ -1790,7 +1788,7 @@ fn discard_failure_names_the_recovery_command_for_each_status() {
     fs::create_dir(dir.path().join(".maru")).unwrap();
     fs::write(dir.path().join("atask-fixture.json"), "{}").unwrap();
     let ws = Workspace::open_fixture(dir.path()).unwrap();
-    let prepared = "cannot remove unsent prepared record pending. Check outbox permissions and run google drain again";
+    let prepared = "cannot remove unsent prepared record pending. Check outbox permissions and run google drain --dry-run, which shows its next step";
     let superseded = "cannot remove superseded record pending. Check outbox permissions and run calendar sync --dry-run";
     for (status, op, message) in [
         ("prepared", "upsert", prepared),

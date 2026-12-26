@@ -75,12 +75,23 @@ const SIGN_IN: &str = not_yet!(
 const NOT_STARTED: &str =
     not_yet!("gws could not be started. Nothing was applied. Check task_management.gws_binary");
 
+/// The same five values as builds between 0.2.0 and issue #46 saved them. They
+/// tell the reader to retry, so nothing writes them any more, but a record that
+/// has one was refused just the same.
+const EARLIER_NO_EFFECT: [&str; 5] = [
+    "provider rejected the request as invalid. Nothing was applied. Inspect the queued payload in the record file, since google retry sends it again unchanged. Before any retry, check that the original note of an insert or update is still at the record's taskPath (put it back if it moved; if another note is there, do not retry)",
+    "provider rate limited. Nothing was applied. Wait for the limit to reset. Next, check that the original note of an insert or update is still at the record's taskPath (put it back if it moved; if another note is there, do not retry), then run google retry with this id",
+    "provider API disabled. Nothing was applied. Enable the Google Calendar or Tasks API for the gws project and wait a few minutes. Next, check that the original note of an insert or update is still at the record's taskPath (put it back if it moved; if another note is there, do not retry), then run google retry with this id",
+    "provider login expired. Nothing was applied. Sign in to gws again with the same account. Next, check that the original note of an insert or update is still at the record's taskPath (put it back if it moved; if another note is there, do not retry), then run google retry with this id",
+    "gws could not be started. Nothing was applied. Check task_management.gws_binary. Next, check that the original note of an insert or update is still at the record's taskPath (put it back if it moved; if another note is there, do not retry), then run google retry with this id",
+];
+
 /// Whether a lastError value is a recognized no-effect failure.
 pub(crate) fn no_effect(error: &str) -> bool {
     matches!(
         error,
         BAD_REQUEST | RATE_LIMITED | API_DISABLED | SIGN_IN | NOT_STARTED
-    )
+    ) || EARLIER_NO_EFFECT.contains(&error)
 }
 
 /// Whether a lastError value is a structured refusal for missing permission.
@@ -88,7 +99,10 @@ pub(crate) fn no_effect(error: &str) -> bool {
 pub(crate) fn permission_denied(error: &str) -> bool {
     matches!(
         error,
-        PERMISSION_DENIED | CALENDAR_SCOPE_DENIED | TASKS_PERMISSION_DENIED
+        PERMISSION_DENIED
+            | EARLIER_PERMISSION_DENIED
+            | CALENDAR_SCOPE_DENIED
+            | TASKS_PERMISSION_DENIED
     )
 }
 
@@ -100,6 +114,8 @@ const UNKNOWN: &str = "provider_outcome_unknown:";
 /// advice here may switch accounts: a drain sends every record with the
 /// current login, and `primary` and `@default` would then name other places.
 const PERMISSION_DENIED: &str = "provider_permission_denied: the signed-in account may not change this event or calendar. Ask the calendar owner for edit access (\"Make changes to events\"), or for an event you do not organize, ask its organizer to allow the change or to make it. Do not switch gws to another account, since every record would then go to that login";
+/// The same value as builds between 0.2.0 and issue #46 saved it.
+const EARLIER_PERMISSION_DENIED: &str = "provider_permission_denied: the signed-in account may not change this event or calendar. Ask the calendar owner for edit access (\"Make changes to events\"), or for an event you do not organize, ask its organizer to allow the change or to make it. Do not switch gws to another account, since google drain sends every queued record with that login";
 /// The login itself lacks the Calendar write scope, whoever owns the event.
 const CALENDAR_SCOPE_DENIED: &str = "provider_permission_denied: the gws login may not write to Google Calendar. Sign in to gws again with the same account granting the Google Calendar scope (https://www.googleapis.com/auth/calendar), and check the account may edit this calendar";
 /// Tasks has no shared owner to ask: a denial means the gws login lacks the

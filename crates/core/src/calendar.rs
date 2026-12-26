@@ -101,7 +101,7 @@ impl Ledger {
                 entry["calendarId"] != dest
                     || entry["relPath"] != path
                     || Some(event.as_str()) == receipt,
-                "calendar note {path:?} already has a ledger event {event}. Restore the backref or drain its planned delete and run calendar sync --dry-run again"
+                "calendar note {path:?} already has a ledger event {event}. Restore the backref to keep the event, then run calendar sync --dry-run again. Without it that preview shows the delete of the event, and this note gets no new event before that delete is synced"
             );
         }
         Ok(())
@@ -200,12 +200,12 @@ impl Ledger {
         let (_, dest) = sim.destination(None)?;
         if let Some(id) = receipt {
             let target = if ws.fixture_note(path)?.try_exists().with_context(|| {
-                format!("cannot inspect {path:?}. Restore read access before running google drain")
+                format!("cannot inspect {path:?}. Restore read access, then run google drain --dry-run again")
             })? {
                 path.to_owned()
             } else {
                 live_owner(ws, sim, id, dest, true)
-                    .with_context(|| format!("calendar upsert {} has no note at {path:?}. Restore the original note or reconcile its move, then run google drain", r["id"]))?
+                    .with_context(|| format!("calendar upsert {} has no note at {path:?}. Restore the original note or reconcile its move, then run google drain --dry-run again", r["id"]))?
             };
             let entry = &self.0["events"][id];
             ensure!(
@@ -251,7 +251,7 @@ impl Ledger {
         );
         // The queued times are stale. A verified receipt still settles locally.
         if receipt.is_none() && !cancelled(&doc) && all_day(&doc, path)? {
-            anyhow::bail!(all_day_hold(original, path, sim.live()));
+            anyhow::bail!(all_day_hold(original, path, sim.live(), true));
         }
         // An upsert may fill missing links only on its original note.
         Ok(vec![path.to_owned()])
@@ -392,19 +392,25 @@ fn all_day(doc: &Document, path: &str) -> Result<bool> {
         .is_some_and(|s| NaiveDate::parse_from_str(&s, "%Y-%m-%d").is_ok()))
 }
 
-fn all_day_hold(id: &str, path: &str, live: bool) -> String {
-    let (what, delete) = if id.is_empty() {
-        ("an event is queued".to_owned(), "")
-    } else if live {
-        (
-            format!("event {id} is synced"),
-            ". To delete the event instead, set status: cancelled and keep the note at this path until any queued update or delete of the event is synced. If calendar sync --dry-run then shows the delete of this event, it can be published and sent only with the whole plan, in \"The first live run\" of docs/live-run.md, which reviews and approves every action of the plan. After that run no other live change is allowed before issue #52",
-        )
+// `queued`: a change of the event waits for a call. With gws that call is
+// banned until issue #52, and a deletion could only go out after it.
+fn all_day_hold(id: &str, path: &str, live: bool, queued: bool) -> String {
+    let what = if id.is_empty() {
+        "an event is queued".to_owned()
     } else {
-        (
-            format!("event {id} is synced"),
-            ". To delete the event instead, set status: cancelled and keep the note at this path until google drain has sent any queued update, then run calendar sync --simulate and google drain",
-        )
+        format!("event {id} is synced")
+    };
+    let delete = match (live, queued) {
+        (true, true) => {
+            " and keep the queued change held: docs/live-run.md does not allow sending it, or deleting the event instead, before issue #52"
+        }
+        (true, false) => {
+            ". To delete the event instead, set status: cancelled and keep the note at this path. If calendar sync --dry-run then shows the delete of this event, it can be published and sent only with the whole plan, in \"The first live run\" of docs/live-run.md, which reviews and approves every action of the plan. After that run no other live change is allowed before issue #52"
+        }
+        (false, _) if id.is_empty() => "",
+        (false, _) => {
+            ". To delete the event instead, set status: cancelled and keep the note at this path until google drain has sent any queued update, then run calendar sync --simulate and google drain"
+        }
     };
     format!(
         "{what}, but {path:?} is now an all-day note, which is not supported. Restore a time in calendarStart{delete}"
@@ -608,7 +614,7 @@ fn read_note(ws: &Workspace, path: &str) -> Result<Document> {
 }
 
 fn read_replay_note(ws: &Workspace, path: &str) -> Result<Document> {
-    calendar_note(ws, path, "rerun google drain")
+    calendar_note(ws, path, "run google drain --dry-run again")
 }
 
 fn calendar_note(ws: &Workspace, path: &str, next_step: &str) -> Result<Document> {
@@ -945,7 +951,12 @@ fn plan_sync(
     let hold_reason = |id: &str, path: &str| {
         let paths = &links[id];
         if paths.len() == 1 {
-            return all_day_hold(id, path, sim.live());
+            // A receipt needs no call, so its record does not count as waiting.
+            let queued = pending.iter().any(|r| {
+                !sim.has_receipt(r.id())
+                    && (r.data["googleTaskId"] == id || r.data["taskPath"] == path)
+            });
+            return all_day_hold(id, path, sim.live(), queued);
         }
         format!(
             "event {id} is linked by {}. Keep its calendarEventId on one note, then run calendar sync --dry-run again",

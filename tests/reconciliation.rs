@@ -113,26 +113,36 @@ fn live_client(root: &Path) -> Option<PathBuf> {
         .then(|| PathBuf::from(bin.trim()))
 }
 // Issue #46: with gws, no text may lead to a send that docs/live-run.md does
-// not allow yet. One that names such a step also names issue #52.
+// not allow yet. Only a sentence that names issue #52 may name such a step, and
+// even that one gives no command that sends.
 fn no_live_send(root: &Path, text: &str) {
     const STEPS: &[&str] = &[
         "clear lastError",
         "clear any error",
         "google retry",
-        "then google drain",
-        "google drain again",
-        "google drain when due",
+        "google drain",
         "after binding",
         "fixture",
         "matching receipt and run",
         "confirmed or released",
         "Q1 describes",
+        "drain its",
     ];
-    // A drain with an option is a view or a settlement.
-    let text = &text.replace("google drain --", "");
-    if live_client(root).is_some() && !text.contains("#52") {
-        for step in STEPS {
-            assert!(!text.contains(step), "leads to a live send: {text}");
+    // Only these two drains send nothing. `google drain -- NAME` does send.
+    let text = &["--dry-run", "--settle-only"]
+        .iter()
+        .fold(text.to_owned(), |t, option| {
+            t.replace(&format!("google drain {option}"), "")
+        });
+    if live_client(root).is_some() {
+        for sentence in text.split(". ") {
+            for step in STEPS {
+                let command = step.starts_with("google ");
+                assert!(
+                    !sentence.contains(step) || !command && sentence.contains("#52"),
+                    "leads to a live send: {text}"
+                );
+            }
         }
     }
 }
@@ -1889,7 +1899,7 @@ fn every_prepared_operation_is_held_even_after_a_move_or_a_local_delete() {
         refused(
             root,
             &["google", "retry", "unconfirmed"],
-            "run google drain instead",
+            "run google drain --dry-run, which shows its next step",
         );
         assert_eq!(snapshot(root), before);
         if op == "delete" {
@@ -4762,6 +4772,60 @@ fn gws_confirmed_insert_settles_without_another_call() {
     assert_eq!(stub.calls().len(), 1, "{:?}", stub.calls());
 }
 
+// Builds between 0.2.0 and issue #46 saved six of these errors with another
+// remedy. A record that has one is held exactly like the same failure now.
+#[cfg(unix)]
+#[test]
+fn gws_holds_an_earlier_wording_like_the_present_one() {
+    use gws_stub::*;
+    use std::os::unix::fs::PermissionsExt;
+    const NOTE: &str = ", check that the original note of an insert or update is still at the record's taskPath (put it back if it moved; if another note is there, do not retry)";
+    let next = |cause: &str| format!("{cause}. Next{NOTE}, then run google retry with this id");
+    for (mode, earlier) in [
+        ("bad", format!("provider rejected the request as invalid. Nothing was applied. Inspect the queued payload in the record file, since google retry sends it again unchanged. Before any retry{NOTE}")),
+        ("rate", next("provider rate limited. Nothing was applied. Wait for the limit to reset")),
+        ("disabled", next("provider API disabled. Nothing was applied. Enable the Google Calendar or Tasks API for the gws project and wait a few minutes")),
+        ("auth", next("provider login expired. Nothing was applied. Sign in to gws again with the same account")),
+        ("missing", next("gws could not be started. Nothing was applied. Check task_management.gws_binary")),
+        ("organizer", "provider_permission_denied: the signed-in account may not change this event or calendar. Ask the calendar owner for edit access (\"Make changes to events\"), or for an event you do not organize, ask its organizer to allow the change or to make it. Do not switch gws to another account, since google drain sends every queued record with that login".into()),
+    ] {
+        let stub = Stub::new();
+        let tmp = live(&json!({"notes":{(ONE):TIMED}}), &stub);
+        let root = tmp.path();
+        ok(root, PUBLISH);
+        let id = pending_for(root, ONE)["id"].as_str().unwrap().to_owned();
+        if mode == "missing" {
+            // A file that cannot be run is still a valid gws_binary.
+            let file = fs::Permissions::from_mode(0o644);
+            fs::set_permissions(stub.bin(), file).unwrap();
+            run(root, DRAIN);
+        } else {
+            stub.mode(mode);
+            run(root, DRAIN);
+        }
+        let mut record = get(root, &record_path(&id));
+        assert_ne!(record["lastError"], earlier, "{mode}");
+        let calls = stub.calls().len();
+        // What the view, the drain, the preview and a retry say about it.
+        let says = || {
+            let why = ok(root, DRAIN)["held"][&id].clone();
+            assert!(why.as_str().unwrap().contains(&stays_held(&id)), "{why}");
+            assert_eq!(ok(root, PREVIEW)["held"][&id], why, "{mode}");
+            let file = root.join(record_path(&id));
+            let before = fs::read(&file).unwrap();
+            let retry = cli(root, &["google", "retry", &id]).output().unwrap();
+            let end = (retry.status.success(), String::from_utf8(retry.stderr));
+            fs::write(file, before).unwrap();
+            (why, end)
+        };
+        let now = says();
+        record["lastError"] = json!(earlier);
+        save(root, &record_path(&id), &record);
+        assert_eq!(says(), now, "{mode}");
+        assert_eq!(stub.calls().len(), calls, "{mode}");
+    }
+}
+
 // Only an unknown provider outcome can be confirmed. An unrecognized
 // lastError with nothing sent keeps its own recovery and gains no receipt.
 #[cfg(unix)]
@@ -5311,27 +5375,32 @@ mod gws_recovery {
         Err(error)
     }
 
-    // Runs one printed step. A drain without names is refused and prints the
-    // view, which shows the names to pass, and the drain that takes them. Both
-    // are run as printed, from another directory.
+    // Runs one step. A drain without names is refused and prints the view,
+    // which shows the names to pass, and the drain that only settles them. Both
+    // are run as printed, from another directory. The refusal never prints a
+    // drain that sends, so that one is written out here.
     fn paste(root: &Path, step: &str, at: &str) {
         let mut command = format!("atask --workspace . {step}");
         if step.starts_with("google drain") {
             let unchanged = snapshot(root);
             let error = shell(root, &command, "").expect_err(at);
             let printed: Vec<_> = error.split('`').skip(1).step_by(2).collect();
-            // The refusal keeps the mode, or its example could send a record.
-            let flag = step.strip_prefix("google drain").unwrap();
             assert_eq!(printed.len(), 2, "{at}: {error}");
-            assert!(printed[0].ends_with(&format!("--dry-run{flag}")), "{error}");
+            assert!(printed[0].ends_with("--dry-run --settle-only"), "{error}");
             assert!(
-                printed[1].ends_with(&format!("drain{flag} -- NAME...")),
+                printed[1].ends_with("drain --settle-only -- NAME..."),
                 "{error}"
             );
             shell(root, &format!("cd / && {}", printed[0]), "")
                 .unwrap_or_else(|e| panic!("{at}: {}: {e}", printed[0]));
             assert_eq!(snapshot(root), unchanged, "{at}");
-            command = format!("cd / && {}", printed[1]).replace("NAME...", &names(root).join(" "));
+            let settle = printed[1].replace("NAME...", &names(root).join(" "));
+            let drain = if step == "google drain" {
+                settle.replace(" --settle-only", "")
+            } else {
+                settle
+            };
+            command = format!("cd / && {drain}");
         }
         shell(root, &command, "").unwrap_or_else(|e| panic!("{at}: {command}: {e}"));
     }
@@ -5630,9 +5699,13 @@ mod gws_recovery {
                 record.as_object_mut().unwrap().remove("lastError");
                 save(root, &file, &record);
                 let calls = stub.calls().len();
-                let report = viewed_drain(root, &[]);
+                // This also compares a calendar hold with the sync preview.
+                let report = ok(root, DRAIN);
                 let why = report["held"][&id].as_str().unwrap();
                 assert!(why.contains(&stays_held(&id)), "{op}, {status}: {why}");
+                if op != "task complete" {
+                    assert_eq!(ok(root, PREVIEW)["held"][&id], why, "{op}, {status}");
+                }
                 assert_eq!(stub.calls().len(), calls, "{op}, {status}");
             }
         }
@@ -6499,7 +6572,10 @@ mod gws_recovery {
             .unwrap();
         let error = String::from_utf8(out.stderr).unwrap();
         assert!(!out.status.success(), "{error}");
-        assert!(error.contains("google drain --dry-run`"), "{error}");
+        assert!(
+            error.contains("google drain --dry-run --settle-only`"),
+            "{error}"
+        );
         assert_eq!(snapshot(root), all);
         assert_eq!(stub.calls().len(), 0);
 
@@ -8136,6 +8212,27 @@ fn only_gws_waits_for_the_outbox_before_it_publishes() {
     assert!(stub.calls().is_empty());
 }
 
+// The preview shows the delete that a lost link leads to, and its hold does not
+// ask for a drain that is not allowed.
+#[cfg(unix)]
+#[test]
+fn gws_holds_a_note_that_lost_its_link_without_naming_a_drain() {
+    use gws_stub::*;
+    let stub = Stub::new();
+    let mut entry = parse(TRACKED)["ledger"]["events"]["evt-a"].clone();
+    entry["relPath"] = json!(ONE);
+    let tmp = live(
+        &json!({"notes":{(ONE):TIMED},"ledger":{"schema":1,"events":{"evt-a":entry}}}),
+        &stub,
+    );
+    let plan = ok(tmp.path(), PREVIEW);
+    let why = plan["held"][format!("calendarInsert:{ONE}")]
+        .as_str()
+        .unwrap();
+    assert!(why.contains("before that delete is synced"), "{plan}");
+    assert_eq!(plan["counts"]["deletes"], 1, "{plan}");
+}
+
 // Nobody reviewed dropping the queued delete, so on the real client it waits.
 #[cfg(unix)]
 #[test]
@@ -8173,29 +8270,42 @@ fn gws_holds_the_queued_delete_of_a_note_that_is_live_again() {
     put(root, ONE, &linked(ALL_DAY, "evt-a"));
     let plan = ok(root, PREVIEW);
     let why = plan["held"]["calendarEvent:evt-a"].as_str().unwrap();
-    assert!(why.contains("queued update or delete"), "{plan}");
+    assert!(why.contains(ALL_DAY_WAITS), "{plan}");
     held(root, &id, "has a live note");
 
-    // The delete goes out once the note no longer claims the event, and no
-    // second one is left to queue.
+    // The mechanism stays: the delete goes out once the note no longer claims
+    // the event, and no second one is left to queue.
     put(root, ONE, &cancelled);
     assert_eq!(ok(root, DRAIN)["synced"], json!([id]));
     assert_eq!(ok(root, PREVIEW)["counts"]["deletes"], 0);
     assert_eq!(stub.calls().len(), 1);
 }
 
+// The hold of an all-day note whose event still has a change waiting.
+#[cfg(unix)]
+const ALL_DAY_WAITS: &str = "keep the queued change held: docs/live-run.md does not allow sending it, or deleting the event instead, before issue #52";
+
+// A deletion could only go out after the change that already waits, so with
+// gws the message offers it only while nothing does.
 #[cfg(unix)]
 #[test]
-fn gws_deletes_an_all_day_event_in_the_order_the_message_prints() {
+fn gws_offers_the_delete_of_an_all_day_event_only_when_nothing_waits() {
     use gws_stub::*;
     let stub = Stub::new();
     let mut entry = parse(TRACKED)["ledger"]["events"]["evt-a"].clone();
     entry["relPath"] = json!(ONE);
-    let tmp = live(
-        &json!({"notes":{(ONE):linked(TIMED, "evt-a")},
-            "ledger":{"schema":1,"events":{"evt-a":entry}}}),
-        &stub,
-    );
+    let tracked = json!({"notes":{(ONE):linked(TIMED, "evt-a")},
+        "ledger":{"schema":1,"events":{"evt-a":entry}}});
+
+    // A queued insert, which has no event yet.
+    let tmp = live(&json!({"notes":{(ONE):TIMED}}), &stub);
+    let root = tmp.path();
+    ok(root, PUBLISH);
+    let queued = pending_for(root, ONE)["id"].as_str().unwrap().to_owned();
+    put(root, ONE, ALL_DAY);
+    held(root, &queued, ALL_DAY_WAITS);
+
+    let tmp = live(&tracked, &stub);
     let root = tmp.path();
     put(
         root,
@@ -8206,26 +8316,38 @@ fn gws_deletes_an_all_day_event_in_the_order_the_message_prints() {
     let queued = pending_for(root, ONE)["id"].as_str().unwrap().to_owned();
     let all_day = linked(ALL_DAY, "evt-a");
     put(root, ONE, &all_day);
-    let steps = "until any queued update or delete of the event is synced. If calendar sync --dry-run then shows the delete of this event, it can be published and sent only with the whole plan";
-    held(root, &queued, steps);
+    // Both the drain and the preview say so, for the record and the event.
+    held(root, &queued, ALL_DAY_WAITS);
     let plan = ok(root, PREVIEW);
-    let event = plan["held"]["calendarEvent:evt-a"].as_str().unwrap();
-    assert!(event.contains(steps), "{plan}");
+    for key in [&queued, "calendarEvent:evt-a"] {
+        let why = plan["held"][key].as_str().unwrap();
+        assert!(why.contains(ALL_DAY_WAITS), "{plan}");
+        assert!(!why.contains("status: cancelled"), "{plan}");
+    }
+    assert!(stub.calls().is_empty());
 
+    // With nothing waiting, as printed: cancel the note, then the whole plan.
+    let tmp = live(&tracked, &stub);
+    let root = tmp.path();
+    put(root, ONE, &all_day);
+    let plan = ok(root, PREVIEW);
+    let why = plan["held"]["calendarEvent:evt-a"].as_str().unwrap();
+    assert!(
+        why.contains("set status: cancelled and keep the note at this path. If calendar sync --dry-run then shows the delete of this event, it can be published and sent only with the whole plan"),
+        "{plan}"
+    );
     put(
         root,
         ONE,
         &all_day.replacen("---\n", "---\nstatus: cancelled\n", 1),
     );
-    let report = viewed_drain(root, &[&name_of(root, &queued)]);
-    assert_eq!(report["synced"], json!([queued]));
     let plan = ok(root, PREVIEW);
     assert_eq!(plan["counts"]["deletes"], 1, "{plan}");
     ok(root, &publish_reviewed(&plan));
     let delete = pending_for(root, ONE)["id"].as_str().unwrap().to_owned();
     viewed_drain(root, &[&name_of(root, &delete)]);
     assert_eq!(get(root, LEDGER)["events"], json!({}));
-    assert_eq!(stub.calls().len(), 2);
+    assert_eq!(stub.calls().len(), 1);
 }
 
 // Steps 1 to 6 of "The first live run" in docs/live-run.md, from a workspace
@@ -8235,7 +8357,19 @@ fn gws_deletes_an_all_day_event_in_the_order_the_message_prints() {
 fn the_first_live_run_works_in_the_order_it_is_written() {
     use gws_stub::*;
     let stub = Stub::new();
-    let tmp = live(&json!({"notes":{(ONE):TIMED}}), &stub);
+    const THREE: &str = "tasks/active/three.md";
+    let mut events = json!({});
+    for (event, path) in [("evt-patch", TWO), ("evt-delete", THREE)] {
+        events[event] = parse(TRACKED)["ledger"]["events"]["evt-a"].clone();
+        events[event]["relPath"] = json!(path);
+    }
+    let edited = linked(&TIMED.replace("Initial", "Edited"), "evt-patch");
+    let gone = linked(TIMED, "evt-delete").replacen("---\n", "---\nstatus: cancelled\n", 1);
+    let tmp = live(
+        &json!({"notes":{(ONE):TIMED,(TWO):edited,(THREE):gone},
+            "ledger":{"schema":1,"events":events}}),
+        &stub,
+    );
     let root = tmp.path();
     let configured = fs::read_to_string(root.join("workspace.config.yaml")).unwrap();
     let plain: String = configured
@@ -8264,16 +8398,42 @@ fn the_first_live_run_works_in_the_order_it_is_written() {
     assert_eq!(outcomes(), [json!("none")]);
     let plan = ok(root, PREVIEW);
     ok(root, &publish_reviewed(&plan));
-    let sends = outcomes().iter().filter(|o| **o == "send").count();
-    assert_eq!(json!(sends), plan["counts"]["inserts"]);
-    let id = pending_for(root, ONE)["id"].as_str().unwrap().to_owned();
-    let report = viewed_drain(root, &[&name_of(root, &id)]);
-    assert_eq!(report["synced"], json!([id]));
+    let view = ok(root, VIEW);
+    let sends = view["records"].as_array().unwrap().iter();
+    let sends: Vec<_> = sends.filter(|r| r["outcome"] == "send").collect();
+    let sum = ["inserts", "patches", "deletes"].map(|k| plan["counts"][k].as_u64().unwrap());
+    assert_eq!(sum, [1, 1, 1], "{plan}");
+    assert_eq!(sends.len(), 3, "{view}");
+    // Step 5: each record is one insert, patch or delete of the plan.
+    let rows = ok(root, STATUS);
+    let mut actions = plan["actions"].as_array().unwrap().clone();
+    for send in &sends {
+        assert!(send["reason"].is_null(), "{send}");
+        let row = rows.as_array().unwrap().iter();
+        let row = row.clone().find(|r| r["id"] == send["id"]).unwrap();
+        let at = actions.iter().position(|a| {
+            let op = match a["action"].as_str().unwrap() {
+                "insert" | "patch" => "calendarUpsert",
+                "delete" => "calendarDelete",
+                _ => return false,
+            };
+            row["op"] == op
+                && row["taskPath"] == a["relPath"]
+                && row["calendarId"] == plan["destination"]
+                && row["googleTaskId"].as_str().unwrap() == a["eventId"].as_str().unwrap_or("")
+        });
+        let action = actions.remove(at.unwrap_or_else(|| panic!("{row} {plan}")));
+        let record = get(root, &record_path(row["id"].as_str().unwrap()));
+        assert_eq!(record["calendar"], action["calendar"], "{record} {action}");
+    }
+    let names: Vec<_> = sends.iter().map(|r| r["name"].as_str().unwrap()).collect();
+    let report = viewed_drain(root, &names);
+    assert_eq!(report["synced"].as_array().unwrap().len(), 3, "{report}");
     let after = ok(root, PREVIEW);
     for key in ["inserts", "patches", "deletes", "pending"] {
         assert_eq!(after["counts"][key], 0, "{after}");
     }
     assert_eq!(after["held"], json!({}));
     assert!(outcomes().iter().all(|o| *o == "none"));
-    assert_eq!(stub.calls().len(), 1);
+    assert_eq!(stub.calls().len(), 3);
 }
