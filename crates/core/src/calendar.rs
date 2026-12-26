@@ -763,7 +763,7 @@ fn project_receipt(
         let (_, dest) = sim.destination(None)?;
         ledger
             .settle(view, &record.data, &id, dest, &targets)
-            .map_err(|error| anyhow::anyhow!(settlement_failed(&error)))?;
+            .map_err(|error| anyhow::anyhow!(settlement_failed(record, &error)))?;
     }
     Ok(())
 }

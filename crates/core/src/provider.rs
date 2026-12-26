@@ -619,8 +619,8 @@ fn objects(out: &[u8]) -> Vec<Value> {
     scan(out).0
 }
 
-/// Whether an object in one output stream could not be read to its end. A
-/// brace in loose text counts only when a key or nothing follows it.
+/// Whether an object in one output stream could not be read to its end. Any
+/// brace that opens no whole object counts, except in a `{word}` of loose text.
 fn broken(out: &[u8]) -> bool {
     scan(out).1
 }
@@ -639,12 +639,18 @@ fn scan(out: &[u8]) -> (Vec<Value>, bool) {
             }
             _ => {
                 at += 1;
-                let rest = out[at..].trim_ascii_start();
-                broken |= rest.is_empty() || rest[0] == b'"';
+                broken |= !placeholder(&out[at..]);
             }
         }
     }
     (found, broken)
+}
+
+/// Whether the text after a brace is one word and the closing brace, such as
+/// the rest of `{name}` in a warning. No result or error looks like that.
+fn placeholder(rest: &[u8]) -> bool {
+    let word = |b: &u8| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_');
+    rest.iter().find(|b| !word(b)) == Some(&b'}')
 }
 
 /// An error of any shape in either stream contradicts a successful exit.
@@ -774,7 +780,8 @@ fn named_id(streams: &Streams, existing: &str) -> Result<Option<String>, &'stati
     let agree = |id: String| expected.is_none_or(|e| e == id);
     let mut printed = streams.iter().flat_map(|out| objects(out));
     if printed.all(|value| result_id(&value).is_none_or(agree)) {
-        Ok(first)
+        // A saved ID was compared above. A new one becomes the note's link.
+        Ok(first.filter(|id| !existing.is_empty() || google_id(id)))
     } else {
         Err(conflict)
     }
@@ -790,10 +797,18 @@ fn created_id(out: &[u8]) -> Option<String> {
         .find_map(|value| result_id(&value))
 }
 
+/// Google IDs use these characters only, so an unset variable, a quote copied
+/// from JSON output or a stray `--` never becomes a saved ID.
+pub(crate) fn google_id(id: &str) -> bool {
+    id.bytes()
+        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+        && id.bytes().any(|b| b.is_ascii_alphanumeric())
+}
+
+/// The ID as printed. A padded one is not trimmed into another that fits.
 fn result_id(value: &Value) -> Option<String> {
     value["id"]
         .as_str()
-        .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(str::to_owned)
 }
