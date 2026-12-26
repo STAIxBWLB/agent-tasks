@@ -740,7 +740,7 @@ impl Workspace {
         if !record.effect_unrecorded() || r["status"] == "prepared" {
             let next = match record.check_replay(&sim, &ledger, false) {
                 Err(reason) => format!("{reason:#}"),
-                Ok(_) => "Run google drain to send it".into(),
+                Ok(_) => "Check its original note and the rest of google status, then run google drain, which sends a ready record and settles, sends or discards a prepared one. The same drain sends every other ready record".into(),
             };
             bail!(
                 "record {id} is not held with an unrecorded provider outcome, so it cannot be confirmed. {next}"

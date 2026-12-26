@@ -15,13 +15,15 @@ use std::{
     fs,
     io::Read,
     path::PathBuf,
-    process::{Command, Stdio},
+    process::{Command, ExitStatus, Stdio},
     thread,
     time::{Duration, Instant},
 };
 
 pub(crate) const RECEIPTS: &str = ".maru/today/gws-receipts.json";
 const SCHEMA: &str = "atask.gws-receipts.v1";
+// Short, so that a process the client leaves behind is found at once.
+const POLL: Duration = Duration::from_millis(1);
 pub(crate) const DEFAULT_TIMEOUT: u64 = 30;
 pub(crate) const MAX_TIMEOUT: u64 = 300;
 
@@ -37,6 +39,26 @@ pub(crate) enum Called {
     Failed { status: &'static str, error: String },
 }
 
+// The wait for the remedy leaves time for the note to move, and an insert is
+// linked to whatever unlinked note is at its path.
+macro_rules! check_note {
+    ($before:literal, $after:literal) => {
+        concat!(
+            $before,
+            ", check that the original note of an insert or update is still at the record's taskPath (put it back if it moved; if another note is there, do not retry)",
+            $after
+        )
+    };
+}
+macro_rules! retryable {
+    ($cause:literal) => {
+        concat!(
+            $cause,
+            check_note!(". Next", ", then run google retry with this id")
+        )
+    };
+}
+
 /// Recognized lastError values a gws call can leave (outbox.rs `uncertain`
 /// accepts exactly these as "nothing was applied"; every other value holds):
 ///
@@ -48,13 +70,19 @@ pub(crate) enum Called {
 ///
 /// Deliberately unrecognized, so the record stays held for a person:
 /// `provider_outcome_unknown:`, `NOT_FOUND` and `PERMISSION_DENIED`.
-pub(crate) const BAD_REQUEST: &str = "provider rejected the request as invalid. Nothing was applied. Inspect the queued payload in the record file, since google retry sends it again unchanged";
+pub(crate) const BAD_REQUEST: &str = check_note!(
+    "provider rejected the request as invalid. Nothing was applied. Inspect the queued payload in the record file, since google retry sends it again unchanged. Before any retry",
+    ""
+);
 pub(crate) const RATE_LIMITED: &str =
-    "provider rate limited. Nothing was applied. Wait, then run google retry with this id";
-
-const API_DISABLED: &str = "provider API disabled. Nothing was applied. Enable the Google Calendar or Tasks API for the gws project, wait a few minutes, then run google retry with this id";
-const SIGN_IN: &str = "provider login expired. Nothing was applied. Sign in to gws again, then run google retry with this id";
-const NOT_STARTED: &str = "gws could not be started. Nothing was applied. Check task_management.gws_binary, then run google retry with this id";
+    retryable!("provider rate limited. Nothing was applied. Wait for the limit to reset");
+const API_DISABLED: &str = retryable!(
+    "provider API disabled. Nothing was applied. Enable the Google Calendar or Tasks API for the gws project and wait a few minutes"
+);
+const SIGN_IN: &str =
+    retryable!("provider login expired. Nothing was applied. Sign in to gws again");
+const NOT_STARTED: &str =
+    retryable!("gws could not be started. Nothing was applied. Check task_management.gws_binary");
 
 /// Whether a lastError value is a recognized no-effect failure.
 pub(crate) fn no_effect(error: &str) -> bool {
@@ -155,6 +183,7 @@ impl Gws {
     /// its intent; the caller saves it before settling anything locally.
     pub(crate) fn call(&mut self, record: &Value, intent: String) -> Called {
         let key = record["id"].as_str().unwrap().to_owned();
+        let op = record["op"].as_str().unwrap_or_default();
         let existing = record["googleTaskId"]
             .as_str()
             .unwrap_or_default()
@@ -191,23 +220,18 @@ impl Gws {
                 streams: Some(streams),
             } => match named_id(&streams, &existing) {
                 Ok(Some(id)) => Called::Done(id),
-                Ok(None) if existing.is_empty() => {
-                    unknown("gws succeeded without a readable result ID".into())
+                // Google answers a delete with no body, so only its exit
+                // status says it succeeded.
+                Ok(None) if matches!(op, "delete" | "calendarDelete") && !existing.is_empty() => {
+                    Called::Done(existing)
                 }
-                Ok(None) => Called::Done(existing),
+                Ok(None) => unknown("gws succeeded without a readable result ID".into()),
                 Err(conflict) => unknown(format!("gws succeeded but named {conflict}")),
             },
             Run::Exit {
                 code,
                 streams: Some(streams),
-            } => classify(
-                code,
-                &streams,
-                record["op"]
-                    .as_str()
-                    .unwrap_or_default()
-                    .starts_with("calendar"),
-            ),
+            } => classify(code, &streams, op.starts_with("calendar")),
         };
         if let Called::Done(id) = &called {
             self.receipts
@@ -259,16 +283,7 @@ impl Gws {
             child.stderr.take().map(drain),
         ];
         let deadline = Instant::now() + self.timeout;
-        let status = loop {
-            match child.try_wait() {
-                Ok(Some(status)) => break Some(status),
-                Ok(None) if Instant::now() < deadline => {
-                    let left = deadline.saturating_duration_since(Instant::now());
-                    thread::sleep(left.min(Duration::from_millis(20)));
-                }
-                _ => break None,
-            }
-        };
+        let status = finished(&mut child, deadline);
         // The call is over once the client exits. Whatever it left running may
         // still apply the change or fail to, so it is stopped at once and
         // nothing that was printed settles the call.
@@ -302,8 +317,27 @@ impl Gws {
     }
 }
 
+/// The client's exit status, if the exit is seen before the deadline. One seen
+/// later may have happened later, so it counts as a timeout.
+fn finished(child: &mut std::process::Child, deadline: Instant) -> Option<ExitStatus> {
+    loop {
+        let seen = child.try_wait();
+        let left = deadline.saturating_duration_since(Instant::now());
+        match seen {
+            Ok(status) if !left.is_zero() => match status {
+                Some(status) => return Some(status),
+                None => thread::sleep(left.min(POLL)),
+            },
+            _ => return None,
+        }
+    }
+}
+
 /// Whether a process the client started is still running after the client
 /// exited and was reaped. When that cannot be told, it counts as running.
+/// One that ends within `POLL` of the client goes unseen. A success without a
+/// result ID is held for that reason too, but a delete or a printed rejection
+/// is trusted: a client that exits before its processes is not supported.
 fn outlived(child: &std::process::Child, #[cfg(windows)] job: &Option<job::Job>) -> bool {
     #[cfg(unix)]
     {
@@ -361,7 +395,7 @@ fn kill_tree(child: &mut std::process::Child, #[cfg(windows)] job: &Option<job::
 
 /// Collect an exited process for at most two seconds. A process stuck in the
 /// kernel stays unreaped rather than hanging the whole run.
-fn wait_bounded(child: &mut std::process::Child) -> Option<std::process::ExitStatus> {
+fn wait_bounded(child: &mut std::process::Child) -> Option<ExitStatus> {
     let deadline = Instant::now() + Duration::from_secs(2);
     loop {
         match child.try_wait() {
@@ -804,6 +838,20 @@ pub(crate) fn args(r: &Value) -> Vec<String> {
 mod tests {
     use super::*;
 
+    // An exit seen only after the deadline cannot be told from a late one.
+    #[test]
+    fn an_exit_seen_after_the_deadline_is_a_timeout() {
+        let exe = std::env::current_exe().unwrap();
+        let mut child = Command::new(exe)
+            .arg("--list")
+            .stdout(Stdio::null())
+            .spawn()
+            .unwrap();
+        child.wait().unwrap();
+        assert!(finished(&mut child, Instant::now()).is_none());
+        assert!(finished(&mut child, Instant::now() + Duration::from_secs(60)).is_some());
+    }
+
     // A clean exit must not read as a process left behind.
     #[cfg(windows)]
     #[test]
@@ -862,7 +910,7 @@ mod tests {
         };
         assert!(exited && stopped && start.elapsed() < Duration::from_secs(8));
         // Left alone, the child would write this about 8s after it started.
-        thread::sleep(Duration::from_secs(7));
+        thread::sleep(Duration::from_secs(13).saturating_sub(start.elapsed()));
         assert!(!dir.path().join("late").exists());
     }
 

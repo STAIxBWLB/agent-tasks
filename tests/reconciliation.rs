@@ -3379,7 +3379,8 @@ case "$mode" in
   ok)
     case "$*" in
       *" insert "*) n=$(wc -l < "$here/log" | tr -d ' '); printf '{{"id":"evt-%s"}}\n' "$n" ;;
-      *) printf '{{}}\n' ;;
+      *" delete "*) ;;
+      *) printf '%s\n' "$*" | sed -nE 's/.*"(eventId|task)":("[^"]*").*/{{"id":\2}}/p' ;;
     esac ;;
   bad) printf '{{"error":{{"code":400,"message":"Invalid argument"}}}}\n' >&2; exit 1 ;;
   disabled) printf '{{"error":{{"code":403,"errors":[{{"reason":"accessNotConfigured"}}]}}}}\n' >&2; exit 1 ;;
@@ -3408,6 +3409,8 @@ case "$mode" in
   worker) (sleep 0.5; echo x > "$here/effect"; printf '{{"id":"evt-late"}}\n') & ;;
   quietworker) (sleep 0.5; echo x > "$here/effect") >/dev/null 2>&1 & ;;
   refusedworker) (sleep 0.5; echo x > "$here/effect") >/dev/null 2>&1 & printf '{{"error":{{"code":429}}}}\n' >&2; exit 1 ;;
+  silent) ;;
+  quickworker) (echo x > "$here/effect") >/dev/null 2>&1 & ;;
   torn) printf '{{"id":"evt-torn"}}\n'; printf '{{"error":{{"code":500}}}}\n' >&2 ;;
 esac
 "#,
@@ -3581,6 +3584,15 @@ fn gws_failures_map_to_recognized_states_without_leaking_output() {
         assert_eq!(record["status"], status, "{mode}: {record}");
         assert!(
             record["lastError"].as_str().unwrap().starts_with(error),
+            "{mode}: {record}"
+        );
+        // Every message that says to retry says to check the note first.
+        assert_eq!(
+            record["lastError"]
+                .as_str()
+                .unwrap()
+                .contains("original note of an insert or update is still at the record's taskPath"),
+            failed,
             "{mode}: {record}"
         );
         assert_eq!(record["googleTaskId"], "", "{mode}");
@@ -4035,18 +4047,23 @@ fn gws_work_left_behind_never_lands_or_settles() {
 }
 
 // An error printed beside the ID contradicts it, and a saved ID does not make
-// that output, or another item's ID, a success.
+// that output, another item's ID or no output at all a success.
 #[cfg(unix)]
 #[test]
 fn gws_error_beside_an_id_stays_unknown() {
     use gws_stub::*;
     const EXITED: &str = "provider_outcome_unknown: gws reported an error and exited with status 0";
+    const SILENT: &str = "provider_outcome_unknown: gws succeeded without a readable result ID";
     const OTHER: &str =
         "provider_outcome_unknown: gws succeeded but named another item than the saved ID";
     for (patch, mode, reason) in [
         (false, "torn", EXITED),
         (true, "torn", EXITED),
         (true, "other", OTHER),
+        (true, "silent", SILENT),
+        // Whether this worker is seen or is already gone, the call is held.
+        (false, "quickworker", "provider_outcome_unknown: gws "),
+        (true, "quickworker", "provider_outcome_unknown: gws "),
     ] {
         let stub = Stub::new();
         let tmp = live(&json!({"notes":{(ONE):TIMED}}), &stub);
@@ -4080,6 +4097,15 @@ fn gws_results_that_disagree_stay_unknown() {
     const NONE: &str = "provider_outcome_unknown: gws succeeded without a readable result ID";
     // A result cut off inside an attendee names no item.
     let torn = r#"{"attendees":[{"id":"evt-2"}"#;
+    let whole = serde_json::to_string_pretty(&json!({
+        "kind": "calendar#event",
+        "creator": {"id": "person-1", "self": true},
+        "attendees": [{"id": "person-2"}, {"id": "person-3"}],
+        "conferenceData": {"conferenceId": "abc", "entryPoints": [{"id": "evt-2"}]},
+        "id": "evt-1",
+        "status": "confirmed",
+    }))
+    .unwrap();
     for (patch, say, tell, reason) in [
         (false, format!("{same}{other}"), "", Some(MANY)),
         (false, format!("{same}\n{same}"), "", None),
@@ -4092,6 +4118,9 @@ fn gws_results_that_disagree_stay_unknown() {
         (true, format!("{same}{other}"), "", Some(OTHER)),
         (true, format!("{{}}\n{other}"), "", Some(OTHER)),
         (true, format!("{same}{same}"), "", None),
+        // The real client prints the whole event, with IDs of other things.
+        (false, whole.clone(), "", None),
+        (true, whole, "", None),
         (true, same.into(), other, Some(OTHER)),
         (true, "{}".into(), other, Some(OTHER)),
     ] {
@@ -4475,6 +4504,7 @@ mod gws_recovery {
                 let (_outer, root) = stuck("prepared", marker);
                 let error = refused(&root, remote, &at);
                 assert!(error.contains("not held with an unrecorded"), "{error}");
+                assert!(!error.contains("to send it"), "{error}");
             }
             // Nothing says an unrecognized error had an effect, so it cannot
             // be confirmed. Its plain-text steps must work as well.
