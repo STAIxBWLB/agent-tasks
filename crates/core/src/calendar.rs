@@ -790,9 +790,16 @@ fn plan_sync(
     let mut failed = BTreeMap::new();
     // Only a live drain keeps to the order of its receipts.
     let mut unsettled = Vec::new();
-    for record in &pending {
+    for record in records.iter().filter(|r| r.data["status"] != "synced") {
         let id = record.id();
         if !sim.has_receipt(id) {
+            continue;
+        }
+        if !record.calendar() {
+            // Its own hold is not listed here, but it can hold calendar records.
+            if sim.live() && sim.receipt(&record.data).is_err() {
+                unsettled.extend(Unsettled::new(&view, sim, record));
+            }
             continue;
         }
         if let Some(reason) = Unsettled::blocks(&unsettled, &view, sim, &after, record) {
@@ -826,7 +833,12 @@ fn plan_sync(
     let insert_waits = Holds::inspect(ws, sim, ledger, records)
         .calendar_insert
         .is_some();
-    let mut receipt_ids = BTreeSet::new();
+    // Reserve every item a stored receipt names, also if it no longer matches its
+    // record. An independent adoption must not publish an unverified binding.
+    let mut receipt_ids: BTreeSet<_> = (records.iter())
+        .filter(|r| r.data["status"] != "synced")
+        .filter_map(|r| sim.receipt_result(r.id()).map(str::to_owned))
+        .collect();
     let mut replays = Vec::new();
     for record in &pending {
         if record.link_retry(sim, &after) {
@@ -838,13 +850,8 @@ fn plan_sync(
             && record.data["googleTaskId"] == ""
             && sim.has_receipt(record.id())
         {
-            // Reserve the fake insert ID even for a damaged receipt. An
-            // independent adoption must not publish an unverified binding.
+            // The fixture's own ID, in case the stored result was damaged.
             receipt_ids.insert(format!("fake-{}", crate::revision(record.id().as_bytes())));
-            // A live or confirmed receipt names the provider's own event ID.
-            if let Some(event) = sim.receipt_result(record.id()) {
-                receipt_ids.insert(event.to_owned());
-            }
         }
         if sim.has_receipt(record.id()) {
             continue;

@@ -279,7 +279,7 @@ impl Simulation {
     }
 
     /// The item a stored receipt names, also one that does not match its record.
-    /// It can hold other records back. Settling it takes `receipt`.
+    /// Enough to reserve the item. Settling it takes `receipt`.
     pub(crate) fn receipt_result(&self, id: &str) -> Option<&str> {
         let receipt = match &self.backend {
             Backend::Fixture { fixture, .. } => fixture.receipts.get(id),
@@ -317,12 +317,12 @@ impl Simulation {
             ensure!(
                 matches!(record["op"].as_str(), Some("upsert" | "calendarUpsert"))
                     && r["intent"] == intent(&original),
-                "outbox ID reused with different input. Restore the original fixture record"
+                "outbox ID reused with different input. Restore the record's original values"
             );
         }
         ensure!(
             r["result"] == expected,
-            "invalid receipt ID. Restore the matching fake provider state before replay"
+            "invalid receipt ID. Restore the record's original googleTaskId, or the receipt if that was changed"
         );
         Ok(Some(expected))
     }

@@ -493,6 +493,8 @@ pub(crate) struct Unsettled {
     items: Vec<String>,
     /// Only the view assumed it. The call was not made.
     assumed: bool,
+    /// The record was changed after its call, so no field says what that was for.
+    mismatched: bool,
 }
 
 impl Unsettled {
@@ -502,16 +504,16 @@ impl Unsettled {
     }
 
     // The notes and the items a record is for. A receipt can name an item that
-    // the record does not, because an insert is queued without an ID. It counts
-    // even if it fails verification, which only settling it requires. Calendar
+    // the record does not, because an insert is queued without an ID. Calendar
     // replay can follow an event to other notes than the queued one. If they
     // cannot be read, preflight holds the record that would follow them.
     fn of(ws: &Workspace, sim: &Simulation, record: &Record) -> Self {
         let r = &record.data;
-        let saved = r["googleTaskId"].as_str();
-        let items: Vec<_> = (saved.into_iter().chain(sim.receipt_result(record.id())))
+        let receipt = sim.receipt(r);
+        let mismatched = receipt.is_err();
+        let saved = r["googleTaskId"].as_str().map(str::to_owned);
+        let items: Vec<_> = (saved.into_iter().chain(receipt.ok().flatten()))
             .filter(|id| !id.is_empty())
-            .map(str::to_owned)
             .collect();
         let linked = if record.calendar() {
             crate::calendar::notes_naming(ws, &items)
@@ -528,6 +530,7 @@ impl Unsettled {
             list: r["googleTaskListId"].clone(),
             items,
             assumed: false,
+            mismatched,
         }
     }
 
@@ -556,7 +559,7 @@ impl Unsettled {
         let this = Self::of(ws, sim, record);
         let first = unsettled
             .iter()
-            .find(|u| (!settles || u.id < this.id) && u.shares(&this))?;
+            .find(|u| (!settles || u.id < this.id) && (u.mismatched || u.shares(&this)))?;
         // Settling the other one does not settle this one's own outcome.
         let own = record
             .uncertain()
@@ -568,6 +571,12 @@ impl Unsettled {
     }
 
     fn reason(&self) -> String {
+        if self.mismatched {
+            return format!(
+                "record {} no longer matches its receipt, so what its call changed is unknown and other records wait for it. Restore the original values of that record, settle it in a drain of its own with --settle-only, then run google drain --dry-run again for this record",
+                self.id
+            );
+        }
         if self.assumed {
             return format!(
                 "record {} would get a receipt for the same note or item, and a drain could not settle it. Settled after this record, it could restore outdated values. Repair the cause shown for that record, then run google drain --dry-run again",

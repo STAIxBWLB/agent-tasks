@@ -66,6 +66,7 @@ following checks on **every** path, including retries and replacements.
 - Require a unique task/list match and explicit valid status for a transition without a receipt. A desktop execution claim, even released, leaves it to Maru. Check claims before editing notes. For deletion, equal task IDs may alias unless both lists are explicit, non-default and different.
 - Require a complete deletion scan and the old parent directory, even when empty. Any matching task link or live default event link vetoes deletion, including an ignored note. Missing folders, read errors and invalid links cannot prove absence. No foreign or read-only event is a write target.
 - Keep #4's insert block for unresolved inserts of the same kind in either record order. This includes saved task IDs without a live link, calendar upserts with U in every unsynced state, empty-ID interrupted or uncertain inserts, unsettled insert receipts and missing calendar insert notes. Hold duplicate inserts for one note. Continue independent patches, deletes and the other kind. Recheck evidence before a call.
+- On the real client and in a drain with named records, a record that no longer matches its receipt holds every call and every later receipt, of both kinds, until it is restored (issue #44).
 
 ### Failures with no provider effect
 

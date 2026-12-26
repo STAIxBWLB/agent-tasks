@@ -169,8 +169,9 @@ fn viewed(root: &Path, drain: &[&str], named: &[&str]) -> Value {
     let has = |list: &str, id: &Value| report[list].as_array().unwrap().contains(id);
     let rows = view["records"].as_array().unwrap();
     // The view takes every call as successful. A call that failed can change
-    // what happens to a later record for the same note or item and, if it was
-    // an insert whose effect is unknown, to a later insert of its kind.
+    // what happens to a later record for the same note or item. If it was an
+    // insert, its effect can be unknown, or the view expected a result the note
+    // cannot take. Either changes what happens to a later insert of its kind.
     let changes = |failed: &Value, later: &Value| {
         let (a, b) = (queued(&failed["id"]), queued(&later["id"]));
         let kind = |r: &Value| r["op"].as_str().unwrap().starts_with("calendar");
@@ -184,7 +185,7 @@ fn viewed(root: &Path, drain: &[&str], named: &[&str]) -> Value {
             |r: &Value| r["googleTaskId"] == "" && r["op"].as_str().unwrap().ends_with("psert");
         let unknown = report["held"][failed["id"].as_str().unwrap()].is_string();
         kind(&a) == kind(&b)
-            && (unknown && insert(&a) && insert(&b)
+            && ((unknown || failed["reason"].is_string()) && insert(&a) && insert(&b)
                 || a["taskPath"] == b["taskPath"]
                 || one_list && a["googleTaskId"] != "" && a["googleTaskId"] == b["googleTaskId"])
     };
@@ -1455,6 +1456,34 @@ fn the_view_does_not_take_an_assumed_result_for_a_receipt() {
     assert!(why.contains("record a has a receipt"), "{why}");
 }
 
+// The view expects the first insert to be held by its note after the call and
+// holds the second one. If the call is refused instead, the second one is sent.
+#[test]
+fn a_refused_insert_can_free_an_insert_the_view_held() {
+    for calendar in [true, false] {
+        let tmp = pair();
+        let root = tmp.path();
+        let field = if calendar {
+            "calendarEventId"
+        } else {
+            "googleTaskId"
+        };
+        let note = TIMED.replace("title:", &format!("{field}: &blank ''\ntitle:"));
+        put(root, ONE, &note);
+        for (id, path) in [("a", ONE), ("b", TWO)] {
+            save(root, &record_path(id), &insert_record(calendar, id, path));
+        }
+        let mut state = get(root, STATE);
+        state["failOnce"] = json!(["a"]);
+        save(root, STATE, &state);
+        let view = run(root, VIEW);
+        assert_eq!(view["records"][1]["outcome"], "hold", "{view}");
+        let report = viewed_drain(root, &[]);
+        assert_eq!(report["failed"], json!(["a"]), "{report}");
+        assert_eq!(report["synced"], json!(["b"]), "{report}");
+    }
+}
+
 // Two paths can name one note where the volume ignores case. The view follows
 // the note, as the drain does.
 #[test]
@@ -1530,12 +1559,13 @@ fn a_named_send_waits_for_an_unnamed_receipt_of_the_same_item() {
     };
     let queued = reopen("first");
     reopen("second");
-    let waits = |report: &Value| {
+    let waits = |report: &Value, cause: &str| {
         let why = report["held"]["second"].as_str().unwrap();
-        assert!(why.contains("record first has a receipt"), "{report}");
+        assert!(why.contains(cause), "{report}");
         assert_eq!(report["synced"], json!([]));
     };
-    waits(&viewed_drain(root, &[&name_of(root, "second")]));
+    let report = viewed_drain(root, &[&name_of(root, "second")]);
+    waits(&report, "record first has a receipt");
     // Naming it is not enough while its own settlement is held.
     let mut changed = queued.clone();
     changed["calendar"]["summary"] = json!("Changed after the call");
@@ -1544,7 +1574,7 @@ fn a_named_send_waits_for_an_unnamed_receipt_of_the_same_item() {
     let [first, second] = both();
     let report = viewed_drain(root, &[&first, &second]);
     assert!(report["held"]["first"].is_string(), "{report}");
-    waits(&report);
+    waits(&report, "record first no longer matches its receipt");
     save(root, &record_path("first"), &queued);
     // A receipt that settles after it does not hold it back.
     let [first, second] = both();
@@ -1592,7 +1622,9 @@ fn an_unnamed_receipt_holds_an_insert_of_the_same_item_at_another_path() {
     delete["googleTaskListId"] = insert["googleTaskListId"].clone();
     save(root, &record_path("a"), &delete);
     let mut state = get(root, STATE);
-    state["receipts"]["a"] = state["receipts"]["z"].clone();
+    let name = name_of(root, "a");
+    let intent = name.split_once('=').unwrap().1;
+    state["receipts"]["a"] = json!({"intent":intent,"result":item});
     save(root, STATE, &state);
 
     let report = viewed_drain(root, &[&name_of(root, "z")]);
@@ -5590,13 +5622,23 @@ mod gws_recovery {
     // call landed, so the hold says how to settle that as well.
     #[test]
     fn a_wait_for_a_receipt_still_says_how_to_recover_the_record() {
-        for marker in [MARKERS[0], "a value from another version"] {
+        let unknown = "a value from another version";
+        for (marker, changed) in [
+            (MARKERS[0], false),
+            (MARKERS[0], true),
+            (unknown, false),
+            (unknown, true),
+        ] {
             let stub = Stub::new();
             let (tmp, first) = pending("task patch", &stub);
             let root = tmp.path();
             ok(root, DRAIN);
             let mut record = get(root, &record_path(&first));
             record["status"] = json!("syncing");
+            let queued = record.clone();
+            if changed {
+                record["payload"]["title"] = json!("Changed after the call");
+            }
             save(root, &record_path(&first), &record);
             record["id"] = json!("second");
             record["payload"]["title"] = json!("Newer");
@@ -5607,7 +5649,12 @@ mod gws_recovery {
 
             let report = viewed_drain(root, &[&name_of(root, "second")]);
             let why = report["held"]["second"].as_str().unwrap();
-            assert!(why.contains("has a receipt"), "{why}");
+            let cause = if changed {
+                "no longer matches its receipt"
+            } else {
+                "has a receipt"
+            };
+            assert!(why.contains(cause), "{why}");
             if marker == MARKERS[0] {
                 let step = format!(
                     "google confirm --intent {} --remote-id=\"$REMOTE_ID\" -- second",
@@ -5622,6 +5669,7 @@ mod gws_recovery {
                 save(root, &record_path("second"), &record);
                 paste(root, "google retry second", marker);
             }
+            save(root, &record_path(&first), &queued);
             let report = viewed_drain(root, &[]);
             assert_eq!(report["synced"], json!([first, "second"]), "{report}");
             let calls = sent + usize::from(marker != MARKERS[0]);
@@ -5655,12 +5703,216 @@ mod gws_recovery {
         record["id"] = json!("third");
         save(root, &record_path("third"), &record);
         let plan = ok(root, PREVIEW);
+        let view = run(root, VIEW);
         let report = viewed_drain(root, &[]);
         assert_eq!(plan["held"], report["held"]);
         for id in ["second", "third"] {
             let why = report["held"][id].as_str().unwrap();
-            assert!(why.contains("record first has a receipt"), "{report}");
+            assert!(why.contains("record first no longer matches"), "{report}");
         }
+        // Held or not, a row says whether its own receipt matches.
+        for (at, id, receipt) in [(0, "first", false), (1, "second", true)] {
+            assert_eq!(view["records"][at]["id"], id);
+            assert_eq!(view["records"][at]["receipt"], receipt, "{view}");
+        }
+    }
+
+    // A record that was changed after its call no longer says what that was for,
+    // whichever field was changed. Until it is restored it holds every call and
+    // every later receipt, tasks and calendar events alike.
+    #[test]
+    fn a_changed_record_holds_all_that_comes_after_its_receipt() {
+        let edits = [
+            (false, "op", json!("delete")),
+            (false, "op", json!("calendarDelete")),
+            (false, "taskPath", json!(MOVED)),
+            (false, "googleTaskId", json!("other")),
+            (false, "googleTaskListId", json!("other")),
+            (false, "payload", json!({"title":"Changed"})),
+            (true, "op", json!("calendarDelete")),
+            (true, "op", json!("delete")),
+            (true, "taskPath", json!(MOVED)),
+            (true, "googleTaskId", json!("other")),
+            (true, "calendarId", json!("other")),
+            (true, "calendar", json!({"summary":"Changed"})),
+        ];
+        for (calendar, field, value) in edits {
+            let at = format!("{calendar} {field} {value}");
+            let stub = Stub::new();
+            let event = "calendar/unrelated.md";
+            let settled = "calendar/settled.md";
+            let notes = json!({(ONE):TIMED,(event):TIMED,(settled):TIMED});
+            let tmp = live(&json!({"notes":notes}), &stub);
+            let root = tmp.path();
+            let queued = insert_record(calendar, "m", ONE);
+            // The first call and the first receipt are older, the rest newer.
+            for mut record in [
+                super::task_delete("a-call", "task-1"),
+                super::task_delete("b-receipt", "task-2"),
+                queued.clone(),
+                insert_record(true, "x-call", event),
+                insert_record(true, "y-receipt", settled),
+                super::task_delete("z-receipt", "task-3"),
+            ] {
+                // Each delete is for a note of its own.
+                if record["op"] == "delete" {
+                    record["taskPath"] = json!(format!(
+                        "tasks/active/{}.md",
+                        record["id"].as_str().unwrap()
+                    ));
+                }
+                save(root, &record_path(record["id"].as_str().unwrap()), &record);
+            }
+            let mut receipts = json!({"schema":"atask.gws-receipts.v1","receipts":{}});
+            for (id, result) in [
+                ("b-receipt", "task-2"),
+                ("m", "mine"),
+                ("y-receipt", "evt-y"),
+                ("z-receipt", "task-3"),
+            ] {
+                let name = name_of(root, id);
+                let intent = name.split_once('=').unwrap().1;
+                receipts["receipts"][id] = json!({"intent":intent,"result":result});
+            }
+            save(root, GWS_RECEIPTS, &receipts);
+            let mut changed = queued.clone();
+            changed[field] = value;
+            save(root, &record_path("m"), &changed);
+            let waiting = ["a-call", "x-call", "y-receipt", "z-receipt"];
+            let before = waiting.map(|id| get(root, &record_path(id)));
+
+            // Also if it is not among the named records.
+            let report = viewed_drain(root, &[&name_of(root, "a-call")]);
+            let why = report["held"]["a-call"].as_str().expect(&at);
+            assert!(why.contains("record m no longer matches"), "{at}: {why}");
+
+            let plan = run(root, PREVIEW);
+            let report = viewed_drain(root, &[]);
+            assert_eq!(report["synced"], json!(["b-receipt"]), "{at}: {report}");
+            assert_eq!(report["held"].as_object().unwrap().len(), 5, "{at}");
+            for id in ["a-call", "y-receipt", "z-receipt"] {
+                let why = report["held"][id].as_str().expect(&at);
+                assert!(why.contains("record m no longer matches"), "{at}: {why}");
+            }
+            for id in ["x-call", "y-receipt"] {
+                assert_eq!(plan["held"][id], report["held"][id], "{at}: {plan}");
+            }
+            assert_eq!(waiting.map(|id| get(root, &record_path(id))), before);
+            assert_eq!(get(root, &record_path("m")), changed);
+            assert_eq!(stub.calls().len(), 0, "{at}");
+
+            // The reason's own steps release them.
+            save(root, &record_path("m"), &queued);
+            let report = viewed(root, SETTLE_ONLY, &[&name_of(root, "m")]);
+            assert_eq!(report["synced"], json!(["m"]), "{at}: {report}");
+            assert_eq!(stub.calls().len(), 0, "{at}");
+            let report = viewed_drain(root, &[]);
+            assert_eq!(report["held"], json!({}), "{at}");
+            assert_eq!(report["synced"].as_array().unwrap().len(), 4, "{at}");
+            assert_eq!(stub.calls().len(), 2, "{at}");
+        }
+    }
+
+    // A call whose note cannot take the result leaves a matching receipt. Only
+    // records for the same note or item wait for it.
+    #[test]
+    fn an_unsettled_call_is_not_a_changed_record() {
+        let stub = Stub::new();
+        let note = "---\ngoogleTaskId: &blank ''\ntitle: One\n---\n";
+        let tmp = live(&json!({"notes":{(ONE):note}}), &stub);
+        let root = tmp.path();
+        let mut other = super::task_delete("c", "task-c");
+        other["taskPath"] = json!("tasks/active/gone.md");
+        for record in [
+            insert_record(false, "a", ONE),
+            super::task_delete("b", "task-b"),
+            other,
+        ] {
+            save(root, &record_path(record["id"].as_str().unwrap()), &record);
+        }
+        for synced in [json!(["c"]), json!([])] {
+            let report = viewed_drain(root, &[]);
+            assert_eq!(report["synced"], synced, "{report}");
+            let why = report["held"]["b"].as_str().unwrap();
+            assert!(why.contains("record a has a receipt"), "{why}");
+            assert_eq!(stub.calls().len(), 2);
+        }
+    }
+
+    // With another kind of op the record no longer reserves its note, so the next
+    // sync queues a second insert for it. That one never reaches the provider.
+    #[test]
+    fn a_changed_insert_does_not_let_a_second_one_out() {
+        let stub = Stub::new();
+        let tmp = live(&json!({"notes":{(ONE):TIMED}}), &stub);
+        let root = tmp.path();
+        ok(root, PUBLISH);
+        let id = pending_for(root, ONE)["id"].as_str().unwrap().to_owned();
+        ok(root, DRAIN);
+        let sent = stub.calls().len();
+        put(root, ONE, TIMED);
+        let _ = fs::remove_file(root.join(LEDGER));
+        let mut queued = get(root, &record_path(&id));
+        queued["status"] = json!("ready");
+        queued["googleTaskId"] = json!("");
+        let mut changed = queued.clone();
+        changed["op"] = json!("upsert");
+        save(root, &record_path(&id), &changed);
+        ok(root, PUBLISH);
+        let rows = ok(root, STATUS);
+        let mut ids = rows.as_array().unwrap().iter().map(|r| &r["id"]);
+        let second = ids.find(|other| **other != id).unwrap();
+        let second = second.as_str().unwrap().to_owned();
+        let report = viewed_drain(root, &[]);
+        let why = report["held"][&second].as_str().unwrap();
+        assert!(why.contains("no longer matches its receipt"), "{why}");
+        save(root, &record_path(&id), &queued);
+        let report = viewed(root, SETTLE_ONLY, &[&name_of(root, &id)]);
+        assert_eq!(report["synced"], json!([id]));
+        let report = viewed_drain(root, &[]);
+        let why = report["held"][&second].as_str().unwrap();
+        assert!(why.contains("already has a ledger event"), "{why}");
+        assert_eq!(stub.calls().len(), sent);
+    }
+
+    // Of two changed records the older one is restored and settled first. The
+    // reason of the newer one says so. The older one does not wait for the newer.
+    #[test]
+    fn changed_records_settle_in_order() {
+        let stub = Stub::new();
+        let tmp = live(&json!({"notes":{(ONE):TIMED}}), &stub);
+        let root = tmp.path();
+        let queued = ["a", "b"].map(|id| super::task_delete(id, id));
+        for (id, record) in ["a", "b"].iter().zip(&queued) {
+            save(root, &record_path(id), record);
+        }
+        ok(root, DRAIN);
+        let sent = stub.calls().len();
+        for (id, record) in ["a", "b"].iter().zip(&queued) {
+            let mut changed = record.clone();
+            changed["googleTaskListId"] = json!("other");
+            save(root, &record_path(id), &changed);
+        }
+        save(root, &record_path("b"), &queued[1]);
+        let report = viewed(root, SETTLE_ONLY, &[&name_of(root, "b")]);
+        let why = report["held"]["b"].as_str().unwrap();
+        assert!(why.contains("record a no longer matches"), "{why}");
+
+        let mut changed = queued[1].clone();
+        changed["googleTaskListId"] = json!("other");
+        save(root, &record_path("b"), &changed);
+        save(root, &record_path("a"), &queued[0]);
+        let report = viewed(root, SETTLE_ONLY, &[&name_of(root, "a")]);
+        assert_eq!(report["synced"], json!(["a"]), "{report}");
+        let report = viewed_drain(root, &[]);
+        let why = report["held"]["b"].as_str().unwrap();
+        assert!(
+            why.contains("Restore the record's original values"),
+            "{why}"
+        );
+        save(root, &record_path("b"), &queued[1]);
+        assert_eq!(viewed_drain(root, &[])["synced"], json!(["b"]));
+        assert_eq!(stub.calls().len(), sent);
     }
 
     // The note of a confirmed update moved to a path whose own insert receipt
@@ -5718,7 +5970,7 @@ mod gws_recovery {
         save(root, &record_path("second"), &delete);
         let (sent, note) = (stub.calls().len(), fs::read(root.join(ONE)).unwrap());
 
-        assert_waits(root, &first);
+        assert_waits(root, &first, "has a receipt for the same note");
         assert_eq!(get(root, &record_path("second")), delete);
         assert_eq!(fs::read(root.join(ONE)).unwrap(), note);
         assert_eq!(stub.calls().len(), sent);
@@ -5732,7 +5984,7 @@ mod gws_recovery {
     }
 
     // An insert that was edited after its call no longer matches its receipt.
-    // The receipt still names the event, which no field of the record does.
+    // A later patch of its event would be undone by settling it afterwards.
     #[test]
     fn a_damaged_receipt_still_holds_later_calls_for_its_event() {
         let stub = Stub::new();
@@ -5758,7 +6010,7 @@ mod gws_recovery {
         save(root, &record_path("second"), &patch);
         let sent = stub.calls().len();
 
-        let view = assert_waits(root, &first);
+        let view = assert_waits(root, &first, "no longer matches its receipt");
         let row = (view["records"].as_array().unwrap().iter())
             .find(|r| r["id"] == json!(first))
             .unwrap();
@@ -5778,13 +6030,13 @@ mod gws_recovery {
 
     // Both records are held, "second" because of the receipt of the first, in
     // the drain, its view and the calendar preview. Returns the view.
-    fn assert_waits(root: &Path, first: &str) -> Value {
+    fn assert_waits(root: &Path, first: &str, cause: &str) -> Value {
         let (plan, view) = (ok(root, PREVIEW), run(root, VIEW));
         let report = viewed_drain(root, &[]);
         assert_eq!(plan["held"], report["held"]);
         assert!(report["held"][first].is_string(), "{report}");
         let why = report["held"]["second"].as_str().expect("second is held");
-        assert!(why.contains("has a receipt for the same note"), "{why}");
+        assert!(why.contains(cause), "{why}");
         view
     }
 
@@ -6303,14 +6555,24 @@ fn gws_receipt_id_is_reserved_until_its_insert_settles() {
         assert_eq!(snapshot(root), before, "moved {moved}");
         // Also if the record was edited and no longer matches the receipt.
         let queued = get(root, &record_path(&id));
-        let mut damaged = queued.clone();
-        damaged["calendar"]["summary"] = json!("Edited");
-        save(root, &record_path(&id), &damaged);
-        let before = snapshot(root);
-        let plan = ok(root, PREVIEW);
-        assert_eq!(actions_for(&plan, "evt-found"), ["pending"], "{plan}");
-        ok(root, PUBLISH);
-        assert_eq!(snapshot(root), before, "moved {moved}");
+        for (field, value) in [
+            ("calendar", json!({"summary":"Edited"})),
+            ("googleTaskId", json!("evt-other")),
+            ("op", json!("calendarDelete")),
+        ] {
+            let mut damaged = queued.clone();
+            damaged[field] = value;
+            save(root, &record_path(&id), &damaged);
+            let before = snapshot(root);
+            let plan = ok(root, PREVIEW);
+            assert_eq!(
+                actions_for(&plan, "evt-found"),
+                ["pending"],
+                "{field} {plan}"
+            );
+            ok(root, PUBLISH);
+            assert_eq!(snapshot(root), before, "moved {moved} {field}");
+        }
         save(root, &record_path(&id), &queued);
         if !moved {
             // The original is still there, so the other note has to give the
