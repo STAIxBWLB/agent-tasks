@@ -92,8 +92,10 @@ impl Record {
             && r["createdAt"]
                 .as_str()
                 .is_some_and(|s| chrono::DateTime::parse_from_rfc3339(s).is_ok());
-        let next = if !untried {
-            "Nothing proves that it was never tried, so its call may already have been applied, and the app could send it again. Keep the app closed and follow \"Records of web actions\" in docs/outbox-recovery.md"
+        let next = if sim.receipt(r).is_err() {
+            "It no longer matches its receipt, so what its call changed is unknown and other records may wait for it. Keep the app closed and leave the record held. See \"Records of web actions\" in docs/outbox-recovery.md"
+        } else if !untried {
+            "Nothing proves that it was never tried, so its call may already have been applied, and the app could send it again. Keep the app closed and leave the record held. See \"Records of web actions\" in docs/outbox-recovery.md"
         } else {
             "The app sends other waiting records too, also ones that atask holds. Follow \"Records of web actions\" in docs/outbox-recovery.md before you open it, then use Today > Sync status > Apply web changes"
         };
@@ -696,7 +698,7 @@ impl Unsettled {
     fn reason(&self) -> String {
         if self.web {
             return format!(
-                "record {} has a receipt and belongs to a web action of the desktop app (Maru), so atask does not settle it, and {} for it. Keep the app closed, follow \"Records of web actions\" in docs/outbox-recovery.md for that record, then run google drain --dry-run again for this record",
+                "record {} has a receipt and belongs to a web action of the desktop app (Maru), so atask does not settle it, and {} for it. Keep the app closed and leave both records held. See \"Records of web actions\" in docs/outbox-recovery.md",
                 self.id,
                 if self.mismatched {
                     "it no longer matches that receipt. Other records wait"

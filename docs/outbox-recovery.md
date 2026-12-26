@@ -67,7 +67,7 @@ following checks on **every** path, including retries and replacements.
 - Require a unique task/list match and explicit valid status for a transition without a receipt. A desktop execution claim, even released, leaves it to Maru. Check claims before editing notes. For deletion, equal task IDs may alias unless both lists are explicit, non-default and different.
 - Require a complete deletion scan and the old parent directory, even when empty. Any matching task link or live default event link vetoes deletion, including an ignored note. Missing folders, read errors and invalid links cannot prove absence. No foreign or read-only event is a write target.
 - Keep #4's insert block for unresolved inserts of the same kind in either record order. This includes saved task IDs without a live link, calendar upserts with U in every unsynced state, empty-ID interrupted or uncertain inserts, unsettled insert receipts and missing calendar insert notes. Hold duplicate inserts for one note. Continue independent patches, deletes and the other kind. Recheck evidence before a call.
-- On the real client and in a drain with named records, a record that no longer matches its receipt holds every call and every later receipt, of both kinds, until it is restored (issue #44). This covers a record that keeps its ID and its file and is not marked `synced`: drain takes a `synced` record as settled and does not compare it with its receipt. A receipt without a record holds nothing, because finished records can be removed. Never rename a record, change its `id` or set its `status` to `synced` by hand.
+- On the real client and in a drain with named records, a record that no longer matches its receipt holds every call and every later receipt, of both kinds, until it is restored (issue #44). A record of a web action is not restored by hand, so it holds them until issue #49 is settled. This covers a record that keeps its ID and its file and is not marked `synced`: drain takes a `synced` record as settled and does not compare it with its receipt. A receipt without a record holds nothing, because finished records can be removed. Never rename a record, change its `id` or set its `status` to `synced` by hand.
 
 ### Failures with no provider effect
 
@@ -180,34 +180,16 @@ applied. If it is missing, leave the record held and quit the app. Do not use
 
 **If the reason says to keep the app closed**, a call may already have been
 made, for example by atask 0.2.0, which does not hold these records. No command
-settles such a record, so a person does it by hand:
-
-1. Quit the app, pause every scheduled sync and make sure that no `gws` or
-   `node` process of the call is still running.
-2. Copy the record file and the note to a place outside the workspace.
-3. Look at the item in the destination and compare it with the record as in
-   step 2 of "Recovering an uncertain live call" in [live-run.md](live-run.md).
-   Web actions only queue `upsert` and `complete`. If atask has a receipt for
-   the record, its `result` is the item's ID and the call was applied. If a
-   reason says that the record no longer matches its receipt, restore its
-   original values before you go on, or treat it as step 6.
-4. **Applied**: write down what a drain would have. For an `upsert` whose note
-   has no `googleTaskId`, put the item's ID there and, if the record names one,
-   its `googleTaskListId`. If the note has another ID, stop and leave
-   everything as it is. Then set the record's `googleTaskId` to the item's ID
-   and its `status` to `synced`, and remove `lastError` and `nextRetryAt`.
-   Leave its other fields and the receipt alone.
-5. **Certainly not applied**, and no receipt: put the record back as it was
-   before the call. Set `attempts` to 0 and `updatedAt` to the value of
-   `createdAt`, remove `lastError` and `nextRetryAt`, and set `status` to
-   `ready` unless it is `prepared`. The view then says to open the app.
-6. **You cannot tell**: change nothing and keep the app closed.
-7. Run `google drain --dry-run` again before anything else is sent.
-
-After step 4 the app can report "Web action held" for the action if it had not
-acknowledged it before the call. It makes no call for a `synced` record. Leave
-that message, and never edit the files under `.maru/today/web-actions/` to
-clear it.
+settles such a record, and there is no safe procedure by hand yet (issue #49).
+Quit the app, pause every scheduled sync, and leave the record, its note and
+its receipt as they are until the person decides what to do. Do not set the
+record to `synced`, and do not clear its error, its `attempts` or its times to
+make it look never tried. Either can let atask or the app send a change that is
+outdated or was already applied. If the record has a receipt, the records that
+wait for that receipt stay held too. If the reason says that it no longer
+matches its receipt, every other call and every later receipt waits on the real
+client and in a drain with named records. Never edit
+the files under `.maru/today/web-actions/` either.
 
 ## Replay and interrupted writes
 

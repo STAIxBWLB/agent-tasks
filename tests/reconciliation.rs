@@ -7523,8 +7523,7 @@ fn preview_reads_the_links_a_receipt_will_write() {
 
 const WEB: &str = "8a3c5f0e-7a51-4c0b-9b1e-2f6d0c4b9a17";
 const APP: &str = "before you open it, then use Today > Sync status > Apply web changes";
-const BY_HAND: &str =
-    "Keep the app closed and follow \"Records of web actions\" in docs/outbox-recovery.md";
+const STAY: &str = "Keep the app closed and leave the record held";
 
 fn web(mut record: Value) -> Value {
     record["webActionId"] = json!(WEB);
@@ -7552,36 +7551,36 @@ fn a_web_record_is_left_to_the_desktop_in_every_state() {
             "due",
             &upsert,
             json!({"status":"retryNeeded","attempts":1,"nextRetryAt":due}),
-            BY_HAND,
+            STAY,
         ),
         ("not landed", &landed, json!({"status":"prepared"}), APP),
         (
             "contradictory",
             &landed,
             json!({"status":"prepared","attempts":1}),
-            BY_HAND,
+            STAY,
         ),
-        ("syncing", &landed, json!({"status":"syncing"}), BY_HAND),
-        ("new syncing", &upsert, json!({"status":"syncing"}), BY_HAND),
+        ("syncing", &landed, json!({"status":"syncing"}), STAY),
+        ("new syncing", &upsert, json!({"status":"syncing"}), STAY),
         (
             "unlinked",
             &upsert,
             json!({"status":"syncing","googleTaskId":"saved"}),
-            BY_HAND,
+            STAY,
         ),
         (
             "unknown",
             &upsert,
             json!({"status":"authBlocked","attempts":1,
             "lastError":"provider_outcome_unknown: test"}),
-            BY_HAND,
+            STAY,
         ),
         (
             "unrecognized",
             &upsert,
             json!({"status":"authBlocked","attempts":1,
             "lastError":"something else"}),
-            BY_HAND,
+            STAY,
         ),
     ] {
         let tmp = fixture(&json!({"notes":{(ONE):task_note("active"),(TWO):TIMED}}));
@@ -7621,18 +7620,6 @@ fn a_web_record_is_left_to_the_desktop_in_every_state() {
         }
         refused(root, &["google", "retry", "web"], next);
         assert_eq!(fs::read(root.join(&file)).unwrap(), bytes, "{at}");
-        // Put back as it was before the call, it is the app's to finish.
-        let obj = record.as_object_mut().unwrap();
-        obj.remove("lastError");
-        obj.remove("nextRetryAt");
-        obj.insert("attempts".into(), json!(0));
-        if obj["status"] != "prepared" {
-            obj.insert("status".into(), json!("ready"));
-        }
-        save(root, &file, &record);
-        let report = viewed(root, SETTLE_ONLY, &[]);
-        let why = report["held"]["web"].as_str().unwrap();
-        assert!(why.contains(APP), "{at}: {why}");
     }
 }
 
@@ -7644,8 +7631,8 @@ fn only_a_web_action_id_holds_a_record() {
         (Value::Null, None),
         (json!(""), None),
         (json!("legacy-opaque"), Some(APP)),
-        (json!(7), Some(BY_HAND)),
-        (json!(false), Some(BY_HAND)),
+        (json!(7), Some(STAY)),
+        (json!(false), Some(STAY)),
     ] {
         let tmp = pair();
         let root = tmp.path();
@@ -7677,7 +7664,7 @@ fn a_web_record_without_proof_that_it_was_never_tried_names_no_app() {
         save(root, &record_path("a"), &record);
         let report = viewed_drain(root, &[]);
         let why = report["held"]["a"].as_str().unwrap();
-        assert!(why.contains(BY_HAND), "{created}: {why}");
+        assert!(why.contains(STAY), "{created}: {why}");
         assert_eq!(call_count(root), 0);
     }
 }
@@ -7706,14 +7693,15 @@ fn a_web_record_behind_another_receipt_keeps_its_own_reason() {
         let report = viewed(root, drain, &[&name_of(root, "b")]);
         let why = report["held"]["b"].as_str().unwrap();
         assert!(why.contains("record a has a receipt"), "{why}");
-        assert!(why.contains(BY_HAND), "{why}");
+        assert!(why.contains(STAY), "{why}");
     }
 }
 
-// A receipt left by 0.2.0, which sent such records. What the call did is known,
-// but only a person can write it down. Later receipts for the note wait.
+// A receipt left by 0.2.0, which sent such records. Neither atask nor the app
+// settles it (issue #49), and later receipts for the note wait. A record that no
+// longer matches its receipt says so itself, also when it is the only one.
 #[test]
-fn a_web_record_with_a_receipt_is_reconciled_by_hand() {
+fn a_web_record_with_a_receipt_stays_held() {
     let tmp = fixture(&json!({"notes":{(ONE):"---\ntitle: T\n---\n"}}));
     let root = tmp.path();
     let first = insert_record(false, "a", ONE);
@@ -7725,7 +7713,6 @@ fn a_web_record_with_a_receipt_is_reconciled_by_hand() {
     later["taskPath"] = json!(ONE);
     save(root, &record_path("b"), &later);
     ok(root, DRAIN);
-    let linked = fs::read_to_string(root.join(ONE)).unwrap();
     // As it was after both calls, before either was written down.
     put(root, ONE, "---\ntitle: T\n---\n");
     save(root, &record_path("b"), &later);
@@ -7743,6 +7730,15 @@ fn a_web_record_with_a_receipt_is_reconciled_by_hand() {
                 let why = report["held"][id].as_str().unwrap_or_default();
                 assert!(why.contains("Records of web actions"), "{id}: {report}");
             }
+            let why = report["held"]["a"].as_str().unwrap();
+            assert!(why.contains(STAY), "{why}");
+            assert_eq!(why.contains("no longer matches"), changed, "{why}");
+            let alone = viewed(root, drain, &[&names[0]]);
+            assert_eq!(alone["held"]["a"], *why);
+            let all = ok(root, VIEW);
+            let rows = all["records"].as_array().unwrap();
+            let row = rows.iter().find(|r| r["id"] == "a");
+            assert_eq!(row.unwrap()["reason"], *why, "{all}");
             assert_eq!(snapshot(root), before);
         }
         let report = viewed_drain(root, &[&name_of(root, "b")]);
@@ -7750,17 +7746,6 @@ fn a_web_record_with_a_receipt_is_reconciled_by_hand() {
         assert!(why.contains("record a has a receipt"), "{why}");
         assert_eq!(why.contains("no longer matches"), changed, "{why}");
     }
-    // The steps of that section for an upsert that was applied.
-    put(root, ONE, &linked);
-    let mut done = web(first);
-    done["googleTaskId"] = remote;
-    done["status"] = json!("synced");
-    save(root, &record_path("a"), &done);
-    let report = viewed(root, SETTLE_ONLY, &[]);
-    assert_eq!(report["synced"], json!(["b"]), "{report}");
-    assert_eq!(report["held"], json!({}));
-    assert_eq!(call_count(root), 2);
-    assert_eq!(get(root, &record_path("a")), done);
 }
 
 // A second insert for one note is held for both. The web one keeps its reason.
@@ -7820,7 +7805,7 @@ fn calendar_commands_leave_a_web_record_alone() {
     let report = ok(root, DRAIN);
     for id in [id.as_str(), "z"] {
         let why = report["held"][id].as_str().unwrap();
-        assert!(why.contains(BY_HAND), "{id}: {why}");
+        assert!(why.contains(STAY), "{id}: {why}");
     }
     assert_eq!(snapshot(root), before);
 }
@@ -7840,14 +7825,14 @@ fn a_live_web_record_of_unknown_outcome_offers_no_command() {
     let report = viewed_drain(root, &[&name_of(root, "a")]);
     let why = report["held"]["a"].as_str().unwrap();
     assert!(
-        why.contains(BY_HAND) && !why.contains("google confirm"),
+        why.contains(STAY) && !why.contains("google confirm"),
         "{why}"
     );
     // Also with an old intent, whose own advice is to run confirm again.
     let shown = ok(root, STATUS)[0]["intent"].as_str().unwrap().to_owned();
     for intent in [&shown, "old"] {
         let args = ["google", "confirm", "--intent", intent, "--remote-id=item"];
-        refused(root, &[&args[..], &["a"]].concat(), BY_HAND);
+        refused(root, &[&args[..], &["a"]].concat(), STAY);
     }
     assert_eq!(get(root, &record_path("a")), record);
     // A missing note has a reason of its own, which must not add the command.
@@ -7861,7 +7846,7 @@ fn a_live_web_record_of_unknown_outcome_offers_no_command() {
     assert_eq!(plan["held"]["a"], report["held"]["a"], "{plan}");
     let why = report["held"]["a"].as_str().unwrap();
     assert!(
-        why.contains(BY_HAND) && !why.contains("google confirm"),
+        why.contains(STAY) && !why.contains("google confirm"),
         "{why}"
     );
     assert!(stub.calls().is_empty());
