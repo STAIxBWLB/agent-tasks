@@ -452,6 +452,8 @@ struct RecordView {
     name: String,
 }
 
+const SETTLE_ONLY: &str = "this record needs a provider call and a drain with --settle-only makes none, so it was not sent or changed. Run google drain --dry-run without --settle-only to see what would be sent";
+
 // The records a drain may settle or send. No names means every record. A
 // record that changed since its name was shown stops the whole drain.
 fn chosen(records: &[Record], named: &[String]) -> Result<BTreeSet<String>> {
@@ -1243,20 +1245,21 @@ impl Workspace {
 
     /// Settle and send the named records, each as `ID=INTENT` from
     /// `drain_view`. Without names the offline fixture drains every record,
-    /// and a live drain is refused.
-    pub fn drain(&self, named: &[String]) -> Result<DrainReport> {
+    /// and a live drain is refused. With `settle_only` a record that needs a
+    /// provider call is held instead.
+    pub fn drain(&self, named: &[String], settle_only: bool) -> Result<DrainReport> {
         let sim = Simulation::open(self, true)?;
         ensure!(
             !sim.live() || !named.is_empty(),
             "with provider gws, google drain sends only the records it is given, so nothing was sent or changed. Run `atask google drain --dry-run`, check the outcome of every record, then pass the name it shows for each record to send: `atask google drain -- NAME...`"
         );
-        self.replay(false).drain_locked(sim, named)
+        self.replay(false).drain_locked(sim, named, settle_only)
     }
 
-    /// What `drain` would do with the same names, or with every record. It
+    /// What `drain` would do with the same arguments, or with every record. It
     /// runs the same replay on copies, so it calls and writes nothing, and it
     /// takes every call it would make as successful.
-    pub fn drain_view(&self, named: &[String]) -> Result<DrainView> {
+    pub fn drain_view(&self, named: &[String], settle_only: bool) -> Result<DrainView> {
         let sim = Simulation::open(self, false)?;
         sim.check_adapter()?;
         let mut records = self.records()?;
@@ -1275,7 +1278,7 @@ impl Workspace {
                 name: r.name(),
             })
             .collect();
-        let mut report = self.replay(true).drain_locked(sim, named)?;
+        let mut report = self.replay(true).drain_locked(sim, named, settle_only)?;
         for view in &mut views {
             view.reason = report.held.remove(&view.id);
             view.outcome = if report.called.contains(&view.id) {
@@ -1304,12 +1307,17 @@ impl Workspace {
             !sim.live(),
             "MCP drain requires an offline fixture. Use an isolated workspace with fake-gws"
         );
-        self.replay(false).drain_locked(sim, &[])
+        self.replay(false).drain_locked(sim, &[], false)
     }
 
     // `self` comes from `replay`. On a preview nothing below reaches disk or
     // the provider.
-    fn drain_locked(&mut self, mut sim: Simulation, named: &[String]) -> Result<DrainReport> {
+    fn drain_locked(
+        &mut self,
+        mut sim: Simulation,
+        named: &[String],
+        settle_only: bool,
+    ) -> Result<DrainReport> {
         let mut ledger = Ledger::load(self)?;
         let mut records = self.records()?;
         // Checked once, because a linked update rewrites its own path.
@@ -1330,13 +1338,13 @@ impl Workspace {
         let mut holds = Holds::default();
         // Settle every receipt before reserving notes or considering new calls.
         // A failed settlement remains on disk with its receipt for the next run.
-        for settle_only in [true, false] {
-            if !settle_only {
+        for receipts in [true, false] {
+            if !receipts {
                 holds = Holds::inspect(self, &sim, &ledger, &records);
             }
             for record in &mut records {
                 if record.data["status"] == "synced"
-                    || sim.has_receipt(record.id()) != settle_only
+                    || sim.has_receipt(record.id()) != receipts
                     || !chosen.contains(record.id())
                 {
                     continue;
@@ -1355,6 +1363,14 @@ impl Workspace {
                     Ok(Replay::Discard) => {
                         record.discard_unsent(self)?;
                         report.discarded.push(id);
+                        continue;
+                    }
+                    // A note, a retry time or another record can change after
+                    // the view, so the names alone do not rule out a call.
+                    Ok(Replay::LinkedPatch(_) | Replay::Apply { receipt: None, .. })
+                        if settle_only =>
+                    {
+                        report.held.insert(id, SETTLE_ONLY.to_owned());
                         continue;
                     }
                     Ok(Replay::LinkedPatch(owner)) => {
@@ -1487,7 +1503,7 @@ impl Workspace {
                         } else {
                             settlement_failed(&error)
                         };
-                        if !settle_only && record.unfinished_insert(self, &sim, &ledger) {
+                        if !receipts && record.unfinished_insert(self, &sim, &ledger) {
                             holds.block_kind(record, &reason);
                         }
                         report.held.insert(id, reason);

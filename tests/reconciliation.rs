@@ -23,6 +23,7 @@ const PREVIEW: &[&str] = &["calendar", "sync", "--dry-run"];
 const PUBLISH: &[&str] = &["calendar", "sync", "--simulate"];
 const DRAIN: &[&str] = &["google", "drain"];
 const VIEW: &[&str] = &["google", "drain", "--dry-run"];
+const SETTLE_ONLY: &[&str] = &["google", "drain", "--settle-only"];
 const STATUS: &[&str] = &["google", "status"];
 const BRIDGE: &[&str] = &["calendar", "bridge", "--dry-run"];
 const DEFAULT: &str = "team@calendar.example.invalid";
@@ -121,6 +122,9 @@ fn call_count(root: &Path) -> usize {
 }
 // Runs a drain, first with --dry-run, and compares the two for every record.
 fn viewed_drain(root: &Path, named: &[&str]) -> Value {
+    viewed(root, DRAIN, named)
+}
+fn viewed(root: &Path, drain: &[&str], named: &[&str]) -> Value {
     let args = |head: &[&str]| {
         let mut all: Vec<String> = head.iter().map(|s| (*s).to_owned()).collect();
         all.push("--".into());
@@ -128,14 +132,14 @@ fn viewed_drain(root: &Path, named: &[&str]) -> Value {
         all
     };
     let (before, calls) = (snapshot(root), call_count(root));
-    let owned = args(VIEW);
+    let owned = args(&[drain, &["--dry-run"]].concat());
     let view = run(root, &owned.iter().map(String::as_str).collect::<Vec<_>>());
     assert_eq!(snapshot(root), before, "the view wrote");
     assert_eq!(call_count(root), calls, "the view called the provider");
     let report = if named.is_empty() {
-        run(root, DRAIN)
+        run(root, drain)
     } else {
-        let owned = args(DRAIN);
+        let owned = args(drain);
         run(root, &owned.iter().map(String::as_str).collect::<Vec<_>>())
     };
     let made = call_count(root) - calls;
@@ -165,14 +169,18 @@ fn viewed_drain(root: &Path, named: &[&str]) -> Value {
     let rows = view["records"].as_array().unwrap();
     let sends: Vec<_> = rows.iter().filter(|r| r["outcome"] == "send").collect();
     // The view takes every call as successful. A call that failed can change
-    // what happens to a later insert of its kind and to a later record for the
-    // same note or item, and to nothing else.
+    // what happens to a later record for the same note or item and, if it was
+    // an insert whose effect is unknown, to a later insert of its kind.
     let changes = |failed: &Value, later: &Value| {
         let (a, b) = (queued(&failed["id"]), queued(&later["id"]));
         let kind = |r: &Value| r["op"].as_str().unwrap().starts_with("calendar");
-        let insert = b["googleTaskId"] == "" && b["op"].as_str().unwrap().ends_with("psert");
+        let insert =
+            |r: &Value| r["googleTaskId"] == "" && r["op"].as_str().unwrap().ends_with("psert");
+        let unknown = report["held"][failed["id"].as_str().unwrap()].is_string();
         kind(&a) == kind(&b)
-            && (insert || ["taskPath", "googleTaskId"].iter().any(|k| a[k] == b[k]))
+            && (unknown && insert(&a) && insert(&b)
+                || a["taskPath"] == b["taskPath"]
+                || a["googleTaskId"] != "" && a["googleTaskId"] == b["googleTaskId"])
     };
     let failed = |r: &Value| r["outcome"] == "send" && !has("synced", &r["id"]) && tried(&r["id"]);
     if rows.iter().any(failed) {
@@ -189,6 +197,10 @@ fn viewed_drain(root: &Path, named: &[&str]) -> Value {
             && ["send", "hold"].iter().any(|o| row["outcome"] == *o)
             && rows[..at].iter().any(|r| failed(r) && changes(r, row))
         {
+            let listed = ["synced", "failed", "discarded"].map(|l| has(l, id));
+            let held = report["held"][id.as_str().unwrap()].is_string();
+            let times = listed.iter().filter(|l| **l).count() + usize::from(held);
+            assert_eq!(times, 1, "{row} {report}");
             continue;
         }
         // The live stub logs no record ID, so there only the count is checked.
@@ -1199,6 +1211,100 @@ fn a_drain_refuses_a_name_that_does_not_match_its_record() {
     );
     let b = name_of(root, "b");
     assert_eq!(viewed_drain(root, &[&b])["synced"], json!([]));
+}
+
+// The outcome of a name can change after the view, because it also depends on
+// the note, the retry time and the receipt. Settle-only still makes no call.
+#[test]
+fn a_settle_only_drain_never_calls_for_a_name_that_became_sendable() {
+    let outcome = |root: &Path, args: &[&str]| run(root, args)["records"][0]["outcome"].clone();
+    let refuses = |root: &Path, name: &str| {
+        let before = snapshot(root);
+        assert_eq!(outcome(root, &[VIEW, &[name]].concat()), "send");
+        let id = name.split_once('=').unwrap().0;
+        for named in [&[name][..], &[]] {
+            let report = viewed(root, SETTLE_ONLY, named);
+            let why = report["held"][id].as_str().unwrap();
+            assert!(why.contains("was not sent or changed"), "{report}");
+            assert!(why.contains("google drain --dry-run without --settle-only"));
+        }
+        assert_eq!(snapshot(root), before);
+        assert_eq!(viewed_drain(root, &[name])["synced"], json!([id]));
+        assert_eq!(call_count(root), 1);
+    };
+    // A preparation whose note edit lands after the view.
+    let note = |status: &str| {
+        format!("---\ntitle: T\nstatus: {status}\ngoogleTaskId: x\ngoogleTaskListId: list\n---\n")
+    };
+    let complete = || {
+        let mut record = task_delete("a", "x");
+        record["op"] = json!("complete");
+        record["status"] = json!("prepared");
+        record
+    };
+    let tmp = fixture(&json!({"notes":{(ONE):note("active")}}));
+    let root = tmp.path();
+    save(root, &record_path("a"), &complete());
+    let name = name_of(root, "a");
+    assert_eq!(outcome(root, VIEW), "discard");
+    put(root, ONE, &note("done"));
+    refuses(root, &name);
+
+    // Settle-only still discards one that did not land.
+    let tmp = fixture(&json!({"notes":{(ONE):note("active")}}));
+    let root = tmp.path();
+    save(root, &record_path("a"), &complete());
+    let report = viewed(root, SETTLE_ONLY, &[&name_of(root, "a")]);
+    assert_eq!(report["discarded"], json!(["a"]));
+
+    // A retry that becomes due, which would also bind the ledger.
+    let tmp = fixture(&json!({"notes":{(ONE):TIMED}}));
+    let root = tmp.path();
+    let mut record = persisted_insert(root, "retryNeeded");
+    let id = record["id"].as_str().unwrap().to_owned();
+    let linked = TIMED.replace("title:", "calendarEventId: desktop-event\ntitle:");
+    put(root, ONE, &linked);
+    record["nextRetryAt"] = json!("2999-01-01T00:00:00Z");
+    save(root, &record_path(&id), &record);
+    let name = name_of(root, &id);
+    assert_eq!(outcome(root, VIEW), "hold");
+    record["nextRetryAt"] = json!("2000-01-01T00:00:00Z");
+    save(root, &record_path(&id), &record);
+    refuses(root, &name);
+
+    // A receipt settles, and one that is lost does not become a call.
+    let tmp = fixture(&json!({"notes":{(ONE):TIMED}}));
+    let root = tmp.path();
+    save(root, &record_path("a"), &insert_record(true, "a", ONE));
+    ok(root, DRAIN);
+    let (state, calls) = (get(root, STATE), call_count(root));
+    save(root, &record_path("a"), &insert_record(true, "a", ONE));
+    let name = name_of(root, "a");
+    assert_eq!(outcome(root, VIEW), "settle");
+    let mut lost = state.clone();
+    lost["receipts"] = json!({});
+    save(root, STATE, &lost);
+    let report = viewed(root, SETTLE_ONLY, &[&name]);
+    assert!(report["held"]["a"].is_string(), "{report}");
+    save(root, STATE, &state);
+    let report = viewed(root, SETTLE_ONLY, &[&name]);
+    assert_eq!(report["synced"], json!(["a"]));
+    assert_eq!(call_count(root), calls);
+}
+
+// A failed delete cannot block an insert for another note.
+#[test]
+fn a_failed_delete_leaves_a_later_independent_insert_alone() {
+    let tmp = pair();
+    let root = tmp.path();
+    save(root, &record_path("a"), &task_delete("a", "shared"));
+    save(root, &record_path("b"), &insert_record(false, "b", TWO));
+    let mut state = get(root, STATE);
+    state["failOnce"] = json!(["a"]);
+    save(root, STATE, &state);
+    let report = viewed_drain(root, &[]);
+    assert_eq!(report["failed"], json!(["a"]));
+    assert_eq!(report["synced"], json!(["b"]));
 }
 
 // The full view holds b because sending a changes the link. Alone, b is sent,
@@ -5439,6 +5545,23 @@ mod gws_recovery {
         assert_eq!(stub.calls().len(), 0);
         ok(root, DRAIN);
         assert_eq!(stub.calls().len(), 1);
+    }
+
+    // The ID a preview assumes for an insert matches no ID a record names.
+    #[test]
+    fn a_saved_id_named_like_a_pending_insert_is_still_sent() {
+        let stub = Stub::new();
+        let tmp = live(&json!({"notes":{(ONE):TIMED,(TWO):TIMED}}), &stub);
+        let root = tmp.path();
+        let mut insert = insert_record(false, "a", ONE);
+        insert["googleTaskListId"] = json!("list");
+        save(root, &record_path("a"), &insert);
+        let mut delete = super::task_delete("b", "pending-a");
+        delete["taskPath"] = json!(TWO);
+        save(root, &record_path("b"), &delete);
+        let report = viewed_drain(root, &[]);
+        assert_eq!(report["synced"], json!(["a", "b"]), "{report}");
+        assert_eq!(stub.calls().len(), 2);
     }
 
     #[test]

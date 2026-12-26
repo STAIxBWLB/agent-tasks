@@ -333,12 +333,13 @@ impl Simulation {
     }
 
     /// Take a call as successful in a preview, with its receipt in memory only.
-    /// A live insert gets its real ID only from the provider, so it has a
-    /// stand-in that no other record shares.
+    /// A live insert gets its real ID only from the provider. Its stand-in is
+    /// a hash of the record, so no other record shares it and no saved ID can
+    /// match it by chance.
     pub fn assume(&mut self, record: &Value) -> String {
         let key = record["id"].as_str().unwrap();
         let result = match record["googleTaskId"].as_str().unwrap() {
-            "" if self.live() => format!("pending-{key}"),
+            "" if self.live() => format!("pending-{}", intent(record)),
             _ => result_id(record),
         };
         match &mut self.backend {

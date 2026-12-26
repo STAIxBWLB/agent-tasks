@@ -130,6 +130,9 @@ enum GoogleCommand {
         /// Show the outcome of each record without a call or a write.
         #[arg(long)]
         dry_run: bool,
+        /// Make no provider call. Hold each record that needs one.
+        #[arg(long)]
+        settle_only: bool,
     },
     /// Release one record for the next drain.
     Retry { id: String },
@@ -202,10 +205,11 @@ fn run(cli: Cli) -> Result<()> {
                 GoogleCommand::Drain {
                     names,
                     dry_run: true,
-                } => serde_json::to_value(workspace.drain_view(&names)?)?,
-                GoogleCommand::Drain { names, .. } => {
-                    serde_json::to_value(workspace.drain(&names)?)?
-                }
+                    settle_only,
+                } => serde_json::to_value(workspace.drain_view(&names, settle_only)?)?,
+                GoogleCommand::Drain {
+                    names, settle_only, ..
+                } => serde_json::to_value(workspace.drain(&names, settle_only)?)?,
                 GoogleCommand::Retry { id } => {
                     workspace.retry(&id)?;
                     serde_json::json!({"requeued":id})

@@ -20,8 +20,8 @@ Columns: **stdout** = what a success prints; **exit** = success / failure / usag
 | `calendar sync --dry-run\|--simulate` | JSON plan | 0 / 1 / 2 | none | One of the two flags is required |
 | `calendar bridge --dry-run` | JSON plan | 0 / 1 / 2 | none | |
 | `google status` | JSON array | 0 / 1 / 2 | none | View command |
-| `google drain [ID=INTENT...]` | JSON report (`synced`, `failed`, `held`, `discarded`) | 0 / 1 / 2 | none | Held and failed records are results, not a failed invocation. See differences. A name that matches no record exits 1 and changes nothing, and so does `provider: gws` without names |
-| `google drain --dry-run [ID=INTENT...]` | JSON object (`dryRun`, `records`) | 0 / 1 / 2 | none | View command. Each record has `id`, `op`, `outcome`, `receipt` and `name`, and a `reason` when held. A `send` with a `reason` is held after its call |
+| `google drain [--settle-only] [ID=INTENT...]` | JSON report (`synced`, `failed`, `held`, `discarded`) | 0 / 1 / 2 | none | Held and failed records are results, not a failed invocation. See differences. A name that matches no record exits 1 and changes nothing, and so does `provider: gws` without names. With `--settle-only` a record that needs a provider call is held instead |
+| `google drain --dry-run [--settle-only] [ID=INTENT...]` | JSON object (`dryRun`, `records`) | 0 / 1 / 2 | none | View command. Each record has `id`, `op`, `outcome`, `receipt` and `name`, and a `reason` when held. A `send` with a `reason` is held after its call. With `--settle-only` it shows that drain, which has no `send` |
 | `google retry ID` | `{"requeued": ID}` | 0 / 1 / 2 | none | A refusal exits 1 with the reason |
 | `manifest --json` | JSON manifest | 0 / - / 2 | none | Opens no workspace |
 | `mcp` | One JSON-RPC response per request | 0 / 1 / 2 | Core warnings and skipped notes | Tool refusals set `isError` and leave the session open. EOF ends the session |
