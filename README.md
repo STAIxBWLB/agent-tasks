@@ -99,7 +99,8 @@ Use the latest `revision` as `expectedRevision` and keep the returned path
 after a move. The same locks, revision checks, execution claims, desktop
 acceptance rules and Today settings apply to both interfaces. Simulation
 and retry can change the local outbox. MCP refuses to drain through a
-configured live client. A later CLI drain can send queued operations.
+configured live client. A later CLI drain can send queued operations. With
+`provider: gws` only the drains that `docs/live-run.md` allows may run.
 
 ## Storage boundaries
 
@@ -162,6 +163,7 @@ target/debug/atask --workspace "$fixture" calendar sync --dry-run
 - Task deletion requires the recorded note's parent folder to exist. Restore it or create it empty if the notes were removed. A matching task ID blocks deletion unless both list IDs are explicit and different. A missing list ID or `@default` cannot distinguish two tasks.
 - A verified receipt lets drain finish local changes without another call. If the original path is absent, one live note linking that event, timed or all-day, under `tasks/` or `calendar/` (including ignored notes) lets drain move the ledger binding without editing any note. Duplicate, conflicting or unreadable links block recovery. A completed timed note is live unless cancelled.
 - None of the recovery steps below applies to a record with a `webActionId`. Only the desktop app may finish it, so do not edit it. See "Records of web actions" in the [recovery table](docs/outbox-recovery.md#records-of-web-actions).
+- With `provider: gws` no step below that links a note, clears a field, retries or sends is allowed yet (issue #52). Keep the record held and follow [live-run.md](docs/live-run.md).
 - If a `retryNeeded` upsert has a saved event ID outside the ledger, no receipt and either no error or a `write_back_failed:` error, confirm ownership. Link the event on exactly one live note with `calendarEventId` and run `google drain`. Once due, or with no retry time, drain binds the ledger to the current note and updates that same event once.
 - **Clear the record's ID only if the event does not belong to the note.** Replaying an empty ID creates a new event. With `write_back_failed:`, clearing the ID alone leaves the record held. First verify the provider has no event created for this note. Then empty `googleTaskId`, remove `lastError` and run `google drain` again. For uncertain outcomes, restore the matching fixture receipt before draining.
 - For an unrecognized `lastError`, inspect `google status`. Keep the record held until you can verify that nothing was applied. Only then clear `lastError`, run `google retry ID` and run `google drain`. Skip the retry command for a record already in `ready`.

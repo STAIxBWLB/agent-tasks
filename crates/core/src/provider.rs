@@ -39,22 +39,11 @@ pub(crate) enum Called {
     Failed { status: &'static str, error: String },
 }
 
-// The wait for the remedy leaves time for the note to move, and an insert is
-// linked to whatever unlinked note is at its path.
-macro_rules! check_note {
-    ($before:literal, $after:literal) => {
-        concat!(
-            $before,
-            ", check that the original note of an insert or update is still at the record's taskPath (put it back if it moved; if another note is there, do not retry)",
-            $after
-        )
-    };
-}
-macro_rules! retryable {
+macro_rules! not_yet {
     ($cause:literal) => {
         concat!(
             $cause,
-            check_note!(". Next", ", then run google retry with this id")
+            ". Then keep the record as it is: docs/live-run.md does not allow sending it again before issue #52"
         )
     };
 }
@@ -65,25 +54,26 @@ macro_rules! retryable {
 /// - `BAD_REQUEST`: the request was rejected before any change. The queued
 ///   payload has to be inspected, since a retry sends it again unchanged.
 /// - `RATE_LIMITED`, `API_DISABLED`, `SIGN_IN`, `NOT_STARTED`: the same, for a
-///   cause whose remedy lies outside the record. `google retry ID` later
-///   releases it.
+///   cause whose remedy lies outside the record.
+///
+/// `google retry ID` releases them, but docs/live-run.md bans that until
+/// issue #52, so none of them tells anyone to run it.
 ///
 /// Deliberately unrecognized, so the record stays held for a person:
 /// `provider_outcome_unknown:`, `NOT_FOUND` and `PERMISSION_DENIED`.
-pub(crate) const BAD_REQUEST: &str = check_note!(
-    "provider rejected the request as invalid. Nothing was applied. Inspect the queued payload in the record file, since google retry sends it again unchanged. Before any retry",
-    ""
+pub(crate) const BAD_REQUEST: &str = not_yet!(
+    "provider rejected the request as invalid. Nothing was applied. Inspect the queued payload in the record file"
 );
 pub(crate) const RATE_LIMITED: &str =
-    retryable!("provider rate limited. Nothing was applied. Wait for the limit to reset");
-const API_DISABLED: &str = retryable!(
+    not_yet!("provider rate limited. Nothing was applied. Wait for the limit to reset");
+const API_DISABLED: &str = not_yet!(
     "provider API disabled. Nothing was applied. Enable the Google Calendar or Tasks API for the gws project and wait a few minutes"
 );
-const SIGN_IN: &str = retryable!(
+const SIGN_IN: &str = not_yet!(
     "provider login expired. Nothing was applied. Sign in to gws again with the same account"
 );
 const NOT_STARTED: &str =
-    retryable!("gws could not be started. Nothing was applied. Check task_management.gws_binary");
+    not_yet!("gws could not be started. Nothing was applied. Check task_management.gws_binary");
 
 /// Whether a lastError value is a recognized no-effect failure.
 pub(crate) fn no_effect(error: &str) -> bool {
@@ -107,9 +97,9 @@ pub(crate) fn permission_denied(error: &str) -> bool {
 pub(crate) const STRAY: &str = "a client may still be running";
 const UNKNOWN: &str = "provider_outcome_unknown:";
 /// Not recognized on purpose: retrying cannot fix a missing permission. No
-/// advice here may switch accounts: a drain sends the whole queue with the
+/// advice here may switch accounts: a drain sends every record with the
 /// current login, and `primary` and `@default` would then name other places.
-const PERMISSION_DENIED: &str = "provider_permission_denied: the signed-in account may not change this event or calendar. Ask the calendar owner for edit access (\"Make changes to events\"), or for an event you do not organize, ask its organizer to allow the change or to make it. Do not switch gws to another account, since google drain sends every queued record with that login";
+const PERMISSION_DENIED: &str = "provider_permission_denied: the signed-in account may not change this event or calendar. Ask the calendar owner for edit access (\"Make changes to events\"), or for an event you do not organize, ask its organizer to allow the change or to make it. Do not switch gws to another account, since every record would then go to that login";
 /// The login itself lacks the Calendar write scope, whoever owns the event.
 const CALENDAR_SCOPE_DENIED: &str = "provider_permission_denied: the gws login may not write to Google Calendar. Sign in to gws again with the same account granting the Google Calendar scope (https://www.googleapis.com/auth/calendar), and check the account may edit this calendar";
 /// Tasks has no shared owner to ask: a denial means the gws login lacks the
@@ -599,8 +589,8 @@ fn whole(reader: Reader) -> Option<Vec<u8>> {
 }
 
 /// Every unsettled gws call waits in authBlocked, which both writers hold.
-/// The desktop resends a retryNeeded record on its own, which would skip the
-/// explicit `google retry` that each of these messages asks for.
+/// The desktop resends a retryNeeded record on its own, but only a person may
+/// decide to send it again.
 fn blocked(error: String) -> Called {
     Called::Failed {
         status: "authBlocked",

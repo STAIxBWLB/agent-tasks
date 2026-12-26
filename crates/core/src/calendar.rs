@@ -398,7 +398,7 @@ fn all_day_hold(id: &str, path: &str, live: bool) -> String {
     } else if live {
         (
             format!("event {id} is synced"),
-            ". To delete the event instead, set status: cancelled and keep the note at this path until any queued update or delete of the event is synced. If calendar sync --dry-run then still shows a delete, review it, queue it with calendar sync --simulate --plan FINGERPRINT and send it. Each drain takes the names and the approval that \"Choosing what a live drain sends\" in docs/live-run.md describes",
+            ". To delete the event instead, set status: cancelled and keep the note at this path until any queued update or delete of the event is synced. If calendar sync --dry-run then shows the delete of this event, it can be published and sent only with the whole plan, in \"The first live run\" of docs/live-run.md, which reviews and approves every action of the plan. After that run no other live change is allowed before issue #52",
         )
     } else {
         (
