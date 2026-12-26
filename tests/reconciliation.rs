@@ -203,7 +203,23 @@ fn viewed_drain(root: &Path, named: &[&str]) -> Value {
             outcome,
             "{row} {report}"
         );
-        assert_eq!(&row["reason"], held, "{row}");
+        // Only the drain has a receipt after the call. The view names the same
+        // cause, also where that record holds a later one.
+        let foreseen = held.as_str().map(|h| {
+            h.replace(
+                "receipt saved but local settlement failed: ",
+                "a drain would make this call but could not settle its result: ",
+            )
+            .replace(
+                "Repair the fixture and run google drain to finish without another call",
+                "Repair that before you name this record",
+            )
+        });
+        assert!(
+            row["reason"].as_str() == foreseen.as_deref()
+                || row["outcome"] == "hold" && row["reason"] == *held,
+            "{row} {report}"
+        );
         assert!(!has("failed", id), "{row} {report}");
         assert!(
             row["outcome"] != "settle" || row["receipt"] == true,

@@ -1458,7 +1458,14 @@ impl Workspace {
                         Ok(())
                     };
                     if let Err(error) = settled {
-                        let reason = settlement_failed(&error);
+                        // The view made no call, so it has no receipt to finish.
+                        let reason = if self.preview && report.called.contains(&id) {
+                            format!(
+                                "a drain would make this call but could not settle its result: {error:#}. Repair that before you name this record"
+                            )
+                        } else {
+                            settlement_failed(&error)
+                        };
                         if !settle_only && record.unfinished_insert(self, &sim, &ledger) {
                             holds.block_kind(record, &reason);
                         }
