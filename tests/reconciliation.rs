@@ -179,7 +179,7 @@ fn viewed(root: &Path, drain: &[&str], named: &[&str]) -> Value {
             let list = r["googleTaskListId"].as_str().unwrap_or("").trim();
             (!["", "@default"].contains(&list)).then(|| list.to_owned())
         };
-        let one_list = kind(&a) || !list(&a).zip(list(&b)).is_some_and(|(a, b)| a != b);
+        let one_list = kind(&a) || list(&a).zip(list(&b)).is_none_or(|(a, b)| a == b);
         let insert =
             |r: &Value| r["googleTaskId"] == "" && r["op"].as_str().unwrap().ends_with("psert");
         let unknown = report["held"][failed["id"].as_str().unwrap()].is_string();
@@ -1419,7 +1419,7 @@ fn a_named_send_waits_for_an_unnamed_receipt_of_the_same_item() {
     let report = viewed_drain(root, &[&second]);
     assert!(
         report["held"]["second"].as_str().is_some_and(
-            |s| s.contains("record first has a receipt") && s.contains("Name it as well")
+            |s| s.contains("record first has a receipt") && s.contains("in a drain of its own")
         ),
         "{report}"
     );
@@ -5562,8 +5562,41 @@ mod gws_recovery {
         }
     }
 
-    // The first live run starts only from an outbox google status shows as
-    // settled, because the preview does not list a queued task change.
+    // The note of a confirmed update moved to a path whose own insert receipt
+    // is held. The update is sent for that note, so it waits as well.
+    #[test]
+    fn a_linked_retry_waits_for_a_receipt_at_the_current_path_of_its_note() {
+        let stub = Stub::new();
+        let (tmp, first) = pending("calendar insert", &stub);
+        let root = tmp.path();
+        let queued = get(root, &record_path(&first));
+        let note = fs::read_to_string(root.join(ONE)).unwrap();
+        ok(root, DRAIN);
+        save(root, &record_path(&first), &queued);
+        fs::remove_file(root.join(LEDGER)).unwrap();
+        put(root, ONE, &super::linked(&note, ODD));
+        let mut retry = queued.clone();
+        retry["id"] = json!("second");
+        retry["taskPath"] = json!(TWO);
+        retry["googleTaskId"] = json!(ODD);
+        retry["status"] = json!("retryNeeded");
+        retry["nextRetryAt"] = json!("2000-01-01T00:00:00Z");
+        save(root, &record_path("second"), &retry);
+        let sent = stub.calls().len();
+
+        let plan = ok(root, PREVIEW);
+        let report = viewed_drain(root, &[]);
+        assert_eq!(plan["held"], report["held"]);
+        assert!(report["held"][&first].is_string(), "{report}");
+        let why = report["held"]["second"].as_str().unwrap();
+        assert!(why.contains("has a receipt for the same note"), "{why}");
+        assert_eq!(get(root, &record_path("second")), retry);
+        assert_eq!(stub.calls().len(), sent);
+        assert!(!root.join(LEDGER).exists());
+    }
+
+    // The calendar preview does not list a queued task change. The outbox
+    // status does.
     #[test]
     fn status_lists_a_queued_task_change_the_preview_leaves_out() {
         let stub = Stub::new();

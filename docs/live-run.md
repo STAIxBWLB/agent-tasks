@@ -1,42 +1,41 @@
 # The gws provider and live calls
 
-This describes the provider for a real Google account, how its failures are recorded and how to check a call whose outcome is unknown. It also has the procedure for a live drain and for the first live run, which nobody may use yet. Nothing in this repository starts a live run, and no schedule is enabled.
+This describes the provider for a real Google account, how its failures are recorded and how to check a call whose outcome is unknown. It is not a procedure for a live run. Nothing in this repository starts one, and no schedule is enabled.
 
 ## No live drain yet
 
-Do not run `google drain` with `provider: gws`, for any record and for any reason, until items 7 to 15 of issue #43 are done. Do not run `calendar sync --simulate` with it either: the desktop app would send the records it queues on its next sync. `google drain --dry-run` makes no call and is allowed. atask does not enforce this rule. It refuses a live drain only when no record is named.
+Do not run `google drain` with `provider: gws`, for any record and for any reason, until issue #46 and items 7 to 15 of issue #43 are done. Do not run `calendar sync --simulate` with it either: the desktop app would send the records it queues on its next sync. `google drain --dry-run` makes no call and is allowed. atask does not enforce this rule. It refuses a live drain only when no record is named.
 
-This also applies wherever a table or step below, `docs/outbox-recovery.md`, `docs/desktop-adoption.md`, `README.md` or a message of atask says to run `google drain`. With `provider: gws`, you may fix the cause outside atask, such as an expired login, and record an applied change with `google confirm`. Do not clear `lastError` and do not run `google retry ID` to queue a record again. On a record held as an uncertain call `google retry ID` only prints the recovery message and changes nothing, so use it there to get the `google confirm` command. The record then waits, and "While a live record is not settled" below applies. Once live drains are allowed, every `google drain` in those places needs names from the view and its own approval, and `--settle-only` unless it is approved to send, as "Choosing what a live drain sends" describes.
+This also applies wherever a table or step below, `docs/outbox-recovery.md`, `docs/desktop-adoption.md`, `README.md` or a message of atask says to run `google drain`. With `provider: gws`, you may fix the cause outside atask, such as an expired login, and record an applied change with `google confirm`. Do not clear `lastError` and do not run `google retry ID` to queue a record again. On a record held as an uncertain call `google retry ID` only prints the recovery message and changes nothing, so use it there to get the `google confirm` command. The record then waits, and "While a live record is not settled" below applies.
 
 `calendar sync --dry-run` and `google status` make zero provider calls and write nothing. The first preview with `provider: gws` still takes the person's approval (issue #19).
 
-## Choosing what a live drain sends
+## What the view and a named drain do
 
-These steps apply once live drains are allowed, and to every one of them.
+This describes the commands. The procedure for using them on a real account is issue #46.
 
-**Until the first live write is verified, every drain uses `--settle-only`.** The one exception is the drain in step 3 of "The first live run", and it starts only when no older record is waiting (issue #19). The write is verified when the drain in step 3 made at least one call and step 4 has passed after it. If an older record would have to be sent, such as one you would release or a landed `prepared` one, send nothing: leave it held or queued, keep the desktop app quit, and the person decides what to do with it. The same goes for a record that the first live write itself leaves held or failed.
+`google drain --dry-run` runs the checks of a drain on copies, makes no provider call and writes nothing. It lists every record in the order a drain takes them, with its `outcome`:
 
-1. Run `google drain --dry-run`. It runs the checks of a drain on copies, makes no provider call and writes nothing. It lists every record in the order a drain takes them, with its `outcome`:
-   - `send`: the drain makes a provider call for it. A landed `prepared` record is one of these. If the row also has a `reason`, the drain still makes the call, but the note or the ledger cannot take the result, so the record is held afterwards. Do not name it until you repaired what the reason says.
-   - `settle`: atask holds its receipt, so the drain records the result without a call.
-   - `hold`: the drain leaves it unchanged. `reason` says why and what to do.
-   - `discard`: a preparation whose note edit never landed. The drain removes it without a call.
-   - `none`: it is already `synced`.
+- `send`: the drain makes a provider call for it. A landed `prepared` record is one of these. If the row also has a `reason`, the drain still makes the call, but the note or the ledger cannot take the result, so the record is held afterwards.
+- `settle`: atask holds its receipt, so the drain records the result without a call.
+- `hold`: the drain leaves it unchanged. `reason` says why and what to do.
+- `discard`: a preparation whose note edit never landed. The drain removes it without a call.
+- `none`: it is already `synced`.
 
-   `receipt` says whether atask holds a receipt that matches the record. `name` is the argument that selects the record for a drain. It has the record's ID and its intent, a hash of the queued change.
-2. Choose the records for one drain, which either only settles or sends. Settle first, because a call can wait for a receipt:
-   - To settle, name only records listed as `settle` or `discard`, and use `--settle-only`. That drain makes no provider call for any record. One that needs a call is held, even if it was listed as `settle` or `discard` before.
-   - To send, name only records listed as `send`, without `--settle-only`. Such a drain can send every record it names, whatever the view showed for it, so never add one with another outcome.
+`receipt` says whether atask holds a receipt that matches the record. `name` is the argument that selects the record for a drain. It has the record's ID and its intent, a hash of the queued change.
 
-   Run the view again with only these names and the same option: `google drain --dry-run --settle-only -- NAME...` or `google drain --dry-run -- NAME...`. A record can have another outcome when an earlier one is left out. Go on only if every outcome is still the one you chose it for and no `send` has a `reason`.
-3. **Approval: this drain.** The person approves the exact command with these names and their outcomes, and the approval is recorded before the next step (issue #19). Every live drain needs its own, also one that only settles, one in a recovery and one repeated with other names. Approving `google confirm` or `google retry ID` does not include it.
-4. Run the approved command: `google drain --settle-only -- NAME...` or `google drain -- NAME...`. The drain settles, sends, holds or discards those records and leaves every other record as it is, also when settling a named one stops blocking it. If a named record is gone or its queued change is no longer the one in its name, the whole drain is refused and nothing is sent. Start again at step 1.
+`google drain -- NAME...` settles, sends, holds or discards the named records and leaves every other record as it is, also when settling a named one stops blocking it. If a named record is gone or its queued change is no longer the one in its name, the whole drain is refused and nothing is sent. With `provider: gws` a drain without names is refused before it settles or sends anything. The offline fixture still drains the whole queue without names.
 
-The view takes every call as successful. If a call fails, a later record it listed as `send` can be held instead, for example a new insert behind one with an unknown outcome. The name does not hold the outcome, which can change with the note, the retry time or another record. A record shown as `discard` can be sent by the same name once its note edit lands, and one held as not due yet once that time has passed. Only `--settle-only` rules a call out. Receipts for the same note or item settle in the order of their records, before any new call for it. A record behind a receipt that is not named, or that is named and held, is therefore held as well.
+`--settle-only` makes no provider call for any record and holds each one that needs a call. The view takes the same names and the same option and then shows that drain.
 
-The drain works through all named records before it reports. When it shows a failed or held record, later independent records may already have been sent, so check the result of every record. To be able to stop between two calls, drain one record at a time.
+What the view does not promise:
 
-Without names a live drain is refused before it settles or sends anything. The offline fixture still drains the whole queue without names.
+- A name does not fix the outcome, which can change with the note, the retry time or another record. A record shown as `discard` can be sent by the same name once its note edit lands, and one held as not due yet once that time has passed. Only `--settle-only` rules a call out.
+- The view takes every call as successful. If a call fails, a later record it listed as `send` can be held instead, for example a new insert behind one with an unknown outcome.
+- It does not check whether the desktop app still waits for the acknowledgement of a web action (issue #38). It lists such a record as `send`.
+- The drain works through all named records before it reports. When it shows a failed or held record, later independent records may already have been sent.
+
+Receipts for the same note or item settle in the order of their records, before any new call for it. A record behind a receipt that is not named, or that is named and held, is therefore held as well.
 
 ## What the adapter does
 
@@ -95,7 +94,7 @@ A record held with `provider_outcome_unknown:`, `provider_succeeded_local_commit
    - **Calendar patch, or a task update, completion or reopening its note already carries**: compare the item with every field step 2 lists for the `op`. If all of them match, confirm it with the record's `googleTaskId`, even if the note has changed since. If it does not, and the note still asks for that change (for a completion or reopening, its status still matches the `op`), release the record. If you cannot tell, or the note has moved on, leave the record held, because a record without its marker can no longer be confirmed.
    - **Task upsert whose saved ID no note carries** (the desktop saves a new task's ID before it links the note): if the item exists and matches, confirm it with that ID, and the drain links the note. If it exists but does not match, and the note still asks for that change, add its ID to the original note at `taskPath` as `googleTaskId`, only when that note has none and no other note carries the ID, then release the record. If the note has moved on, or you cannot tell why the item differs, leave the record held, because the replay would overwrite newer fields of the item with the queued ones. If neither it nor another item for the record exists, empty the record's `googleTaskId`, then release the record.
 
-**Confirm** means set `REMOTE_ID` to the item's ID, run the printed command, then, once a live drain is allowed, `google drain --settle-only` with the name of this record, which settles it without another call. First check that the view lists it as `settle` and get the approval for this drain (see "Choosing what a live drain sends"). If the drain lists the record under `held` instead, for example with `receipt saved but local settlement failed`, the effect is recorded but not settled: repair what the message names, take the name from a new view, get a new approval and run `google drain --settle-only` again. The printed command has this form:
+**Confirm** means set `REMOTE_ID` to the item's ID, run the printed command, then, once a live drain is allowed, `google drain --settle-only` with the name the view shows for this record, which settles it without another call. If the drain lists the record under `held` instead, for example with `receipt saved but local settlement failed`, the effect is recorded but not settled: repair what the message names and run `google drain --settle-only` again with the name from a new view. The printed command has this form:
 
 ```sh
 atask --workspace "$WS" google confirm --intent "$INTENT" --remote-id="$REMOTE_ID" -- "$ID"
@@ -103,7 +102,7 @@ atask --workspace "$WS" google confirm --intent "$INTENT" --remote-id="$REMOTE_I
 
 It is refused, and changes nothing, unless the record was attempted, is held with one of the three markers, has no receipt, still has that exact intent and passes every replay guard. A saved ID must equal `REMOTE_ID`. One that cannot be a Google ID, such as a quoted or padded one, has to be corrected in the record file first. A calendar insert or patch needs its note at `taskPath`. A calendar event also needs its ledger entry, and a completion or reopening exactly one note with the task's ID and list, where a missing list means `@default`. For those two, atask also has to read the task links of every note, so one with broken YAML, a YAML merge or text that is not UTF-8 refuses the confirmation and is named. Repair it and run the same command again.
 
-**Release** means that the record may be sent again, so it waits until live drains are allowed and the first live write is verified (see "Choosing what a live drain sends"). Leave the record held until then. After that, remove `lastError` from the record file, run `google retry ID` (skip it for a record already in `ready`), then `google drain` with its name from the view, which must list it as `send` without a `reason`. This drain needs its own approval too (see "Choosing what a live drain sends"). An ID that starts with `-` goes after `--`, as in `google retry -- ID`.
+**Release** means that the record may be sent again, so it waits until a live drain is allowed. Leave the record held until then. After that, remove `lastError` from the record file, run `google retry ID` (skip it for a record already in `ready`), then `google drain` with the name the view shows for it. An ID that starts with `-` goes after `--`, as in `google retry -- ID`.
 
 ### Records left by atask 0.2.0
 
@@ -113,30 +112,6 @@ atask 0.2.0 saved two values for loose text in the output of gws, even beside th
 2. In the file of each such record, put `provider_outcome_unknown: ` in front of the text in `lastError` and change nothing else. atask then holds the record in any state, and `google confirm` accepts it.
 3. Follow "Recovering an uncertain live call" above for each record: confirm it if the change was applied, release it if you verified that it was not. If you cannot tell, keep the record held.
 
-### Ending a recovery
-
-Start the desktop app and the scheduled syncs again only when `google status` shows every record as `synced`. Otherwise keep them stopped and repeat the steps for each record that is left.
-
-## The first live run
-
-Nobody may start this until live drains are allowed (see "No live drain yet"). Each approval is given by the person and recorded before its step runs. Issue #19 tracks them.
-
-1. **Approval: first live preview.** Work on the real workspace with a backup of `.maru/today/` taken just before, or on a copy of its notes and ledger. A copy has no outbox and no receipts, so use one only for this preview or against a dedicated test calendar. Add `provider: gws` and the absolute `gws_binary`, then run `calendar sync --dry-run` and keep the output.
-2. **Human review of the plan.** Check every insert, patch and delete, the destination calendar, and that `deletes` has no foreign event ID. The plan does not show changes queued earlier, so the outbox must have no waiting record:
-   - The plan output names only the note and the action. For every insert and patch, record the title, start, end and time zone the event should have, read from the note, together with the note's path. Without a title the event gets the file name without its last extension. Without a valid end after the start it lasts one hour. Without a valid `timezone` in the note it uses the one configured in the workspace, or UTC. Step 3 compares the queued change with this record.
-   - Run `google drain --dry-run`. If every `outcome` is `none`, or there is no record, go on.
-   - The desktop app may finish its own queue only if the view shows no `receipt: true` on a waiting record, no `hold`, and no waiting record that atask ever tried to send live. If you cannot tell, treat it as one that atask tried. In all of these cases leave the desktop app quit and follow "Recovering an uncertain live call" or the reason in the view. A drain here uses `--settle-only` and needs its own approval. If a record would have to be sent, stop: the first live run waits until the person decides what to do with it.
-   - Check that the desktop reports no unfinished web action, quit it and pause every scheduled sync. Then run the view again. Go on only if every `outcome` is `none`, and keep the app and the jobs stopped.
-   - If the desktop sent anything, make a new preview and review that one.
-3. **Approval: first live write.** It covers queueing the reviewed plan and nothing else. The names do not exist yet, so sending needs a second approval below.
-   - If the plan has no insert, patch or delete, the run ends here, before anything is published. Only those are queued: an adoption or an unchanged note has nothing to send. No live write was made or verified, so steps 4 and 5 do not follow. The desktop app and the syncs you paused may start again, because step 2 ended with every `outcome` at `none`. A later plan with a change starts again at step 1.
-   - Publish once with `calendar sync --simulate`. It queues the changes and sends nothing.
-   - Run `google drain --dry-run`. Compare each record that is not `none` with the reviewed plan, and the queued values in the `recordFile` that `google status` names (`calendar.summary`, `startIso`, `endIso`, `timeZone`) with the ones recorded in step 2. Stop if one is not in the plan, if an insert, patch or delete in the plan has no record, if a value differs, for example because the note changed after the review, or if any outcome is not `send` or has a `reason`. Stop as well if nothing was queued. Then the run ends without a verified write. Send nothing and keep the desktop app quit, because it would send the queued records, until the person decides what to do with them.
-   - **Approval: these names.** Run the view again with the names of exactly these records. The person approves the names with their outcomes, and that is recorded (see "Choosing what a live drain sends").
-   - Run `google drain -- NAME...` once with these names and keep the output. The drain sends all of them before it reports, so check every record in the output. If one is not under `synced`, the run ends without a verified write: send nothing more and follow "While a live record is not settled". Steps 4 and 5 do not follow. A new run starts at step 1 once every record is `synced`.
-4. **Convergence check.** Do this only if the drain in step 3 made at least one call and listed every named record under `synced`. A second `calendar sync --dry-run` shows zero inserts, patches, deletes and pending records, and `google drain --dry-run` shows only `none`. The person checks the calendar for duplicates and that foreign events are untouched. Record the calls of step 3 and the result of these checks (issue #19). Only when all of them pass is the first live write verified, and only then may the desktop app start again. Otherwise keep it quit until the person decides what to do.
-5. **Approval: enabling a schedule.** This is a separate decision. It needs both records from step 4: at least one live call made in step 3, and the checks that passed after it. A run that ended earlier never leads here, also when nothing is left to change. A scheduled job cannot run `google drain` without names, so the decision includes how it would choose them.
-
 ## Open questions: proposals for the person to decide
 
 1. **Which client and how failures map.** Proposal: drive the `gws` CLI the desktop already uses, with the desktop's argument shape, so both writers produce identical calls. Failures map as in the table above. Only definite rejections (4xx) count as no effect, and everything ambiguous is held. 404/410 stays held rather than being dropped or recreated as the desktop does, until the person decides how the CLI should discharge them.
@@ -145,4 +120,4 @@ Nobody may start this until live drains are allowed (see "No live drain yet"). E
 
 ## Not covered
 
-Reverse calendar synchronization, desktop UI, the bridge's live sources (`calendar bridge` refuses with `provider: gws`) and enabling a schedule.
+The procedure for the first live run and for any other live drain (issue #46), reverse calendar synchronization, desktop UI, the bridge's live sources (`calendar bridge` refuses with `provider: gws`) and enabling a schedule.

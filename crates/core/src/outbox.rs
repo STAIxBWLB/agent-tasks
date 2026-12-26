@@ -538,9 +538,15 @@ impl Unsettled {
         }
         let settles = sim.has_receipt(record.id());
         let this = Self::of(ws, sim, record);
-        let first = unsettled
-            .iter()
-            .find(|u| (!settles || u.id < this.id) && u.shares(&this))?;
+        // A confirmed update is sent for the note that carries its event now.
+        let owner = (record.link_retry(sim, ledger))
+            .then(|| ledger.confirmed_owner(ws, sim, &record.data).ok())
+            .flatten()
+            .map(|path| ws.identity(&path));
+        let first = unsettled.iter().find(|u| {
+            (!settles || u.id < this.id)
+                && (u.shares(&this) || u.calendar && owner.as_ref() == Some(&u.path))
+        })?;
         // Settling the other one does not settle this one's own outcome.
         let own = record
             .uncertain()
@@ -553,7 +559,7 @@ impl Unsettled {
 
     fn reason(&self) -> String {
         format!(
-            "record {} has a receipt for the same note or item and is not settled. Settled after this record, it could restore outdated values. Name it as well, and repair it first if it is held, so that it settles first",
+            "record {} has a receipt for the same note or item and is not settled. Settled after this record, it could restore outdated values. Repair it first if it is held, settle it in a drain of its own with --settle-only, then run google drain --dry-run again for this record",
             self.id
         )
     }

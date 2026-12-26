@@ -142,9 +142,10 @@ does not restate it.
 On the offline fixture `atask google drain` sends every row in
 `.maru/today/outbox/` that it finds eligible. With `provider: gws` it sends
 only the rows named on the command line, and `atask google drain --dry-run`
-lists what each row would do. With `--settle-only` it sends nothing. None of these checks whether a row is waiting for a
-web receipt to be acknowledged (crates/core `outbox.rs:414,902,977` at
-v0.2.0, which has neither the names nor the view). A drain
+lists what each row would do. With `--settle-only` it sends nothing. None of
+these checks whether a row is waiting for a web receipt to be acknowledged
+(crates/core `outbox.rs:414,902,977` at v0.2.0, which has neither the names
+nor the view). A drain
 can exit with status 0 while leaving rows unsent: the command prints its
 report as JSON with the lists `synced`, `held`, `failed` and `discarded`
 (`outbox.rs:280-285`, crates/cli `main.rs:185`). Read all four before
