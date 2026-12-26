@@ -216,8 +216,9 @@ impl Record {
         // .maru/today/outbox/<id>.json -> workspace root
         let root = self.path.ancestors().nth(4).unwrap_or(Path::new("."));
         format!(
-            "uncertain or interrupted record {id} has no matching receipt, so the gws call may or may not have been applied. First follow steps 1 to 4 of \"Recovering an uncertain live call\" in docs/live-run.md: keep the desktop app closed, make sure no gws or node process from that call is still running and check the original note. If the effect was applied, set REMOTE_ID to the ID of the item it changed and run `atask --workspace {root} google confirm --intent {intent} --remote-id=\"$REMOTE_ID\" -- {id}`, then google drain --dry-run --settle-only and google drain --settle-only with the name it shows for {id}. Otherwise keep the record held and follow step 5 there",
-            root = quoted(&root.display().to_string()),
+            "uncertain or interrupted record {id} has no matching receipt, so the gws call may or may not have been applied. First follow steps 1 to 4 of \"Recovering an uncertain live call\" in docs/live-run.md: keep the desktop app closed, make sure no gws or node process from that call is still running and check the original note. If the effect was applied, set REMOTE_ID to the ID of the item it changed and run `{atask} google confirm --intent {intent} --remote-id=\"$REMOTE_ID\" -- {id}`, then google drain --dry-run --settle-only and google drain --settle-only with the name it shows for {id}. Otherwise keep the record held and follow step 5 there{note}",
+            atask = command(root),
+            note = command_note(root),
             intent = crate::simulation::intent(&self.data)
         )
     }
@@ -429,6 +430,25 @@ fn quoted(value: &str) -> String {
     format!("'{}'", value.replace('\'', "'\\''"))
 }
 
+/// The start of a printed command for this workspace. A path that is not UTF-8
+/// cannot be printed, and a lossy one names another workspace.
+fn command(root: &Path) -> String {
+    root.to_str().map_or_else(
+        || "atask --workspace \"$WORKSPACE\"".to_owned(),
+        |root| format!("atask --workspace {}", quoted(root)),
+    )
+}
+
+/// What `command` leaves to the person.
+fn command_note(root: &Path) -> &'static str {
+    match root.to_str() {
+        Some(_) => "",
+        None => {
+            ". The workspace path is not valid UTF-8, so set WORKSPACE to the path you gave before you run a command shown here"
+        }
+    }
+}
+
 /// What the next drain with the same names does with each record.
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -543,30 +563,43 @@ impl Unsettled {
                 || one_list && self.items.iter().any(|id| other.items.contains(id)))
     }
 
-    /// Why a record has to wait for one of these receipts, if it does.
-    /// Receipts settle in the order of their IDs, and calls come after them.
+    /// Why a record has to wait, if it does: for one of these receipts or for
+    /// `held`, the reason it already has. Receipts settle in the order of their
+    /// IDs, and calls come after them. A changed record is named first, because
+    /// the other receipts wait for it too.
     pub(crate) fn blocks(
         unsettled: &[Self],
         ws: &Workspace,
         sim: &Simulation,
         ledger: &Ledger,
         record: &Record,
+        held: Option<&str>,
     ) -> Option<String> {
+        let held = held.map(str::to_owned);
         if unsettled.is_empty() {
-            return None;
+            return held;
         }
         let settles = sim.has_receipt(record.id());
         let this = Self::of(ws, sim, record);
+        // Dropping a preparation that never landed is not a call.
+        let discards = record.data["status"] == "prepared"
+            && matches!(ws.preflight(sim, ledger, record), Ok(Replay::Discard));
         let first = unsettled
             .iter()
-            .find(|u| (!settles || u.id < this.id) && (u.mismatched || u.shares(&this)))?;
+            .filter(|u| !settles || u.id < this.id)
+            .filter(|u| u.mismatched && !discards || held.is_none() && u.shares(&this))
+            .min_by_key(|u| (!u.mismatched, &u.id));
+        let Some(first) = first else {
+            return held;
+        };
         // Settling the other one does not settle this one's own outcome.
-        let own = record
-            .uncertain()
-            .then(|| record.check_replay(sim, ledger, false));
+        let own = held.or_else(|| {
+            let own = (record.uncertain()).then(|| record.check_replay(sim, ledger, false));
+            Some(format!("{:#}", own?.err()?))
+        });
         Some(match own {
-            Some(Err(own)) => format!("{}. Also: {own:#}", first.reason()),
-            _ => first.reason(),
+            Some(own) => format!("{}. Also: {own}", first.reason()),
+            None => first.reason(),
         })
     }
 
@@ -1286,11 +1319,9 @@ impl Workspace {
         };
         ensure!(
             !sim.live() || !named.is_empty(),
-            "with provider gws, google drain takes only the records it is given, so nothing was sent or changed. Run `{atask} google drain --dry-run{flag}`, check the outcome of every record, then pass the name it shows for each record to {act}: `{atask} google drain{flag} -- NAME...`",
-            atask = format!(
-                "atask --workspace {}",
-                quoted(&self.root.display().to_string())
-            )
+            "with provider gws, google drain takes only the records it is given, so nothing was sent or changed. Run `{atask} google drain --dry-run{flag}`, check the outcome of every record, then pass the name it shows for each record to {act}: `{atask} google drain{flag} -- NAME...`{note}",
+            atask = command(&self.root),
+            note = command_note(&self.root)
         );
         self.replay(false).drain_locked(sim, named, settle_only)
     }
@@ -1389,11 +1420,10 @@ impl Workspace {
                     continue;
                 }
                 let id = record.id().to_owned();
-                if let Some(reason) = holds.reason(record) {
-                    report.held.insert(id, reason.to_owned());
-                    continue;
-                }
-                if let Some(reason) = Unsettled::blocks(&unsettled, self, &sim, &ledger, record) {
+                let held = holds.reason(record);
+                if let Some(reason) =
+                    Unsettled::blocks(&unsettled, self, &sim, &ledger, record, held)
+                {
                     report.held.insert(id, reason);
                     unsettled.extend(left(self, &sim, record));
                     continue;
@@ -1591,4 +1621,22 @@ fn discard_failure_names_the_recovery_command_for_each_status() {
         };
         assert_eq!(record.discard_unsent(&ws).unwrap_err().to_string(), message);
     }
+}
+
+#[cfg(unix)]
+#[test]
+fn a_command_never_names_another_workspace() {
+    use std::os::unix::ffi::OsStrExt;
+    let root = Path::new("/tmp/it's here");
+    assert_eq!(command(root), r"atask --workspace '/tmp/it'\''s here'");
+    assert_eq!(command_note(root), "");
+    let root = Path::new(std::ffi::OsStr::from_bytes(b"/tmp/\xff"));
+    let record = Record {
+        path: root.join(".maru/today/outbox/a.json"),
+        data: json!({"id":"a","op":"delete","status":"syncing"}),
+    };
+    let reason = record.live_recovery();
+    assert!(!reason.contains(char::REPLACEMENT_CHARACTER), "{reason}");
+    assert!(reason.contains("atask --workspace \"$WORKSPACE\" google confirm"));
+    assert!(reason.contains("set WORKSPACE to the path you gave"));
 }

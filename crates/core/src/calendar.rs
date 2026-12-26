@@ -802,7 +802,7 @@ fn plan_sync(
             }
             continue;
         }
-        if let Some(reason) = Unsettled::blocks(&unsettled, &view, sim, &after, record) {
+        if let Some(reason) = Unsettled::blocks(&unsettled, &view, sim, &after, record, None) {
             failed.insert(id.to_owned(), reason);
             unsettled.extend(Unsettled::new(&view, sim, record));
             continue;
@@ -823,9 +823,8 @@ fn plan_sync(
     let mut holds = Holds::inspect(&view, sim, &after, left);
     holds.reasons.extend(failed);
     for record in pending.iter().filter(|r| !sim.has_receipt(r.id())) {
-        if holds.reason(record).is_none()
-            && let Some(reason) = Unsettled::blocks(&unsettled, &view, sim, &after, record)
-        {
+        let held = holds.reason(record);
+        if let Some(reason) = Unsettled::blocks(&unsettled, &view, sim, &after, record, held) {
             holds.reasons.insert(record.id().into(), reason);
         }
     }
@@ -833,10 +832,12 @@ fn plan_sync(
     let insert_waits = Holds::inspect(ws, sim, ledger, records)
         .calendar_insert
         .is_some();
-    // Reserve every item a stored receipt names, also if it no longer matches its
-    // record. An independent adoption must not publish an unverified binding.
+    // Reserve every event a stored receipt names. A receipt that no longer
+    // matches its record can name one too, whatever the record says now. An
+    // independent adoption must not publish an unverified binding.
     let mut receipt_ids: BTreeSet<_> = (records.iter())
         .filter(|r| r.data["status"] != "synced")
+        .filter(|r| r.calendar() || sim.receipt(&r.data).is_err())
         .filter_map(|r| sim.receipt_result(r.id()).map(str::to_owned))
         .collect();
     let mut replays = Vec::new();

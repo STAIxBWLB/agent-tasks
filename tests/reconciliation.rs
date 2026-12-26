@@ -5785,12 +5785,18 @@ mod gws_recovery {
             let report = viewed_drain(root, &[&name_of(root, "a-call")]);
             let why = report["held"]["a-call"].as_str().expect(&at);
             assert!(why.contains("record m no longer matches"), "{at}: {why}");
+            // An unsettled receipt of its kind also holds this insert, but that
+            // one waits for the changed record itself.
+            let report = viewed_drain(root, &[&name_of(root, "x-call")]);
+            let why = report["held"]["x-call"].as_str().expect(&at);
+            let changed_first = why.starts_with("record m no longer matches");
+            assert!(changed_first, "{at}: {why}");
 
             let plan = run(root, PREVIEW);
             let report = viewed_drain(root, &[]);
             assert_eq!(report["synced"], json!(["b-receipt"]), "{at}: {report}");
             assert_eq!(report["held"].as_object().unwrap().len(), 5, "{at}");
-            for id in ["a-call", "y-receipt", "z-receipt"] {
+            for id in waiting {
                 let why = report["held"][id].as_str().expect(&at);
                 assert!(why.contains("record m no longer matches"), "{at}: {why}");
             }
@@ -5873,6 +5879,93 @@ mod gws_recovery {
         let why = report["held"][&second].as_str().unwrap();
         assert!(why.contains("already has a ledger event"), "{why}");
         assert_eq!(stub.calls().len(), sent);
+    }
+
+    // A changed record is named first, and a record held for its own reason
+    // still says how to recover. The preview of the calendar says the same.
+    #[test]
+    fn a_changed_record_does_not_hide_how_to_recover_another() {
+        let stub = Stub::new();
+        let tmp = live(&json!({"notes":{(ONE):TIMED,(TWO):TIMED}}), &stub);
+        let root = tmp.path();
+        let queued = super::task_delete("m", "task-m");
+        save(root, &record_path("m"), &queued);
+        ok(root, DRAIN);
+        let mut changed = queued.clone();
+        changed["googleTaskListId"] = json!("other");
+        save(root, &record_path("m"), &changed);
+        let mut lost = insert_record(true, "lost", ONE);
+        lost["status"] = json!("syncing");
+        lost["lastError"] = json!("provider_outcome_unknown: no result was recorded");
+        save(root, &record_path("lost"), &lost);
+        save(root, &record_path("new"), &insert_record(true, "new", TWO));
+        let plan = run(root, PREVIEW);
+        let report = viewed_drain(root, &[]);
+        for (id, own) in [
+            ("lost", "google confirm --intent"),
+            ("new", "insert lost remains unresolved"),
+        ] {
+            let why = report["held"][id].as_str().unwrap();
+            assert!(why.starts_with("record m no longer matches"), "{why}");
+            assert_eq!(why.matches(own).count(), 1, "{why}");
+            assert_eq!(plan["held"][id], report["held"][id]);
+        }
+        assert_eq!(stub.calls().len(), 1);
+    }
+
+    // Dropping a preparation that never landed makes no call, so it does not
+    // wait for a changed record.
+    #[test]
+    fn a_changed_record_does_not_hold_a_discard() {
+        for changed_id in ["a", "z"] {
+            let stub = Stub::new();
+            let note = |status: &str| {
+                format!(
+                    "---\ntitle: T\nstatus: {status}\ngoogleTaskId: x\ngoogleTaskListId: list\n---\n"
+                )
+            };
+            let tmp = live(&json!({"notes":{(ONE):note("active")}}), &stub);
+            let root = tmp.path();
+            let mut changed = super::task_delete(changed_id, "gone");
+            changed["taskPath"] = json!("tasks/active/gone.md");
+            save(root, &record_path(changed_id), &changed);
+            ok(root, DRAIN);
+            changed["googleTaskListId"] = json!("other");
+            save(root, &record_path(changed_id), &changed);
+            let mut prepared = super::task_delete("m", "x");
+            prepared["op"] = json!("complete");
+            prepared["status"] = json!("prepared");
+            save(root, &record_path("m"), &prepared);
+            // One that landed needs a call, and that waits.
+            put(root, ONE, &note("done"));
+            let report = viewed_drain(root, &[&name_of(root, "m")]);
+            let why = report["held"]["m"].as_str().unwrap();
+            assert!(why.contains("no longer matches its receipt"), "{why}");
+            put(root, ONE, &note("active"));
+            let report = viewed(root, SETTLE_ONLY, &[&name_of(root, "m")]);
+            assert_eq!(report["discarded"], json!(["m"]), "{report}");
+            assert_eq!(stub.calls().len(), 1);
+        }
+    }
+
+    // A verified task receipt names a task, so an event with the same ID can be
+    // adopted. A changed record can have been for an event, so that one waits.
+    #[test]
+    fn only_a_changed_task_record_reserves_an_event() {
+        let stub = Stub::new();
+        let tmp = live(&json!({"notes":{(TWO):linked(TIMED, "shared")}}), &stub);
+        let root = tmp.path();
+        let mut record = super::task_delete("a", "shared");
+        record["taskPath"] = json!("tasks/active/gone.md");
+        save(root, &record_path("a"), &record);
+        ok(root, DRAIN);
+        save(root, &record_path("a"), &record);
+        let plan = ok(root, PREVIEW);
+        assert_eq!(actions_for(&plan, "shared"), ["adopt"], "{plan}");
+        record["googleTaskListId"] = json!("other");
+        save(root, &record_path("a"), &record);
+        let plan = ok(root, PREVIEW);
+        assert_eq!(actions_for(&plan, "shared"), ["pending"], "{plan}");
     }
 
     // Of two changed records the older one is restored and settled first. The
