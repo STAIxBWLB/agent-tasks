@@ -84,7 +84,12 @@ impl Ledger {
         r["op"] == "calendarUpsert"
             && r["googleTaskId"]
                 .as_str()
-                .is_some_and(|id| !id.is_empty() && self.0["events"].get(id).is_none())
+                .is_some_and(|id| !id.is_empty() && !self.owns(id))
+    }
+
+    /// Whether the ledger has an entry for this event ID.
+    pub fn owns(&self, id: &str) -> bool {
+        self.0["events"].get(id).is_some()
     }
 
     fn check_insert_path(&self, path: &str, dest: &str, receipt: Option<&str>) -> Result<()> {
@@ -812,6 +817,10 @@ fn plan_sync(
             // Reserve the fake insert ID even for a damaged receipt. An
             // independent adoption must not publish an unverified binding.
             receipt_ids.insert(format!("fake-{}", crate::revision(record.id().as_bytes())));
+            // A live or confirmed receipt names the provider's own event ID.
+            if let Ok(Some(event)) = sim.receipt(&record.data) {
+                receipt_ids.insert(event);
+            }
         }
         if sim.has_receipt(record.id()) {
             continue;

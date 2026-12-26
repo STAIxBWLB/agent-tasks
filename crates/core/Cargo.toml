@@ -17,3 +17,13 @@ sha2.workspace = true
 tempfile.workspace = true
 uuid = { version = "1", features = ["v4"] }
 walkdir = "2"
+
+# Windows job objects bound a gws call's process tree. windows-sys is already
+# in Cargo.lock through tempfile; this names it directly.
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Security", "Win32_System_Diagnostics_ToolHelp", "Win32_System_JobObjects", "Win32_System_Threading"] }
+
+# Stops the gws process group when a call reaches its timeout. libc is
+# already in Cargo.lock (0.2.191, through chrono, tempfile and others).
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
