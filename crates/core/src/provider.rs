@@ -620,7 +620,8 @@ fn objects(out: &[u8]) -> Vec<Value> {
 }
 
 /// Whether an object in one output stream could not be read to its end. A
-/// brace in loose text counts only when a key or nothing follows it.
+/// brace in loose text counts only when a key, quoted or not, or nothing
+/// follows it.
 fn broken(out: &[u8]) -> bool {
     scan(out).1
 }
@@ -639,12 +640,22 @@ fn scan(out: &[u8]) -> (Vec<Value>, bool) {
             }
             _ => {
                 at += 1;
-                let rest = out[at..].trim_ascii_start();
-                broken |= rest.is_empty() || rest[0] == b'"';
+                broken |= starts_key(&out[at..]);
             }
         }
     }
     (found, broken)
+}
+
+/// Whether the text after a brace starts a key or is cut off. An unquoted key
+/// is one word with a colon after it, so `{x}` in a warning is none.
+fn starts_key(rest: &[u8]) -> bool {
+    let rest = rest.trim_ascii_start();
+    let end = rest
+        .iter()
+        .position(|b| b.is_ascii_whitespace() || b"{}:".contains(b));
+    rest.first() == Some(&b'"')
+        || end.is_none_or(|end| end > 0 && rest[end..].trim_ascii_start().starts_with(b":"))
 }
 
 /// An error of any shape in either stream contradicts a successful exit.
@@ -774,7 +785,8 @@ fn named_id(streams: &Streams, existing: &str) -> Result<Option<String>, &'stati
     let agree = |id: String| expected.is_none_or(|e| e == id);
     let mut printed = streams.iter().flat_map(|out| objects(out));
     if printed.all(|value| result_id(&value).is_none_or(agree)) {
-        Ok(first)
+        // A saved ID was compared above. A new one becomes the note's link.
+        Ok(first.filter(|id| !existing.is_empty() || google_id(id)))
     } else {
         Err(conflict)
     }
@@ -788,6 +800,14 @@ fn created_id(out: &[u8]) -> Option<String> {
         .into_iter::<Value>()
         .map_while(Result::ok)
         .find_map(|value| result_id(&value))
+}
+
+/// Google IDs use these characters only, so an unset variable, a quote copied
+/// from JSON output or a stray `--` never becomes a saved ID.
+pub(crate) fn google_id(id: &str) -> bool {
+    id.bytes()
+        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+        && id.bytes().any(|b| b.is_ascii_alphanumeric())
 }
 
 fn result_id(value: &Value) -> Option<String> {

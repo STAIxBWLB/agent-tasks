@@ -51,8 +51,9 @@ pub(crate) enum Replay {
     },
 }
 
-/// The next step for a record that only has to be settled from its receipt.
-const SETTLE: &str = "Run google drain --dry-run --settle-only, which shows what that drain does with every record, then run google drain --settle-only, which settles this record and makes no call. To leave the other records alone, pass only the names it shows for the records to settle";
+/// What atask 0.2.0 saved for a failure of any kind. In the offline fixture
+/// nothing was applied, but a live call may have been.
+const OLD_FAILURE: &str = "previous attempt failed";
 
 impl Record {
     pub fn id(&self) -> &str {
@@ -86,6 +87,21 @@ impl Record {
         format!("{}={}", self.id(), crate::simulation::intent(&self.data))
     }
 
+    /// The drain that only settles this record from its receipt. It carries the
+    /// name because `gws` refuses a drain without one.
+    fn settle_command(&self) -> String {
+        format!("google drain --settle-only -- {}", self.name())
+    }
+
+    /// The next step for a record that only has to be settled.
+    fn settle_step(&self) -> String {
+        format!(
+            "Run google drain --dry-run --settle-only -- {}, which shows what that drain does with this record, then run {}, which settles it and makes no call",
+            self.name(),
+            self.settle_command()
+        )
+    }
+
     pub fn calendar(&self) -> bool {
         matches!(
             self.data["op"].as_str(),
@@ -98,17 +114,16 @@ impl Record {
             && self.data["googleTaskId"] == ""
     }
 
-    fn uncertain(&self) -> bool {
-        // Only known no-effect fixture failures can authorize another call.
-        // This also fences new inserts on malformed or future outcome markers.
+    fn uncertain(&self, sim: &Simulation) -> bool {
+        // Only known no-effect failures can authorize another call. This also
+        // fences new inserts on malformed or future outcome markers.
         let error = &self.data["lastError"];
         if error.is_null() {
             return false;
         }
         match error.as_str() {
-            Some(
-                FAILED | "simulated failure" | "simulated auth failure" | "previous attempt failed",
-            ) => false,
+            Some(FAILED | "simulated failure" | "simulated auth failure") => false,
+            Some(OLD_FAILURE) => sim.live(),
             Some(e) if crate::provider::no_effect(e) => false,
             Some(RELEASED_DELETE) => self.data["op"] != "calendarDelete",
             _ => true,
@@ -118,7 +133,7 @@ impl Record {
     // The provider call may have been, or was, applied, but no receipt says
     // so. The recovery text and `google confirm` share this one test, so a
     // confirmation the text offers is never refused for its marker.
-    fn effect_unrecorded(&self) -> bool {
+    fn effect_unrecorded(&self, sim: &Simulation) -> bool {
         self.data["lastError"].as_str().is_some_and(|e| {
             [
                 "provider_outcome_unknown:",
@@ -127,7 +142,16 @@ impl Record {
             ]
             .iter()
             .any(|marker| e.starts_with(marker))
+                || sim.live() && e == OLD_FAILURE
         })
+    }
+
+    // The live call of this record may have landed, and only a person can say.
+    fn awaits_confirmation(&self, sim: &Simulation) -> bool {
+        sim.live()
+            && self.data["status"] != "prepared"
+            && self.effect_unrecorded(sim)
+            && !sim.has_receipt(self.id())
     }
 
     // A saved ID without a binding remains unfinished in every unsynced
@@ -139,7 +163,7 @@ impl Record {
         }
         if self.new_insert() {
             return r["status"] == "syncing"
-                || self.uncertain()
+                || self.uncertain(sim)
                 || sim.has_receipt(self.id())
                 || (r["status"] == "prepared" && !self.preparation_conflicts(sim).is_empty());
         }
@@ -147,13 +171,20 @@ impl Record {
             || (r["op"] == "upsert" && !ws.task_linked(r["googleTaskId"].as_str().unwrap()))
     }
 
-    fn missing_calendar_note(&self, ws: &Workspace) -> Option<String> {
+    fn missing_calendar_note(&self, ws: &Workspace, sim: &Simulation) -> Option<String> {
         let path = self.data["taskPath"].as_str().unwrap();
         if self.data["op"] != "calendarUpsert" || ws.fixture_note(path).is_ok_and(|p| p.is_file()) {
             return None;
         }
+        // A drain cannot finish a record that waits for a person, and could
+        // send others. A confirmation needs the note until it settles.
+        let next = if self.awaits_confirmation(sim) {
+            "Put the note back at that path and leave it there until this record is confirmed or released and shows synced, then move it. Do not run a drain before the confirmation or the release"
+        } else {
+            "Put the note back at that path, run google drain, then move it again"
+        };
         Some(format!(
-            "{} calendar upsert {} has no accessible note at {path:?}. Put the note back at that path, run google drain, then move it again",
+            "{} calendar upsert {} has no accessible note at {path:?}. {next}",
             self.data["status"].as_str().unwrap(),
             self.id()
         ))
@@ -226,11 +257,7 @@ impl Record {
     // A hold for another reason still says how to settle a live call that may
     // have landed.
     fn with_live_recovery(&self, sim: &Simulation, reason: String) -> String {
-        if sim.live()
-            && self.data["status"] != "prepared"
-            && self.effect_unrecorded()
-            && !sim.has_receipt(self.id())
-        {
+        if self.awaits_confirmation(sim) {
             format!("{reason}. {}", self.live_recovery())
         } else {
             reason
@@ -290,7 +317,7 @@ impl Record {
             )
         };
         format!(
-            "If the note already carries another calendarEventId, stop: keep the record held and reconcile both events by hand, never replacing that link. Otherwise confirm the event belongs to the note, then link it on exactly one live note with calendarEventId and run google drain again. {unowned}"
+            "If the note already carries another calendarEventId, stop: keep the record held and reconcile both events by hand, never replacing that link. Otherwise compare the queued calendar fields with the event and the note as they are now, because the drain sends them. If the note no longer asks for them or a difference is unexplained, keep the hold and leave the note unlinked. If they still apply, confirm the event belongs to the note, then link it on exactly one live note with calendarEventId and run google drain again. {unowned}"
         )
     }
 
@@ -322,7 +349,11 @@ impl Record {
             "record {id} already synced. Inspect google status"
         );
         if let Some(result) = sim.receipt(r)? {
-            ensure!(!retry, "record {id} already has a receipt. {SETTLE}");
+            ensure!(
+                !retry,
+                "record {id} already has a receipt. {}",
+                self.settle_step()
+            );
             return Ok(Some(result));
         }
         let error = r["lastError"].as_str().unwrap_or_default();
@@ -333,8 +364,8 @@ impl Record {
             );
             bail!("{}", self.with_live_recovery(sim, reason));
         }
-        if self.uncertain() {
-            if self.effect_unrecorded() {
+        if self.uncertain(sim) {
+            if self.effect_unrecorded(sim) {
                 if sim.live() {
                     bail!("{}", self.live_recovery());
                 }
@@ -472,7 +503,7 @@ struct RecordView {
     name: String,
 }
 
-const SETTLE_ONLY: &str = "this record needs a provider call and a drain with --settle-only makes none, so it was not sent or changed. Run google drain --dry-run without --settle-only to see what would be sent";
+const SETTLE_ONLY: &str = "this record needs a provider call and a drain with --settle-only makes none, so it was not sent or changed. To see what would be sent, run google drain --dry-run with the same names, if any, and without --settle-only";
 
 // The records a drain may settle or send. No names means every record. A
 // record that changed since its name was shown stops the whole drain.
@@ -507,6 +538,7 @@ fn chosen(records: &[Record], named: &[String]) -> Result<BTreeSet<String>> {
 // call for its item, and no settlement that comes after it, may overtake it.
 pub(crate) struct Unsettled {
     id: String,
+    settle: String,
     calendar: bool,
     notes: BTreeSet<PathBuf>,
     list: Value,
@@ -542,6 +574,7 @@ impl Unsettled {
         };
         Self {
             id: record.id().to_owned(),
+            settle: record.settle_command(),
             calendar: record.calendar(),
             notes: (linked.iter().map(String::as_str))
                 .chain(r["taskPath"].as_str())
@@ -594,7 +627,11 @@ impl Unsettled {
         };
         // Settling the other one does not settle this one's own outcome.
         let own = held.or_else(|| {
-            let own = (record.uncertain()).then(|| record.check_replay(sim, ledger, false));
+            let r = &record.data;
+            let conflict =
+                r["status"] == "prepared" && !record.preparation_conflicts(sim).is_empty();
+            let own = (conflict || record.uncertain(sim))
+                .then(|| record.check_replay(sim, ledger, false));
             Some(format!("{:#}", own?.err()?))
         });
         Some(match own {
@@ -606,7 +643,7 @@ impl Unsettled {
     fn reason(&self) -> String {
         if self.mismatched {
             return format!(
-                "record {} no longer matches its receipt, so what its call changed is unknown and other records wait for it. Restore the original values of that record, settle it in a drain of its own with --settle-only, then run google drain --dry-run again for this record",
+                "record {} no longer matches its receipt, so what its call changed is unknown and other records wait for it. Restore the original values of that record, settle it in a drain of its own with --settle-only and the name google drain --dry-run then shows for it, then run google drain --dry-run again for this record",
                 self.id
             );
         }
@@ -617,8 +654,8 @@ impl Unsettled {
             );
         }
         format!(
-            "record {} has a receipt for the same note or item and is not settled. Settled after this record, it could restore outdated values. Repair it first if it is held, settle it in a drain of its own with --settle-only, then run google drain --dry-run again for this record",
-            self.id
+            "record {} has a receipt for the same note or item and is not settled. Settled after this record, it could restore outdated values. Repair it first if it is held, settle it with {}, then run google drain --dry-run again for this record",
+            self.id, self.settle
         )
     }
 }
@@ -634,9 +671,10 @@ pub struct DrainReport {
     called: BTreeSet<String>,
 }
 
-pub(crate) fn settlement_failed(error: &anyhow::Error) -> String {
+pub(crate) fn settlement_failed(record: &Record, error: &anyhow::Error) -> String {
     format!(
-        "receipt saved but local settlement failed: {error:#}. Repair the fixture and run google drain --settle-only to finish without another call"
+        "receipt saved but local settlement failed: {error:#}. Repair the fixture and run {} to finish without another call",
+        record.settle_command()
     )
 }
 
@@ -698,7 +736,7 @@ impl Holds {
                 holds.block_kind(record, &reason);
                 continue;
             }
-            let mut missing = record.missing_calendar_note(ws);
+            let mut missing = record.missing_calendar_note(ws, sim);
             if missing.is_some() && r["status"] == "prepared" {
                 // A missing path must not hide a contradictory preparation.
                 match ws.preflight(sim, ledger, record) {
@@ -718,7 +756,7 @@ impl Holds {
                     reason
                 } else if saved_task
                     && r["status"] == "syncing"
-                    && !record.uncertain()
+                    && !record.uncertain(sim)
                     && !sim.has_receipt(id)
                 {
                     format!(
@@ -730,7 +768,8 @@ impl Holds {
                     match record.check_replay(sim, ledger, false) {
                         Err(error) => error.to_string(),
                         Ok(Some(_)) => format!(
-                            "Check the receipt and note at {path:?}, then run google drain --settle-only to finish binding"
+                            "Check the receipt and note at {path:?}, then run {} to finish binding",
+                            record.settle_command()
                         ),
                         Ok(None) => format!(
                             "Check the saved task link at {path:?} and rerun google drain after binding"
@@ -955,6 +994,20 @@ impl Workspace {
                 distinct_task_lists,
             )?;
         }
+        // A settled call was made on the record's list, so its ID names nothing
+        // on another one. Linking the two would aim the next change there.
+        let list = data["googleTaskListId"].as_str();
+        if !bind
+            && result.is_some()
+            && current.is_none()
+            && let Some(noted) = current_list.as_deref()
+            && task_list(Some(noted)) != task_list(list.map(str::trim))
+        {
+            bail!(
+                "the note at {path:?} names task list {noted:?}, but the call was made on {:?}. If the task is still there, set the note's googleTaskListId to that list and run the same command again. If it was moved or its place is unclear, leave the note and the record as they are and reconcile both",
+                task_list(list)
+            );
+        }
         if bind {
             let raw = doc.raw().to_owned();
             // The note may have acquired a newer list since the record was queued.
@@ -997,10 +1050,13 @@ impl Workspace {
         let r = &record.data;
         if r["status"] == "synced" || sim.has_receipt(id) {
             record.check_replay(&sim, &ledger, false)?;
-            bail!("record {id} already has a receipt. {SETTLE}");
+            bail!(
+                "record {id} already has a receipt. {}",
+                record.settle_step()
+            );
         }
         // A preparation was never sent, whatever its lastError claims.
-        if !record.effect_unrecorded() || r["status"] == "prepared" {
+        if !record.effect_unrecorded(&sim) || r["status"] == "prepared" {
             let next = match record.check_replay(&sim, &ledger, false) {
                 Err(reason) => format!("{reason:#}"),
                 Ok(_) => "Check its original note, then run google drain --dry-run, which shows what a drain does with every record. To leave the other records alone, pass google drain only the names it shows for the records to settle or send".into(),
@@ -1013,12 +1069,7 @@ impl Workspace {
             crate::simulation::intent(r) == expected_intent,
             "record {id} changed since its intent was shown. Run google status again and check the provider before confirming"
         );
-        // Google IDs use these characters only, so an unset variable, a quote
-        // copied from JSON output or a stray `--` never becomes a saved ID. A
-        // record that already holds a quoted ID is malformed as well.
-        let shaped = remote_id
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'));
+        // A record that already holds a quoted ID is malformed.
         let plausible = |v: &str| {
             let quoted = ['"', '\'']
                 .iter()
@@ -1031,18 +1082,17 @@ impl Workspace {
             "record {id} holds {saved:?} as its googleTaskId, which cannot be a Google ID, so no remote ID can confirm it. Find the item's real ID at the provider and correct googleTaskId in the record file, then run google status for the new intent"
         );
         ensure!(
-            plausible(remote_id)
-                && if record.new_insert() {
-                    shaped
-                } else {
-                    saved == remote_id
-                },
+            if record.new_insert() {
+                crate::provider::google_id(remote_id)
+            } else {
+                saved == remote_id
+            },
             "remote ID for {id} must be the ID of the item this record created, or exactly its saved googleTaskId"
         );
         // A receipt settles these without the checks a new call gets, so they
         // are made here. One already on disk may still follow a moved note.
-        if let Some(reason) = record.missing_calendar_note(self) {
-            bail!("{reason}. The confirmation needs the note there as well");
+        if let Some(reason) = record.missing_calendar_note(self, &sim) {
+            bail!("{reason}");
         }
         record.check_task_list()?;
         ensure!(
@@ -1094,7 +1144,7 @@ impl Workspace {
         // An explicit retry can release an empty-ID interruption, but
         // cannot erase the evidence of a saved ID awaiting its binding.
         if record.new_insert() && record.data["status"] == "syncing" {
-            if let Some(reason) = record.missing_calendar_note(self) {
+            if let Some(reason) = record.missing_calendar_note(self, &sim) {
                 anyhow::bail!("{reason}");
             }
         } else if let Some(reason) = holds.reasons.get(id) {
@@ -1287,7 +1337,7 @@ impl Workspace {
         }
         if record.calendar() {
             if receipt.is_none()
-                && let Some(reason) = record.missing_calendar_note(self)
+                && let Some(reason) = record.missing_calendar_note(self, sim)
             {
                 bail!("{reason}");
             }
@@ -1522,7 +1572,11 @@ impl Workspace {
                         }
                     };
                     let Some(result) = result else {
-                        sim.save()?;
+                        // Only the fixture has a failure to keep. A live
+                        // record must not wait for an unchanged receipt file.
+                        if !sim.live() {
+                            sim.save()?;
+                        }
                         record.data["attempts"] = json!(
                             record.data["attempts"]
                                 .as_u64()
@@ -1579,7 +1633,7 @@ impl Workspace {
                                 "a drain would make this call but could not settle its result: {error:#}. Repair that before you name this record"
                             )
                         } else {
-                            settlement_failed(&error)
+                            settlement_failed(record, &error)
                         };
                         if !receipts && record.unfinished_insert(self, &sim, &ledger) {
                             holds.block_kind(record, &reason);
