@@ -20,7 +20,8 @@ Columns: **stdout** = what a success prints; **exit** = success / failure / usag
 | `calendar sync --dry-run\|--simulate` | JSON plan | 0 / 1 / 2 | none | One of the two flags is required |
 | `calendar bridge --dry-run` | JSON plan | 0 / 1 / 2 | none | |
 | `google status` | JSON array | 0 / 1 / 2 | none | View command |
-| `google drain` | JSON report (`synced`, `failed`, `held`, `discarded`) | 0 / 1 / 2 | none | Held and failed records are results, not a failed invocation. See differences |
+| `google drain [ID=INTENT...]` | JSON report (`synced`, `failed`, `held`, `discarded`) | 0 / 1 / 2 | none | Held and failed records are results, not a failed invocation. See differences. A name that matches no record exits 1 and changes nothing, and so does `provider: gws` without names |
+| `google drain --dry-run [ID=INTENT...]` | JSON object (`dryRun`, `records`) | 0 / 1 / 2 | none | View command. Each record has `id`, `op`, `outcome`, `receipt` and `name`, and a `reason` when held |
 | `google retry ID` | `{"requeued": ID}` | 0 / 1 / 2 | none | A refusal exits 1 with the reason |
 | `manifest --json` | JSON manifest | 0 / - / 2 | none | Opens no workspace |
 | `mcp` | One JSON-RPC response per request | 0 / 1 / 2 | Core warnings and skipped notes | Tool refusals set `isError` and leave the session open. EOF ends the session |
@@ -32,7 +33,7 @@ Columns: **stdout** = what a success prints; **exit** = success / failure / usag
 | --- | --- |
 | stdout carries the result, stderr the diagnostics | Conforms. Results are only on stdout. Errors, warnings and skipped notes are only on stderr |
 | Exit 0 / 1 / 2 | Conforms. 0 on success, 1 for any failure or refusal, 2 for usage errors (clap). 75 is not used |
-| View commands exit 0 with problems listed | Conforms for `list` and `google status` |
+| View commands exit 0 with problems listed | Conforms for `list`, `google status` and `google drain --dry-run` |
 | `--json` is one document with no ANSI escape | Conforms. The manifest probe returns one JSON document. Other data commands emit JSON by default, with one document per response for MCP |
 | Error line `<tool>: <what failed>: <why>` | **Fixed here.** Before this change a failure printed Rust's `Error: ...` followed by a `Caused by:` block. Now it is one line, `atask: <message>: <cause>`, with exit 1 and nothing on stdout |
 | Next step on failure | Conforms in wording. Messages already name the command or setting that fixes them (for example `Run atask show again`). They are part of the sentence rather than a separate `→` line |

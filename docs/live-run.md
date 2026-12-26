@@ -1,16 +1,33 @@
 # The gws provider and live calls
 
-This describes the provider for a real Google account, how its failures are recorded and how to check a call whose outcome is unknown. It is not a procedure for a live run. Nothing in this repository starts one, and no schedule is enabled.
+This describes the provider for a real Google account, how its failures are recorded and how to check a call whose outcome is unknown. It also has the procedure for a live drain and for the first live run, which nobody may use yet. Nothing in this repository starts a live run, and no schedule is enabled.
 
 ## No live drain yet
 
-Do not run `google drain` with `provider: gws`, for any record and for any reason, until issue #44 and items 7 to 15 of issue #43 are done. Do not run `calendar sync --simulate` with it either: the next drain, or the desktop app on its next sync, would send the records it queues. atask does not enforce this.
+Do not run `google drain` with `provider: gws`, for any record and for any reason, until items 7 to 15 of issue #43 are done. Do not run `calendar sync --simulate` with it either: the desktop app would send the records it queues on its next sync. `google drain --dry-run` makes no call and is allowed. atask does not enforce this rule. It refuses a live drain only when no record is named.
 
-A drain can send any record that is not `synced`, not only the one you are working on. `google status` does not show which records it would send, or for which of them atask already holds a receipt. Issue #44 adds both and then the procedure for the first live run.
-
-This also applies wherever a table or step below, `docs/outbox-recovery.md`, `docs/desktop-adoption.md`, `README.md` or a message of atask says to run `google drain`. With `provider: gws`, you may fix the cause outside atask, such as an expired login, and record an applied change with `google confirm`. Do not clear `lastError` and do not run `google retry ID` to queue a record again. On a record held as an uncertain call `google retry ID` only prints the recovery message and changes nothing, so use it there to get the `google confirm` command. The record then waits, and "While a live record is not settled" below applies.
+This also applies wherever a table or step below, `docs/outbox-recovery.md`, `docs/desktop-adoption.md`, `README.md` or a message of atask says to run `google drain`. With `provider: gws`, you may fix the cause outside atask, such as an expired login, and record an applied change with `google confirm`. Do not clear `lastError` and do not run `google retry ID` to queue a record again. On a record held as an uncertain call `google retry ID` only prints the recovery message and changes nothing, so use it there to get the `google confirm` command. The record then waits, and "While a live record is not settled" below applies. Once live drains are allowed, every `google drain` in those places needs names, taken from the view as "Choosing what a live drain sends" describes.
 
 `calendar sync --dry-run` and `google status` make zero provider calls and write nothing. The first preview with `provider: gws` still takes the person's approval (issue #19).
+
+## Choosing what a live drain sends
+
+These steps apply once live drains are allowed, and to every one of them.
+
+1. Run `google drain --dry-run`. It runs the checks of a drain on copies, makes no provider call and writes nothing. It lists every record in the order a drain takes them, with its `outcome`:
+   - `send`: the drain makes a provider call for it. A landed `prepared` record is one of these.
+   - `settle`: atask holds its receipt, so the drain records the result without a call.
+   - `hold`: the drain leaves it unchanged. `reason` says why and what to do.
+   - `discard`: a preparation whose note edit never landed. The drain removes it without a call.
+   - `none`: it is already `synced`.
+
+   `receipt` says whether atask holds a receipt that matches the record. `name` is the argument that selects the record for a drain. It has the record's ID and its intent, a hash of the queued change.
+2. Choose the records to settle or send, and run the view again with only their names: `google drain --dry-run -- NAME...`. A record can have another outcome when an earlier one is left out. Go on only if every outcome is what you want.
+3. Run `google drain -- NAME...` with the same names. The drain settles, sends, holds or discards those records and leaves every other record as it is, also when settling a named one stops blocking it. If a named record is gone or its queued change is no longer the one in its name, the whole drain is refused and nothing is sent. Start again at step 1.
+
+The view takes every call as successful. If a call fails, a later record it listed as `send` can be held instead, for example a new insert behind one with an unknown outcome. It checks `nextRetryAt` at the time it runs, so a record it holds as not due yet can be sent by the same name once that time has passed. A record that shares its note or item with an unnamed record that has a receipt is held until you name that one as well.
+
+Without names a live drain is refused before it settles or sends anything. The offline fixture still drains the whole queue without names.
 
 ## What the adapter does
 
@@ -38,7 +55,7 @@ This also applies wherever a table or step below, `docs/outbox-recovery.md`, `do
 
 The values marked "recognized, no effect" are the ones that mean "nothing was applied". atask also accepts the older `previous attempt failed` as one of them, which is right for the offline fixture but not proven for a live call of atask 0.2.0. `google drain` lists those records under `failed`, and they wait for an explicit `google retry ID` before the next drain sends them. Every other value is listed under `held` with its reason and keeps the record held. An insert held this way also holds every later insert of its kind in the same drain. The call ends when gws exits. If a process it started is still running then, atask stops it at once and holds the record as unknown, whatever gws printed or returned. It finds such processes by gws's process group (on Windows, its job object), so a client that starts work outside of it is not supported. A process that ends in the same instant as gws can go unseen, which is why every success but a delete also has to print the item's ID.
 
-Never sign in to gws with another account while records are queued. A record does not say which account it was made for, and `google drain` sends the whole queue with the current login, where `@default` and `primary` name that account's own list and calendar.
+Never sign in to gws with another account while records are queued. A record does not say which account it was made for, and `google drain` sends every record you name with the current login, where `@default` and `primary` name that account's own list and calendar.
 
 Before `google retry ID` on an `upsert` or `calendarUpsert`, whatever the `lastError`, check that its original note is still at the record's `taskPath` and put it back if it moved. If another note is there, do not retry: an insert is linked to whatever unlinked note is at that path, and atask cannot tell it from the original.
 
@@ -69,7 +86,7 @@ A record held with `provider_outcome_unknown:`, `provider_succeeded_local_commit
    - **Calendar patch, or a task update, completion or reopening its note already carries**: compare the item with every field step 2 lists for the `op`. If all of them match, confirm it with the record's `googleTaskId`, even if the note has changed since. If it does not, and the note still asks for that change (for a completion or reopening, its status still matches the `op`), release the record. If you cannot tell, or the note has moved on, leave the record held, because a record without its marker can no longer be confirmed.
    - **Task upsert whose saved ID no note carries** (the desktop saves a new task's ID before it links the note): if the item exists and matches, confirm it with that ID, and the drain links the note. If it exists but does not match, and the note still asks for that change, add its ID to the original note at `taskPath` as `googleTaskId`, only when that note has none and no other note carries the ID, then release the record. If the note has moved on, or you cannot tell why the item differs, leave the record held, because the replay would overwrite newer fields of the item with the queued ones. If neither it nor another item for the record exists, empty the record's `googleTaskId`, then release the record.
 
-**Confirm** means set `REMOTE_ID` to the item's ID, run the printed command, then, once a live drain is allowed, `google drain`, which settles this record without another call. If the drain lists the record under `held` instead, for example with `receipt saved but local settlement failed`, the effect is recorded but not settled: repair what the message names and run `google drain` again. The printed command has this form:
+**Confirm** means set `REMOTE_ID` to the item's ID, run the printed command, then, once a live drain is allowed, `google drain` with the name of this record, which settles it without another call. Check first that the view lists it as `settle` (see "Choosing what a live drain sends"). If the drain lists the record under `held` instead, for example with `receipt saved but local settlement failed`, the effect is recorded but not settled: repair what the message names, take the name from a new view and run `google drain` again. The printed command has this form:
 
 ```sh
 atask --workspace "$WS" google confirm --intent "$INTENT" --remote-id="$REMOTE_ID" -- "$ID"
@@ -77,7 +94,7 @@ atask --workspace "$WS" google confirm --intent "$INTENT" --remote-id="$REMOTE_I
 
 It is refused, and changes nothing, unless the record was attempted, is held with one of the three markers, has no receipt, still has that exact intent and passes every replay guard. A saved ID must equal `REMOTE_ID`. One that cannot be a Google ID, such as a quoted or padded one, has to be corrected in the record file first. A calendar insert or patch needs its note at `taskPath`. A calendar event also needs its ledger entry, and a completion or reopening exactly one note with the task's ID and list, where a missing list means `@default`. For those two, atask also has to read the task links of every note, so one with broken YAML, a YAML merge or text that is not UTF-8 refuses the confirmation and is named. Repair it and run the same command again.
 
-**Release** means that the record may be sent again, so it waits until a live drain is allowed. Leave the record held until then. After that, remove `lastError` from the record file, run `google retry ID` (skip it for a record already in `ready`), then `google drain`. An ID that starts with `-` goes after `--`, as in `google retry -- ID`.
+**Release** means that the record may be sent again, so it waits until a live drain is allowed. Leave the record held until then. After that, remove `lastError` from the record file, run `google retry ID` (skip it for a record already in `ready`), then `google drain` with its name from the view, which must list it as `send`. An ID that starts with `-` goes after `--`, as in `google retry -- ID`.
 
 ### Records left by atask 0.2.0
 
@@ -87,6 +104,27 @@ atask 0.2.0 saved two values for loose text in the output of gws, even beside th
 2. In the file of each such record, put `provider_outcome_unknown: ` in front of the text in `lastError` and change nothing else. atask then holds the record in any state, and `google confirm` accepts it.
 3. Follow "Recovering an uncertain live call" above for each record: confirm it if the change was applied, release it if you verified that it was not. If you cannot tell, keep the record held.
 
+### Ending a recovery
+
+Start the desktop app and the scheduled syncs again only when `google status` shows every record as `synced`. Otherwise keep them stopped and repeat the steps for each record that is left.
+
+## The first live run
+
+Nobody may start this until live drains are allowed (see "No live drain yet"). Each approval is given by the person and recorded before its step runs. Issue #19 tracks them.
+
+1. **Approval: first live preview.** Work on the real workspace with a backup of `.maru/today/` taken just before, or on a copy of its notes and ledger. A copy has no outbox and no receipts, so use one only for this preview or against a dedicated test calendar. Add `provider: gws` and the absolute `gws_binary`, then run `calendar sync --dry-run` and keep the output.
+2. **Human review of the plan.** Check every insert, patch and delete, the destination calendar, and that `deletes` has no foreign event ID. The plan does not show changes queued earlier, so the outbox must have no waiting record:
+   - Run `google drain --dry-run`. If every `outcome` is `none`, or there is no record, go on.
+   - The desktop app may finish its own queue only if the view shows no `receipt: true` on a waiting record, no `hold`, and no waiting record that atask ever tried to send live. If you cannot tell, treat it as one that atask tried. In all of these cases leave the desktop app quit and follow "Recovering an uncertain live call" or the reason in the view.
+   - Check that the desktop reports no unfinished web action, quit it and pause every scheduled sync. Then run the view again. Go on only if every `outcome` is `none`, and keep the app and the jobs stopped.
+   - If the desktop sent anything, make a new preview and review that one.
+3. **Approval: first live write.** It covers the reviewed plan and nothing else.
+   - Publish once with `calendar sync --simulate`. It queues the changes and sends nothing.
+   - Run `google drain --dry-run`. Compare each record that is not `none` with the reviewed plan, with the queued values in the `recordFile` that `google status` names. Stop if one is not in the plan, if the plan has a change with no record, or if any outcome is not `send`.
+   - Run `google drain -- NAME...` once, with the names of exactly these records from the view, and keep the output. Stop at the first held or failed record and follow "While a live record is not settled".
+4. **Convergence check.** A second `calendar sync --dry-run` shows zero inserts, patches, deletes and pending records, and `google drain --dry-run` shows only `none`. The person checks the calendar for duplicates and that foreign events are untouched. Only then may the desktop app start again.
+5. **Approval: enabling a schedule.** This is a separate decision after step 4 is recorded. A scheduled job cannot run `google drain` without names, so the decision includes how it would choose them.
+
 ## Open questions: proposals for the person to decide
 
 1. **Which client and how failures map.** Proposal: drive the `gws` CLI the desktop already uses, with the desktop's argument shape, so both writers produce identical calls. Failures map as in the table above. Only definite rejections (4xx) count as no effect, and everything ambiguous is held. 404/410 stays held rather than being dropped or recreated as the desktop does, until the person decides how the CLI should discharge them.
@@ -95,4 +133,4 @@ atask 0.2.0 saved two values for loose text in the output of gws, even beside th
 
 ## Not covered
 
-The procedure for the first live run and for any other live drain (issue #44), reverse calendar synchronization, desktop UI, the bridge's live sources (`calendar bridge` refuses with `provider: gws`) and enabling a schedule.
+Reverse calendar synchronization, desktop UI, the bridge's live sources (`calendar bridge` refuses with `provider: gws`) and enabling a schedule.

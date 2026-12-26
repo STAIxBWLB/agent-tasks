@@ -33,7 +33,7 @@ fn require_parent(ws: &Workspace, path: &str) -> Result<()> {
 pub(crate) struct Ledger(Value);
 
 // Path, current text and new text.
-type NoteEdit = (String, String, String);
+pub(crate) type NoteEdit = (String, String, String);
 impl Ledger {
     pub fn load(ws: &Workspace) -> Result<Self> {
         let path = ws.checked(LEDGER)?;
@@ -63,6 +63,9 @@ impl Ledger {
         Ok(Self(data))
     }
     fn save(&self, ws: &Workspace) -> Result<()> {
+        if ws.preview {
+            return Ok(());
+        }
         let path = ws.checked(LEDGER)?;
         atomic(
             &path,
@@ -309,7 +312,7 @@ impl Ledger {
 
     pub fn settle(
         &mut self,
-        ws: &Workspace,
+        ws: &mut Workspace,
         r: &Value,
         id: &str,
         dest: &str,
@@ -317,12 +320,12 @@ impl Ledger {
     ) -> Result<()> {
         let (next, edits) = self.plan_settlement(ws, r, id, dest, paths)?;
         for (path, raw, text) in edits {
-            let file = ws.checked(&path)?;
-            ensure!(
-                fs::read_to_string(&file)? == raw,
-                "calendar note changed. Inspect its event ID before replay"
-            );
-            atomic(&file, text.as_bytes(), false)?;
+            ws.write_note(
+                path,
+                &raw,
+                text,
+                "calendar note changed. Inspect its event ID before replay",
+            )?;
         }
         // Only publish a new in-memory binding after the durable write succeeds.
         next.save(ws)?;
@@ -748,12 +751,9 @@ fn project_receipt(
     } = view.preflight(sim, ledger, record)?
     {
         let (_, dest) = sim.destination(None)?;
-        let (next, edits) = ledger
-            .plan_settlement(view, &record.data, &id, dest, &targets)
+        ledger
+            .settle(view, &record.data, &id, dest, &targets)
             .map_err(|error| anyhow::anyhow!(settlement_failed(&error)))?;
-        *ledger = next;
-        view.projected
-            .extend(edits.into_iter().map(|(path, _, text)| (path, text)));
     }
     Ok(())
 }
@@ -775,10 +775,7 @@ fn plan_sync(
     // Drain settles receipts first and then decides which records to hold.
     // Follow it on copies, because sync must not publish these bindings.
     let mut after = ledger.clone();
-    let mut view = Workspace {
-        root: ws.root.clone(),
-        projected: BTreeMap::new(),
-    };
+    let mut view = ws.replay(true);
     let mut settled = BTreeSet::new();
     let mut failed = BTreeMap::new();
     for record in &pending {
@@ -1181,7 +1178,7 @@ impl Workspace {
         // The scan and every draft were validated under the same workspace lock.
         for record in &records {
             if plan.superseded.contains(record.id()) {
-                record.discard_unsent()?;
+                record.discard_unsent(self)?;
             }
         }
         if ledger_changed {

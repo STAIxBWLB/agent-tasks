@@ -12,6 +12,8 @@ pub struct Workspace {
     /// Note text a preview reads in place of the file, because replay would
     /// write it first. Always empty outside a preview.
     pub(crate) projected: BTreeMap<String, String>,
+    /// A preview runs the code that writes, and nothing it saves reaches disk.
+    pub(crate) preview: bool,
 }
 
 impl Workspace {
@@ -40,6 +42,7 @@ impl Workspace {
                 format!("workspace {} not found. Check --workspace", root.display())
             })?,
             projected: BTreeMap::new(),
+            preview: false,
         };
         for name in dirs {
             ensure!(
@@ -48,6 +51,32 @@ impl Workspace {
             );
         }
         Ok(workspace)
+    }
+
+    /// The same workspace for one replay, on copies when it is a preview.
+    pub(crate) fn replay(&self, preview: bool) -> Self {
+        Self {
+            root: self.root.clone(),
+            projected: BTreeMap::new(),
+            preview,
+        }
+    }
+
+    /// Publish a note edit planned from `old`, or project it in a preview.
+    pub(crate) fn write_note(
+        &mut self,
+        path: String,
+        old: &str,
+        new: String,
+        changed: &'static str,
+    ) -> Result<()> {
+        if self.preview {
+            self.projected.insert(path, new);
+            return Ok(());
+        }
+        let file = self.checked(&path)?;
+        ensure!(fs::read_to_string(&file)? == old, changed);
+        atomic(&file, new.as_bytes(), false)
     }
 
     /// All cooperating writers take the same OS lock before reading a revision.

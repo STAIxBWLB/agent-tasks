@@ -365,7 +365,9 @@ turn a hold into a fresh insert during retry.
 
 With `provider: gws`, keep the desktop app and every scheduled sync stopped
 while a record is held, and do not run `google drain` for any step below.
-See "No live drain yet" in [live-run.md](live-run.md).
+See "No live drain yet" in [live-run.md](live-run.md). Once live drains are
+allowed, every `google drain` below also needs the names of the records to
+settle or send, as "Choosing what a live drain sends" there describes.
 
 - For the `unknown`, `commit` and `writeback` markers or a conflicting receipt, verify the fixture result and restore the matching receipt before `google drain`, subject to the reviewed Q1 exception above.
 - For an unrecognized `lastError`, inspect the record with `google status`. Keep it held unless you can verify nothing was applied for that record. After verification, clear `lastError`, run `google retry ID` and then `google drain`. If the record is already `ready`, go directly to `google drain` after clearing the error. All ownership and note checks still apply.

@@ -65,6 +65,7 @@ struct Fixture {
 
 pub(crate) struct Simulation {
     _lock: File,
+    write: bool,
     backend: Backend,
     pub settings: Settings,
 }
@@ -73,6 +74,9 @@ enum Backend {
     Fixture { file: PathBuf, fixture: Fixture },
     Gws(Gws),
 }
+
+// Reached only through a defect: a preview takes neither path.
+const READ_ONLY: &str = "a preview cannot call the provider or save its state. Nothing was sent. Report this as a defect in atask";
 
 impl Workspace {
     pub(crate) fn fixture_note(&self, note: &str) -> Result<PathBuf> {
@@ -107,7 +111,7 @@ impl Simulation {
                 name == "gws",
                 "unknown task_management.provider. Use gws, or remove the key for the offline fixture"
             );
-            return Self::open_gws(ws);
+            return Self::open_gws(ws, write);
         }
         let file = ws.checked("atask-fixture.json")?;
         ensure!(
@@ -144,12 +148,13 @@ impl Simulation {
         }
         Ok(Self {
             _lock: lock,
+            write,
             backend: Backend::Fixture { file, fixture },
             settings,
         })
     }
 
-    fn open_gws(ws: &Workspace) -> Result<Self> {
+    fn open_gws(ws: &Workspace, write: bool) -> Result<Self> {
         #[cfg(not(unix))]
         ensure!(
             ws.checked(".maru/atask.lock")?.is_file(),
@@ -169,6 +174,7 @@ impl Simulation {
         )?;
         Ok(Self {
             _lock: lock,
+            write,
             backend: Backend::Gws(gws),
             settings,
         })
@@ -254,6 +260,7 @@ impl Simulation {
     }
 
     pub fn save(&self) -> Result<()> {
+        ensure!(self.write, READ_ONLY);
         match &self.backend {
             Backend::Fixture { file, fixture } => {
                 atomic(file, &serde_json::to_vec_pretty(fixture)?, false).context(
@@ -318,7 +325,18 @@ impl Simulation {
         }
     }
 
+    /// The result a preview gives a call it does not make. A live insert gets
+    /// its real ID only from the provider, so it has a stand-in that no other
+    /// record shares.
+    pub fn assumed_result(&self, record: &Value) -> String {
+        match record["googleTaskId"].as_str().unwrap() {
+            "" if self.live() => format!("pending-{}", record["id"].as_str().unwrap()),
+            _ => result_id(record),
+        }
+    }
+
     pub fn call(&mut self, record: &Value) -> Result<Called> {
+        ensure!(self.write, READ_ONLY);
         let f = match &mut self.backend {
             Backend::Fixture { fixture, .. } => fixture,
             Backend::Gws(gws) => return Ok(gws.call(record, intent(record))),
