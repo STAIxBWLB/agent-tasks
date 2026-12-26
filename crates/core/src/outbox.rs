@@ -52,7 +52,7 @@ pub(crate) enum Replay {
 }
 
 /// The next step for a record that only has to be settled from its receipt.
-const SETTLE: &str = "Run google drain --dry-run, which shows what a drain does with every record, then run google drain, which settles this record without another call. To leave the other records alone, pass only the names it shows for the records to settle or send";
+const SETTLE: &str = "Run google drain --dry-run --settle-only, which shows what that drain does with every record, then run google drain --settle-only, which settles this record and makes no call. To leave the other records alone, pass only the names it shows for the records to settle";
 
 impl Record {
     pub fn id(&self) -> &str {
@@ -216,7 +216,7 @@ impl Record {
         // .maru/today/outbox/<id>.json -> workspace root
         let root = self.path.ancestors().nth(4).unwrap_or(Path::new("."));
         format!(
-            "uncertain or interrupted record {id} has no matching receipt, so the gws call may or may not have been applied. First follow steps 1 to 4 of \"Recovering an uncertain live call\" in docs/live-run.md: keep the desktop app closed, make sure no gws or node process from that call is still running and check the original note. If the effect was applied, set REMOTE_ID to the ID of the item it changed and run `atask --workspace {root} google confirm --intent {intent} --remote-id=\"$REMOTE_ID\" -- {id}`, then google drain --dry-run and google drain with the name it shows for {id}. Otherwise keep the record held and follow step 5 there",
+            "uncertain or interrupted record {id} has no matching receipt, so the gws call may or may not have been applied. First follow steps 1 to 4 of \"Recovering an uncertain live call\" in docs/live-run.md: keep the desktop app closed, make sure no gws or node process from that call is still running and check the original note. If the effect was applied, set REMOTE_ID to the ID of the item it changed and run `atask --workspace {root} google confirm --intent {intent} --remote-id=\"$REMOTE_ID\" -- {id}`, then google drain --dry-run --settle-only and google drain --settle-only with the name it shows for {id}. Otherwise keep the record held and follow step 5 there",
             root = quoted(&root.display().to_string()),
             intent = crate::simulation::intent(&self.data)
         )
@@ -457,8 +457,7 @@ const SETTLE_ONLY: &str = "this record needs a provider call and a drain with --
 // The records a drain may settle or send. No names means every record. A
 // record that changed since its name was shown stops the whole drain.
 fn chosen(records: &[Record], named: &[String]) -> Result<BTreeSet<String>> {
-    const VIEW: &str =
-        "Nothing was sent or changed. Run google drain --dry-run again and pass the names it shows";
+    const VIEW: &str = "Nothing was sent or changed. Run google drain --dry-run again, with --settle-only if this drain had it, and pass the names it shows";
     if named.is_empty() {
         return Ok(records.iter().map(|r| r.id().to_owned()).collect());
     }
@@ -573,7 +572,7 @@ pub struct DrainReport {
 
 pub(crate) fn settlement_failed(error: &anyhow::Error) -> String {
     format!(
-        "receipt saved but local settlement failed: {error:#}. Repair the fixture and run google drain to finish without another call"
+        "receipt saved but local settlement failed: {error:#}. Repair the fixture and run google drain --settle-only to finish without another call"
     )
 }
 
@@ -667,7 +666,7 @@ impl Holds {
                     match record.check_replay(sim, ledger, false) {
                         Err(error) => error.to_string(),
                         Ok(Some(_)) => format!(
-                            "Check the receipt and note at {path:?}, then run google drain to finish binding"
+                            "Check the receipt and note at {path:?}, then run google drain --settle-only to finish binding"
                         ),
                         Ok(None) => format!(
                             "Check the saved task link at {path:?} and rerun google drain after binding"
@@ -1249,9 +1248,14 @@ impl Workspace {
     /// provider call is held instead.
     pub fn drain(&self, named: &[String], settle_only: bool) -> Result<DrainReport> {
         let sim = Simulation::open(self, true)?;
+        let (flag, act) = if settle_only {
+            (" --settle-only", "settle")
+        } else {
+            ("", "send")
+        };
         ensure!(
             !sim.live() || !named.is_empty(),
-            "with provider gws, google drain sends only the records it is given, so nothing was sent or changed. Run `atask google drain --dry-run`, check the outcome of every record, then pass the name it shows for each record to send: `atask google drain -- NAME...`"
+            "with provider gws, google drain takes only the records it is given, so nothing was sent or changed. Run `atask google drain --dry-run{flag}`, check the outcome of every record, then pass the name it shows for each record to {act}: `atask google drain{flag} -- NAME...`"
         );
         self.replay(false).drain_locked(sim, named, settle_only)
     }
@@ -1370,7 +1374,8 @@ impl Workspace {
                     Ok(Replay::LinkedPatch(_) | Replay::Apply { receipt: None, .. })
                         if settle_only =>
                     {
-                        report.held.insert(id, SETTLE_ONLY.to_owned());
+                        let reason = record.with_live_recovery(&sim, SETTLE_ONLY.to_owned());
+                        report.held.insert(id, reason);
                         continue;
                     }
                     Ok(Replay::LinkedPatch(owner)) => {

@@ -174,13 +174,19 @@ fn viewed(root: &Path, drain: &[&str], named: &[&str]) -> Value {
     let changes = |failed: &Value, later: &Value| {
         let (a, b) = (queued(&failed["id"]), queued(&later["id"]));
         let kind = |r: &Value| r["op"].as_str().unwrap().starts_with("calendar");
+        // A task ID names one task only within its list.
+        let list = |r: &Value| {
+            let list = r["googleTaskListId"].as_str().unwrap_or("").trim();
+            (!["", "@default"].contains(&list)).then(|| list.to_owned())
+        };
+        let one_list = kind(&a) || !list(&a).zip(list(&b)).is_some_and(|(a, b)| a != b);
         let insert =
             |r: &Value| r["googleTaskId"] == "" && r["op"].as_str().unwrap().ends_with("psert");
         let unknown = report["held"][failed["id"].as_str().unwrap()].is_string();
         kind(&a) == kind(&b)
             && (unknown && insert(&a) && insert(&b)
                 || a["taskPath"] == b["taskPath"]
-                || a["googleTaskId"] != "" && a["googleTaskId"] == b["googleTaskId"])
+                || one_list && a["googleTaskId"] != "" && a["googleTaskId"] == b["googleTaskId"])
     };
     let failed = |r: &Value| r["outcome"] == "send" && !has("synced", &r["id"]) && tried(&r["id"]);
     if rows.iter().any(failed) {
@@ -241,7 +247,7 @@ fn viewed(root: &Path, drain: &[&str], named: &[&str]) -> Value {
                 "a drain would make this call but could not settle its result: ",
             )
             .replace(
-                "Repair the fixture and run google drain to finish without another call",
+                "Repair the fixture and run google drain --settle-only to finish without another call",
                 "Repair that before you name this record",
             )
         });
@@ -1195,7 +1201,11 @@ fn a_drain_refuses_a_name_that_does_not_match_its_record() {
         for head in [DRAIN, VIEW] {
             let args = [head, &["--", &a, bad]].concat();
             refused(root, &args, why);
-            refused(root, &args, "google drain --dry-run again");
+            refused(
+                root,
+                &args,
+                "google drain --dry-run again, with --settle-only",
+            );
         }
     }
     assert_eq!(viewed_drain(root, &[&a])["synced"], json!(["a"]));
@@ -1272,39 +1282,57 @@ fn a_settle_only_drain_never_calls_for_a_name_that_became_sendable() {
     save(root, &record_path(&id), &record);
     refuses(root, &name);
 
-    // A receipt settles, and one that is lost does not become a call.
-    let tmp = fixture(&json!({"notes":{(ONE):TIMED}}));
-    let root = tmp.path();
-    save(root, &record_path("a"), &insert_record(true, "a", ONE));
-    ok(root, DRAIN);
-    let (state, calls) = (get(root, STATE), call_count(root));
-    save(root, &record_path("a"), &insert_record(true, "a", ONE));
-    let name = name_of(root, "a");
-    assert_eq!(outcome(root, VIEW), "settle");
-    let mut lost = state.clone();
-    lost["receipts"] = json!({});
-    save(root, STATE, &lost);
-    let report = viewed(root, SETTLE_ONLY, &[&name]);
-    assert!(report["held"]["a"].is_string(), "{report}");
-    save(root, STATE, &state);
-    let report = viewed(root, SETTLE_ONLY, &[&name]);
-    assert_eq!(report["synced"], json!(["a"]));
-    assert_eq!(call_count(root), calls);
+    // A receipt settles. Without it the same name would send again.
+    let synced = |lost: bool| {
+        let queued = || {
+            let tmp = fixture(&json!({"notes":{(ONE):TIMED}}));
+            save(
+                tmp.path(),
+                &record_path("a"),
+                &insert_record(true, "a", ONE),
+            );
+            tmp
+        };
+        let first = queued();
+        ok(first.path(), DRAIN);
+        let tmp = queued();
+        let root = tmp.path();
+        let empty = get(root, STATE);
+        save(root, STATE, &get(first.path(), STATE));
+        let name = name_of(root, "a");
+        assert_eq!(outcome(root, VIEW), "settle");
+        if lost {
+            save(root, STATE, &empty);
+            refuses(root, &name);
+        } else {
+            let report = viewed(root, SETTLE_ONLY, &[&name]);
+            assert_eq!(report["synced"], json!(["a"]));
+            assert_eq!(call_count(root), 1);
+        }
+    };
+    synced(true);
+    synced(false);
 }
 
-// A failed delete cannot block an insert for another note.
+// A failed delete blocks neither an insert for another note nor the delete of
+// a task with the same ID on another list.
 #[test]
-fn a_failed_delete_leaves_a_later_independent_insert_alone() {
-    let tmp = pair();
-    let root = tmp.path();
-    save(root, &record_path("a"), &task_delete("a", "shared"));
-    save(root, &record_path("b"), &insert_record(false, "b", TWO));
-    let mut state = get(root, STATE);
-    state["failOnce"] = json!(["a"]);
-    save(root, STATE, &state);
-    let report = viewed_drain(root, &[]);
-    assert_eq!(report["failed"], json!(["a"]));
-    assert_eq!(report["synced"], json!(["b"]));
+fn a_failed_delete_leaves_later_independent_records_alone() {
+    let mut delete = task_delete("b", "shared");
+    delete["taskPath"] = json!(TWO);
+    delete["googleTaskListId"] = json!("other");
+    for later in [insert_record(false, "b", TWO), delete] {
+        let tmp = pair();
+        let root = tmp.path();
+        save(root, &record_path("a"), &task_delete("a", "shared"));
+        save(root, &record_path("b"), &later);
+        let mut state = get(root, STATE);
+        state["failOnce"] = json!(["a"]);
+        save(root, STATE, &state);
+        let report = viewed_drain(root, &[]);
+        assert_eq!(report["failed"], json!(["a"]));
+        assert_eq!(report["synced"], json!(["b"]));
+    }
 }
 
 // The full view holds b because sending a changes the link. Alone, b is sent,
@@ -4427,7 +4455,8 @@ fn gws_confirmed_insert_settles_without_another_call() {
     assert!(!out.status.success());
     // A drain can send other records, so both refusals point to the view.
     let warned = |text: &str| {
-        text.contains("already has a receipt. Run google drain --dry-run")
+        text.contains("already has a receipt. Run google drain --dry-run --settle-only")
+            && text.contains("then run google drain --settle-only")
             && text.contains("pass only the names it shows")
     };
     assert!(warned(&String::from_utf8_lossy(&out.stderr)));
@@ -4904,10 +4933,14 @@ mod gws_recovery {
     // the view, which prints the names to pass.
     fn paste(root: &Path, step: &str, at: &str) {
         let mut command = format!("atask --workspace . {step}");
-        if step == "google drain" {
+        if step.starts_with("google drain") {
             let unchanged = snapshot(root);
             let error = shell(root, &command, "").expect_err(at);
-            assert!(error.contains("google drain --dry-run"), "{at}: {error}");
+            // The refusal keeps the mode, or its example could send a record.
+            let flag = step.strip_prefix("google drain").unwrap();
+            for next in [format!("--dry-run{flag}`"), format!("drain{flag} -- NAME")] {
+                assert!(error.contains(&next), "{at}: {error}");
+            }
             assert_eq!(snapshot(root), unchanged, "{at}");
             command = format!("{command} -- {}", names(root).join(" "));
         }
@@ -5014,7 +5047,7 @@ mod gws_recovery {
                     intent(&root)
                 );
                 let expected = format!(
-                    "uncertain or interrupted record {id} has no matching receipt, so the gws call may or may not have been applied. First follow steps 1 to 4 of \"Recovering an uncertain live call\" in docs/live-run.md: keep the desktop app closed, make sure no gws or node process from that call is still running and check the original note. If the effect was applied, set REMOTE_ID to the ID of the item it changed and run `{command}`, then google drain --dry-run and google drain with the name it shows for {id}. Otherwise keep the record held and follow step 5 there"
+                    "uncertain or interrupted record {id} has no matching receipt, so the gws call may or may not have been applied. First follow steps 1 to 4 of \"Recovering an uncertain live call\" in docs/live-run.md: keep the desktop app closed, make sure no gws or node process from that call is still running and check the original note. If the effect was applied, set REMOTE_ID to the ID of the item it changed and run `{command}`, then google drain --dry-run --settle-only and google drain --settle-only with the name it shows for {id}. Otherwise keep the record held and follow step 5 there"
                 );
                 assert!(text.contains(&expected), "{at}: {text}");
 
@@ -5037,7 +5070,7 @@ mod gws_recovery {
                     continue;
                 }
                 shell(&root, &command, remote).unwrap_or_else(|e| panic!("{at}: {e}"));
-                run(&root, &["google drain".into()], 0, &at);
+                run(&root, &["google drain --settle-only".into()], 0, &at);
                 if unlinked || op == "task insert" {
                     let note = fs::read_to_string(root.join(ONE)).unwrap();
                     assert!(note.contains("googleTaskId:"), "{at}: {note}");
@@ -5092,7 +5125,7 @@ mod gws_recovery {
                     }
                     fs::rename(root.join(MOVED), root.join(ONE)).unwrap();
                     confirm(&root, &id, remote).unwrap_or_else(|e| panic!("{at}: {e}"));
-                    run(&root, &["google drain".into()], 0, &at);
+                    run(&root, &["google drain --settle-only".into()], 0, &at);
 
                     let (_outer, root) = stuck(status, marker);
                     if !insert {
@@ -5140,7 +5173,7 @@ mod gws_recovery {
                         fs::write(root.join(TWO), "---\ntitle: Other\n---\n").unwrap();
                     }
                     confirm(&root, &id, remote).unwrap_or_else(|e| panic!("{at}: {e}"));
-                    run(&root, &["google drain".into()], 0, &at);
+                    run(&root, &["google drain --settle-only".into()], 0, &at);
 
                     // The effect still counts after the note has changed.
                     let (_outer, root) = stuck(status, marker);
@@ -5152,13 +5185,13 @@ mod gws_recovery {
                     };
                     put(&root, ONE, &note.replace(from, to));
                     confirm(&root, &id, remote).unwrap_or_else(|e| panic!("{at}: {e}"));
-                    run(&root, &["google drain".into()], 0, &at);
+                    run(&root, &["google drain --settle-only".into()], 0, &at);
 
                     let (_outer, root) = stuck(status, marker);
                     fs::create_dir_all(root.join(MOVED).parent().unwrap()).unwrap();
                     fs::rename(root.join(ONE), root.join(MOVED)).unwrap();
                     confirm(&root, &id, remote).unwrap_or_else(|e| panic!("{at}: {e}"));
-                    run(&root, &["google drain".into()], 0, &at);
+                    run(&root, &["google drain --settle-only".into()], 0, &at);
                 }
                 // A preparation was never sent, whatever its error says.
                 let (_outer, root) = stuck("prepared", marker);
@@ -5757,6 +5790,24 @@ mod gws_recovery {
                     text.contains("no gws or node process from that call is still running")
                         && text.contains("google confirm --intent")
                         && text.contains("docs/live-run.md"),
+                    "{text}"
+                );
+            }
+            if linked {
+                // Once due, a settle-only drain holds it with the same steps.
+                record["nextRetryAt"] = Value::Null;
+                save(root, &record_path(&id), &record);
+                let name = name_of(root, &id);
+                let view = run(root, VIEW);
+                let mut rows = view["records"].as_array().unwrap().iter();
+                let row = rows.find(|r| r["id"] == json!(id)).unwrap();
+                assert_eq!(row["outcome"], "send");
+                let report = viewed(root, SETTLE_ONLY, &[&name]);
+                let text = report["held"][&id].as_str().unwrap();
+                assert!(
+                    text.contains("without --settle-only")
+                        && text.contains("no gws or node process from that call is still running")
+                        && text.contains("google confirm --intent"),
                     "{text}"
                 );
             }
