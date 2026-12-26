@@ -4892,6 +4892,149 @@ mod gws_recovery {
         }
     }
 
+    // "Leave held" in docs/live-run.md: authBlocked with everything else kept.
+    // Drain and retry leave the record alone even when its retry time has
+    // passed, and it can still be confirmed or released.
+    #[test]
+    fn a_record_left_held_waits_and_can_still_be_settled() {
+        let odd = "something nobody recognizes";
+        for op in [
+            "calendar insert",
+            "calendar patch",
+            "calendar delete",
+            "task insert",
+            "task patch",
+            "task complete",
+            "task reopen",
+            "task delete",
+        ] {
+            let stub = Stub::new();
+            let (template, id) = pending(op, &stub);
+            let file = record_path(&id);
+            let remote = if op.ends_with("insert") { FOUND } else { ODD };
+            for error in MARKERS.into_iter().chain([odd]) {
+                for end in ["confirm", "confirm, then leave held", "release"] {
+                    let at = format!("{op}, {error}, {end}");
+                    if error == odd && end != "release" {
+                        continue;
+                    }
+                    let (_outer, root) = copy(template.path());
+                    let mut record = get(&root, &file);
+                    record["status"] = json!("authBlocked");
+                    record["attempts"] = json!(1);
+                    record["lastError"] = json!(error);
+                    record["nextRetryAt"] = json!("2020-01-01T00:00:00Z");
+                    save(&root, &file, &record);
+                    let sent = stub.calls().len();
+
+                    assert!(ok(&root, DRAIN)["held"][&id].is_string(), "{at}");
+                    refusal(&root, &["google", "retry", "--", &id]);
+                    assert_eq!(get(&root, &file), record, "{at}");
+                    assert_eq!(stub.calls().len(), sent, "{at}");
+
+                    if end == "release" {
+                        record.as_object_mut().unwrap().remove("lastError");
+                        save(&root, &file, &record);
+                        ok(&root, &["google", "retry", "--", &id]);
+                    } else {
+                        confirm(&root, &id, remote).unwrap_or_else(|e| panic!("{at}: {e}"));
+                    }
+                    if end == "confirm, then leave held" {
+                        let mut record = get(&root, &file);
+                        record["status"] = json!("authBlocked");
+                        save(&root, &file, &record);
+                    }
+                    ok(&root, DRAIN);
+                    assert_eq!(get(&root, &file)["status"], "synced", "{at}");
+                    let calls = sent + usize::from(end == "release");
+                    assert_eq!(stub.calls().len(), calls, "{at}");
+                }
+            }
+        }
+    }
+
+    // Q1 accepts only retryNeeded, so a record left held resumes it by going
+    // back to that status.
+    #[test]
+    fn a_linked_retry_left_held_resumes_after_its_status_is_restored() {
+        let stub = Stub::new();
+        let (template, id) = pending("calendar unbound", &stub);
+        let file = record_path(&id);
+        for error in [Value::Null, json!(MARKERS[2])] {
+            let (_outer, root) = copy(template.path());
+            let mut record = get(&root, &file);
+            record["status"] = json!("authBlocked");
+            record["attempts"] = json!(1);
+            record["lastError"] = error.clone();
+            record["nextRetryAt"] = json!("2020-01-01T00:00:00Z");
+            save(&root, &file, &record);
+            let sent = stub.calls().len();
+            assert!(ok(&root, DRAIN)["held"][&id].is_string(), "{error}");
+            refusal(&root, &["google", "retry", "--", &id]);
+            assert_eq!(get(&root, &file), record, "{error}");
+            assert_eq!(stub.calls().len(), sent, "{error}");
+
+            record["status"] = json!("retryNeeded");
+            save(&root, &file, &record);
+            ok(&root, DRAIN);
+            assert_eq!(get(&root, &file)["status"], "synced", "{error}");
+            assert_eq!(stub.calls().len(), sent + 1, "{error}");
+            assert!(stub.calls().last().unwrap().contains(" patch "), "{error}");
+        }
+    }
+
+    // An insert that a hold keeps waiting is left held with it, and retry puts
+    // it back in the queue once the first one is settled.
+    #[test]
+    fn a_waiting_insert_left_held_returns_to_the_queue() {
+        let stub = Stub::new();
+        let tmp = live(&json!({"notes":{(ONE):TIMED,(TWO):TIMED}}), &stub);
+        let root = tmp.path();
+        ok(root, PUBLISH);
+        let mut first = pending_for(root, ONE);
+        let mut second = pending_for(root, TWO);
+        let ids = [&first, &second].map(|r| r["id"].as_str().unwrap().to_owned());
+        first["status"] = json!("authBlocked");
+        first["attempts"] = json!(1);
+        first["lastError"] = json!(MARKERS[0]);
+        save(root, &record_path(&ids[0]), &first);
+        assert!(ok(root, DRAIN)["held"][&ids[1]].is_string());
+        second["status"] = json!("authBlocked");
+        save(root, &record_path(&ids[1]), &second);
+        ok(root, DRAIN);
+        assert_eq!(get(root, &record_path(&ids[1])), second);
+        assert_eq!(stub.calls().len(), 0);
+
+        first.as_object_mut().unwrap().remove("lastError");
+        save(root, &record_path(&ids[0]), &first);
+        for id in &ids {
+            ok(root, &["google", "retry", "--", id]);
+        }
+        ok(root, DRAIN);
+        for id in &ids {
+            assert_eq!(get(root, &record_path(id))["status"], "synced");
+        }
+        assert_eq!(stub.calls().len(), 2);
+    }
+
+    // The fenced first run reviews google status before the first drain,
+    // because the calendar preview does not list a queued task change.
+    #[test]
+    fn status_lists_a_queued_task_change_the_preview_leaves_out() {
+        let stub = Stub::new();
+        let (tmp, id) = pending("task complete", &stub);
+        let root = tmp.path();
+        let before = snapshot(root);
+        assert!(!ok(root, PREVIEW).to_string().contains(&id));
+        let status = ok(root, STATUS);
+        assert_eq!(status[0]["id"], json!(id));
+        assert_eq!(status[0]["status"], "ready");
+        assert_eq!(snapshot(root), before);
+        assert_eq!(stub.calls().len(), 0);
+        ok(root, DRAIN);
+        assert_eq!(stub.calls().len(), 1);
+    }
+
     // A delete whose event lost its ledger entry has no proof of ownership.
     // Restoring the entry, as Q1 says, makes the same confirmation work.
     #[test]
