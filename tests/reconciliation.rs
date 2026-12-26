@@ -4838,6 +4838,60 @@ mod gws_recovery {
         }
     }
 
+    // "Records left by atask 0.2.0" in docs/live-run.md: both values it saved
+    // for loose text become an unknown outcome, which waits in authBlocked
+    // until a person confirms the effect or releases the record.
+    #[test]
+    fn a_record_left_by_an_older_version_is_confirmed_or_released() {
+        for op in [
+            "calendar insert",
+            "calendar patch",
+            "calendar delete",
+            "task insert",
+            "task patch",
+            "task complete",
+            "task reopen",
+            "task delete",
+        ] {
+            for old in [
+                "provider_rejected_not_found: the remote object or list does not exist. Inspect it with google status and reconcile the note",
+                "previous attempt failed",
+            ] {
+                for applied in [true, false] {
+                    let stub = Stub::new();
+                    let (tmp, id) = pending(op, &stub);
+                    let root = tmp.path();
+                    let file = record_path(&id);
+                    let mut record = get(root, &file);
+                    record["status"] = json!("authBlocked");
+                    record["attempts"] = json!(1);
+                    record["lastError"] = json!(format!("provider_outcome_unknown: {old}"));
+                    save(root, &file, &record);
+                    let sent = stub.calls().len();
+
+                    // Undecided, it stays as it is and nothing is sent.
+                    assert!(ok(root, DRAIN)["held"][&id].is_string(), "{op}");
+                    refusal(root, &["google", "retry", "--", &id]);
+                    assert_eq!(get(root, &file), record, "{op}");
+                    assert_eq!(stub.calls().len(), sent, "{op}");
+
+                    if applied {
+                        let remote = if op.ends_with("insert") { FOUND } else { ODD };
+                        confirm(root, &id, remote).unwrap();
+                    } else {
+                        record.as_object_mut().unwrap().remove("lastError");
+                        save(root, &file, &record);
+                        ok(root, &["google", "retry", "--", &id]);
+                    }
+                    ok(root, DRAIN);
+                    assert_eq!(get(root, &file)["status"], "synced", "{op}");
+                    let calls = sent + usize::from(!applied);
+                    assert_eq!(stub.calls().len(), calls, "{op}");
+                }
+            }
+        }
+    }
+
     // A delete whose event lost its ledger entry has no proof of ownership.
     // Restoring the entry, as Q1 says, makes the same confirmation work.
     #[test]
