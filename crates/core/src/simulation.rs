@@ -13,6 +13,7 @@ use serde_json::{Value, json};
 use std::{
     collections::BTreeMap,
     fs::{self, File},
+    hash::{BuildHasher, RandomState},
     path::PathBuf,
 };
 
@@ -65,6 +66,7 @@ struct Fixture {
 
 pub(crate) struct Simulation {
     _lock: File,
+    write: bool,
     backend: Backend,
     pub settings: Settings,
 }
@@ -73,6 +75,9 @@ enum Backend {
     Fixture { file: PathBuf, fixture: Fixture },
     Gws(Gws),
 }
+
+// Reached only through a defect: a preview takes neither path.
+const READ_ONLY: &str = "a preview cannot call the provider or save its state. Nothing was sent. Report this as a defect in atask";
 
 impl Workspace {
     pub(crate) fn fixture_note(&self, note: &str) -> Result<PathBuf> {
@@ -107,7 +112,7 @@ impl Simulation {
                 name == "gws",
                 "unknown task_management.provider. Use gws, or remove the key for the offline fixture"
             );
-            return Self::open_gws(ws);
+            return Self::open_gws(ws, write);
         }
         let file = ws.checked("atask-fixture.json")?;
         ensure!(
@@ -136,20 +141,28 @@ impl Simulation {
             )?)
             .context("check task_management in the fixture workspace.config.yaml")?;
         let settings = config.task_management;
-        if write {
-            ensure!(
-                settings.gws_binary.as_deref() == Some("fake-gws"),
-                "offline writes require task_management.gws_binary: fake-gws in the fixture"
-            );
-        }
-        Ok(Self {
+        let sim = Self {
             _lock: lock,
+            write,
             backend: Backend::Fixture { file, fixture },
             settings,
-        })
+        };
+        if write {
+            sim.check_adapter()?;
+        }
+        Ok(sim)
     }
 
-    fn open_gws(ws: &Workspace) -> Result<Self> {
+    /// The fixture takes calls and writes only with its own adapter.
+    pub fn check_adapter(&self) -> Result<()> {
+        ensure!(
+            self.live() || self.settings.gws_binary.as_deref() == Some("fake-gws"),
+            "offline writes require task_management.gws_binary: fake-gws in the fixture"
+        );
+        Ok(())
+    }
+
+    fn open_gws(ws: &Workspace, write: bool) -> Result<Self> {
         #[cfg(not(unix))]
         ensure!(
             ws.checked(".maru/atask.lock")?.is_file(),
@@ -169,6 +182,7 @@ impl Simulation {
         )?;
         Ok(Self {
             _lock: lock,
+            write,
             backend: Backend::Gws(gws),
             settings,
         })
@@ -254,6 +268,7 @@ impl Simulation {
     }
 
     pub fn save(&self) -> Result<()> {
+        ensure!(self.write, READ_ONLY);
         match &self.backend {
             Backend::Fixture { file, fixture } => {
                 atomic(file, &serde_json::to_vec_pretty(fixture)?, false).context(
@@ -262,6 +277,16 @@ impl Simulation {
             }
             Backend::Gws(gws) => gws.save(),
         }
+    }
+
+    /// The item a stored receipt names, also one that does not match its record.
+    /// Enough to reserve the item. Settling it takes `receipt`.
+    pub(crate) fn receipt_result(&self, id: &str) -> Option<&str> {
+        let receipt = match &self.backend {
+            Backend::Fixture { fixture, .. } => fixture.receipts.get(id),
+            Backend::Gws(gws) => gws.receipt(id),
+        };
+        receipt?["result"].as_str()
     }
 
     // A receipt and its effect share one atomic file. A crash before the local
@@ -293,12 +318,12 @@ impl Simulation {
             ensure!(
                 matches!(record["op"].as_str(), Some("upsert" | "calendarUpsert"))
                     && r["intent"] == intent(&original),
-                "outbox ID reused with different input. Restore the original fixture record"
+                "outbox ID reused with different input. Restore the record's original values"
             );
         }
         ensure!(
             r["result"] == expected,
-            "invalid receipt ID. Restore the matching fake provider state before replay"
+            "invalid receipt ID. Restore the record's original googleTaskId, or the receipt if that was changed"
         );
         Ok(Some(expected))
     }
@@ -318,7 +343,27 @@ impl Simulation {
         }
     }
 
+    /// Take a call as successful in a preview, with its receipt in memory only.
+    /// A live insert gets its real ID only from the provider. Its stand-in is
+    /// random, so no saved ID can be made to match it.
+    pub fn assume(&mut self, record: &Value) -> String {
+        let key = record["id"].as_str().unwrap();
+        let result = match record["googleTaskId"].as_str().unwrap() {
+            "" if self.live() => format!("pending-{:x}", RandomState::new().hash_one(key)),
+            _ => result_id(record),
+        };
+        match &mut self.backend {
+            Backend::Fixture { fixture, .. } => {
+                let receipt = json!({"intent":intent(record),"result":result});
+                fixture.receipts.insert(key.into(), receipt);
+            }
+            Backend::Gws(gws) => gws.stage(key, intent(record), &result),
+        }
+        result
+    }
+
     pub fn call(&mut self, record: &Value) -> Result<Called> {
+        ensure!(self.write, READ_ONLY);
         let f = match &mut self.backend {
             Backend::Fixture { fixture, .. } => fixture,
             Backend::Gws(gws) => return Ok(gws.call(record, intent(record))),

@@ -1,7 +1,7 @@
 //! Offline replay of desktop outbox records. Keep unknown fields on disk.
 use crate::{
     Status, Workspace,
-    calendar::{Ledger, all_note_paths},
+    calendar::{Ledger, NoteEdit, all_note_paths},
     provider::Called,
     simulation::Simulation,
     storage::atomic,
@@ -13,7 +13,7 @@ use chrono::Utc;
 use serde::Serialize;
 use serde_json::{Value, json};
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     fs,
     path::{Path, PathBuf},
 };
@@ -52,14 +52,17 @@ pub(crate) enum Replay {
 }
 
 /// The next step for a record that only has to be settled from its receipt.
-const SETTLE: &str = "Read the rest of google status, then run google drain, which settles this record without another call. The same drain sends every other ready record";
+const SETTLE: &str = "Run google drain --dry-run --settle-only, which shows what that drain does with every record, then run google drain --settle-only, which settles this record and makes no call. To leave the other records alone, pass only the names it shows for the records to settle";
 
 impl Record {
     pub fn id(&self) -> &str {
         self.data["id"].as_str().unwrap()
     }
 
-    pub fn discard_unsent(&self) -> Result<()> {
+    pub fn discard_unsent(&self, ws: &Workspace) -> Result<()> {
+        if ws.preview {
+            return Ok(());
+        }
         fs::remove_file(&self.path).with_context(|| {
             let id = self.id();
             if self.data["status"] == "prepared" {
@@ -70,9 +73,17 @@ impl Record {
         })
     }
 
-    fn save(&self) -> Result<()> {
+    fn save(&self, ws: &Workspace) -> Result<()> {
+        if ws.preview {
+            return Ok(());
+        }
         atomic(&self.path, &serde_json::to_vec_pretty(&self.data)?, false)
             .context("cannot save outbox status. Check permissions and inspect google status before retrying")
+    }
+
+    /// Selects this version of the record for a drain.
+    fn name(&self) -> String {
+        format!("{}={}", self.id(), crate::simulation::intent(&self.data))
     }
 
     pub fn calendar(&self) -> bool {
@@ -205,8 +216,9 @@ impl Record {
         // .maru/today/outbox/<id>.json -> workspace root
         let root = self.path.ancestors().nth(4).unwrap_or(Path::new("."));
         format!(
-            "uncertain or interrupted record {id} has no matching receipt, so the gws call may or may not have been applied. First follow steps 1 to 4 of \"Recovering an uncertain live call\" in docs/live-run.md: keep the desktop app closed, make sure no gws or node process from that call is still running and check the original note. If the effect was applied, set REMOTE_ID to the ID of the item it changed and run `atask --workspace {root} google confirm --intent {intent} --remote-id=\"$REMOTE_ID\" -- {id}`, then google drain. Otherwise keep the record held and follow step 5 there",
-            root = quoted(&root.display().to_string()),
+            "uncertain or interrupted record {id} has no matching receipt, so the gws call may or may not have been applied. First follow steps 1 to 4 of \"Recovering an uncertain live call\" in docs/live-run.md: keep the desktop app closed, make sure no gws or node process from that call is still running and check the original note. If the effect was applied, set REMOTE_ID to the ID of the item it changed and run `{atask} google confirm --intent {intent} --remote-id=\"$REMOTE_ID\" -- {id}`, then google drain --dry-run --settle-only and google drain --settle-only with the name it shows for {id}. Otherwise keep the record held and follow step 5 there{note}",
+            atask = command(root),
+            note = command_note(root),
             intent = crate::simulation::intent(&self.data)
         )
     }
@@ -418,17 +430,213 @@ fn quoted(value: &str) -> String {
     format!("'{}'", value.replace('\'', "'\\''"))
 }
 
+/// The start of a printed command for this workspace. A path that is not UTF-8
+/// cannot be printed, and a lossy one names another workspace.
+fn command(root: &Path) -> String {
+    root.to_str().map_or_else(
+        || "atask --workspace \"$WORKSPACE\"".to_owned(),
+        |root| format!("atask --workspace {}", quoted(root)),
+    )
+}
+
+/// What `command` leaves to the person.
+fn command_note(root: &Path) -> &'static str {
+    match root.to_str() {
+        Some(_) => "",
+        None => {
+            ". The workspace path is not valid UTF-8, so set WORKSPACE to the path you gave before you run a command shown here"
+        }
+    }
+}
+
+/// What the next drain with the same names does with each record.
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DrainView {
+    dry_run: bool,
+    records: Vec<RecordView>,
+}
+
+#[derive(Serialize)]
+struct RecordView {
+    id: String,
+    op: String,
+    /// send, settle, discard, hold or none. A send with a reason is held
+    /// after its call.
+    outcome: &'static str,
+    /// atask holds a receipt that matches this record.
+    receipt: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    reason: Option<String>,
+    /// The argument that selects this version of the record for a drain.
+    name: String,
+}
+
+const SETTLE_ONLY: &str = "this record needs a provider call and a drain with --settle-only makes none, so it was not sent or changed. Run google drain --dry-run without --settle-only to see what would be sent";
+
+// The records a drain may settle or send. No names means every record. A
+// record that changed since its name was shown stops the whole drain.
+fn chosen(records: &[Record], named: &[String]) -> Result<BTreeSet<String>> {
+    const VIEW: &str = "Nothing was sent or changed. Run google drain --dry-run again, with --settle-only if this drain had it, and pass the names it shows";
+    if named.is_empty() {
+        return Ok(records.iter().map(|r| r.id().to_owned()).collect());
+    }
+    let mut chosen = BTreeSet::new();
+    for name in named {
+        let (id, _) = name
+            .split_once('=')
+            .with_context(|| format!("{name:?} is not a record name (ID=INTENT). {VIEW}"))?;
+        let record = records
+            .iter()
+            .find(|r| r.id() == id)
+            .with_context(|| format!("no outbox record {id:?}. {VIEW}"))?;
+        ensure!(
+            record.name() == *name,
+            "record {id} changed since its name was shown. {VIEW}"
+        );
+        ensure!(
+            chosen.insert(id.to_owned()),
+            "record {id} is named twice. {VIEW}"
+        );
+    }
+    Ok(chosen)
+}
+
+// A receipt that a named drain leaves unsettled, because it is not named or is
+// held. Settling it later writes its link and ledger entry again, so no other
+// call for its item, and no settlement that comes after it, may overtake it.
+pub(crate) struct Unsettled {
+    id: String,
+    calendar: bool,
+    notes: BTreeSet<PathBuf>,
+    list: Value,
+    items: Vec<String>,
+    /// Only the view assumed it. The call was not made.
+    assumed: bool,
+    /// The record was changed after its call, so no field says what that was for.
+    mismatched: bool,
+}
+
+impl Unsettled {
+    pub(crate) fn new(ws: &Workspace, sim: &Simulation, record: &Record) -> Option<Self> {
+        sim.has_receipt(record.id())
+            .then(|| Self::of(ws, sim, record))
+    }
+
+    // The notes and the items a record is for. A receipt can name an item that
+    // the record does not, because an insert is queued without an ID. Calendar
+    // replay can follow an event to other notes than the queued one. If they
+    // cannot be read, preflight holds the record that would follow them.
+    fn of(ws: &Workspace, sim: &Simulation, record: &Record) -> Self {
+        let r = &record.data;
+        let receipt = sim.receipt(r);
+        let mismatched = receipt.is_err();
+        let saved = r["googleTaskId"].as_str().map(str::to_owned);
+        let items: Vec<_> = (saved.into_iter().chain(receipt.ok().flatten()))
+            .filter(|id| !id.is_empty())
+            .collect();
+        let linked = if record.calendar() {
+            crate::calendar::notes_naming(ws, &items)
+        } else {
+            Vec::new()
+        };
+        Self {
+            id: record.id().to_owned(),
+            calendar: record.calendar(),
+            notes: (linked.iter().map(String::as_str))
+                .chain(r["taskPath"].as_str())
+                .map(|path| ws.identity(path))
+                .collect(),
+            list: r["googleTaskListId"].clone(),
+            items,
+            assumed: false,
+            mismatched,
+        }
+    }
+
+    // A task ID names one task only within its list.
+    fn shares(&self, other: &Self) -> bool {
+        let one_list =
+            self.calendar || !distinct_task_lists(self.list.as_str(), other.list.as_str());
+        self.calendar == other.calendar
+            && (!self.notes.is_disjoint(&other.notes)
+                || one_list && self.items.iter().any(|id| other.items.contains(id)))
+    }
+
+    /// Why a record has to wait, if it does: for one of these receipts or for
+    /// `held`, the reason it already has. Receipts settle in the order of their
+    /// IDs, and calls come after them. A changed record is named first, because
+    /// the other receipts wait for it too.
+    pub(crate) fn blocks(
+        unsettled: &[Self],
+        ws: &Workspace,
+        sim: &Simulation,
+        ledger: &Ledger,
+        record: &Record,
+        held: Option<&str>,
+    ) -> Option<String> {
+        if ws.discards(sim, ledger, record) {
+            return None;
+        }
+        let held = held.map(str::to_owned);
+        if unsettled.is_empty() {
+            return held;
+        }
+        let settles = sim.has_receipt(record.id());
+        let this = Self::of(ws, sim, record);
+        let first = unsettled
+            .iter()
+            .filter(|u| !settles || u.id < this.id)
+            .filter(|u| u.mismatched || held.is_none() && u.shares(&this))
+            .min_by_key(|u| (!u.mismatched, &u.id));
+        let Some(first) = first else {
+            return held;
+        };
+        // Settling the other one does not settle this one's own outcome.
+        let own = held.or_else(|| {
+            let own = (record.uncertain()).then(|| record.check_replay(sim, ledger, false));
+            Some(format!("{:#}", own?.err()?))
+        });
+        Some(match own {
+            Some(own) => format!("{}. Also: {own}", first.reason()),
+            None => first.reason(),
+        })
+    }
+
+    fn reason(&self) -> String {
+        if self.mismatched {
+            return format!(
+                "record {} no longer matches its receipt, so what its call changed is unknown and other records wait for it. Restore the original values of that record, settle it in a drain of its own with --settle-only, then run google drain --dry-run again for this record",
+                self.id
+            );
+        }
+        if self.assumed {
+            return format!(
+                "record {} would get a receipt for the same note or item, and a drain could not settle it. Settled after this record, it could restore outdated values. Repair the cause shown for that record, then run google drain --dry-run again",
+                self.id
+            );
+        }
+        format!(
+            "record {} has a receipt for the same note or item and is not settled. Settled after this record, it could restore outdated values. Repair it first if it is held, settle it in a drain of its own with --settle-only, then run google drain --dry-run again for this record",
+            self.id
+        )
+    }
+}
+
 #[derive(Default, Serialize)]
 pub struct DrainReport {
     synced: Vec<String>,
     discarded: Vec<String>,
     failed: Vec<String>,
     held: BTreeMap<String, String>,
+    /// Every record a call was made for, also one that was held after it.
+    #[serde(skip)]
+    called: BTreeSet<String>,
 }
 
 pub(crate) fn settlement_failed(error: &anyhow::Error) -> String {
     format!(
-        "receipt saved but local settlement failed: {error:#}. Repair the fixture and run google drain to finish without another call"
+        "receipt saved but local settlement failed: {error:#}. Repair the fixture and run google drain --settle-only to finish without another call"
     )
 }
 
@@ -522,7 +730,7 @@ impl Holds {
                     match record.check_replay(sim, ledger, false) {
                         Err(error) => error.to_string(),
                         Ok(Some(_)) => format!(
-                            "Check the receipt and note at {path:?}, then run google drain to finish binding"
+                            "Check the receipt and note at {path:?}, then run google drain --settle-only to finish binding"
                         ),
                         Ok(None) => format!(
                             "Check the saved task link at {path:?} and rerun google drain after binding"
@@ -543,22 +751,17 @@ impl Holds {
             {
                 holds.block_kind(record, &reason);
             }
-            if record.new_insert() {
-                let file = ws.fixture_note(path);
-                let identity = file
-                    .ok()
-                    .and_then(|p| p.canonicalize().ok())
-                    .unwrap_or_else(|| ws.root.join(path));
-                if let Some(first) = inserts.insert((record.calendar(), identity), id) {
-                    let why = format!(
-                        "duplicate inserts {first} and {id} for {path:?}. Reconcile the duplicate records before replay"
-                    );
-                    for key in [first, id] {
-                        holds
-                            .reasons
-                            .entry(key.into())
-                            .or_insert_with(|| why.clone());
-                    }
+            if record.new_insert()
+                && let Some(first) = inserts.insert((record.calendar(), ws.identity(path)), id)
+            {
+                let why = format!(
+                    "duplicate inserts {first} and {id} for {path:?}. Reconcile the duplicate records before replay"
+                );
+                for key in [first, id] {
+                    holds
+                        .reasons
+                        .entry(key.into())
+                        .or_insert_with(|| why.clone());
                 }
             }
         }
@@ -663,9 +866,15 @@ impl Workspace {
     }
 
     fn task_note(&self, path: &str) -> Result<Document> {
-        let raw = fs::read_to_string(self.fixture_note(path)?).with_context(|| {
-            format!("cannot verify task links. Restore read access and UTF-8 encoding at {path:?}")
-        })?;
+        let file = self.fixture_note(path)?;
+        let raw = match self.projected(path) {
+            Some(text) => text.clone(),
+            None => fs::read_to_string(file).with_context(|| {
+                format!(
+                    "cannot verify task links. Restore read access and UTF-8 encoding at {path:?}"
+                )
+            })?,
+        };
         let doc = Document::parse(&raw)
             .with_context(|| format!("repair YAML frontmatter in {path:?} before replay"))?;
         ensure!(
@@ -718,7 +927,13 @@ impl Workspace {
         Ok(())
     }
 
-    fn task_upsert(&self, data: &Value, result: Option<&str>, bind: bool) -> Result<()> {
+    // With `bind`, the note edit that finishes a completed call. Writes nothing.
+    fn task_upsert(
+        &self,
+        data: &Value,
+        result: Option<&str>,
+        bind: bool,
+    ) -> Result<Option<NoteEdit>> {
         let path = data["taskPath"].as_str().unwrap();
         let mut doc = self.task_note(path)?;
         self.ensure_unclaimed(&doc)?;
@@ -741,7 +956,6 @@ impl Workspace {
             )?;
         }
         if bind {
-            let file = self.checked(path)?;
             let raw = doc.raw().to_owned();
             // The note may have acquired a newer list since the record was queued.
             if current.is_none() {
@@ -753,14 +967,10 @@ impl Workspace {
                 doc.patch("googleTaskListId", Some(list))?;
             }
             if raw != doc.raw() {
-                ensure!(
-                    fs::read_to_string(&file)? == raw,
-                    "task changed. Inspect the note before resuming google drain"
-                );
-                atomic(&file, doc.raw().as_bytes(), false)?;
+                return Ok(Some((path.to_owned(), raw, doc.raw().to_owned())));
             }
         }
-        Ok(())
+        Ok(None)
     }
 
     /// Record a live effect a person found applied after an unknown outcome.
@@ -793,7 +1003,7 @@ impl Workspace {
         if !record.effect_unrecorded() || r["status"] == "prepared" {
             let next = match record.check_replay(&sim, &ledger, false) {
                 Err(reason) => format!("{reason:#}"),
-                Ok(_) => "Check its original note and the rest of google status, then run google drain, which sends a ready record and settles, sends or discards a prepared one. The same drain sends every other ready record".into(),
+                Ok(_) => "Check its original note, then run google drain --dry-run, which shows what a drain does with every record. To leave the other records alone, pass google drain only the names it shows for the records to settle or send".into(),
             };
             bail!(
                 "record {id} is not held with an unrecorded provider outcome, so it cannot be confirmed. {next}"
@@ -902,7 +1112,7 @@ impl Workspace {
         r["status"] = json!("ready");
         r["updatedAt"] = json!(Utc::now().to_rfc3339());
         r.as_object_mut().unwrap().remove("nextRetryAt");
-        record.save()
+        record.save(self)
     }
 
     // The recorded path is pre-move. Look for the task/list pair across all
@@ -1025,6 +1235,13 @@ impl Workspace {
         }
     }
 
+    /// Dropping a preparation that never landed is not a call, so it waits for
+    /// no other record.
+    pub(crate) fn discards(&self, sim: &Simulation, ledger: &Ledger, record: &Record) -> bool {
+        record.data["status"] == "prepared"
+            && matches!(self.preflight(sim, ledger, record), Ok(Replay::Discard))
+    }
+
     pub(crate) fn preflight(
         &self,
         sim: &Simulation,
@@ -1096,8 +1313,67 @@ impl Workspace {
         })
     }
 
-    pub fn drain(&self) -> Result<DrainReport> {
-        self.drain_locked(Simulation::open(self, true)?)
+    /// Settle and send the named records, each as `ID=INTENT` from
+    /// `drain_view`. Without names the offline fixture drains every record,
+    /// and a live drain is refused. With `settle_only` a record that needs a
+    /// provider call is held instead.
+    pub fn drain(&self, named: &[String], settle_only: bool) -> Result<DrainReport> {
+        let sim = Simulation::open(self, true)?;
+        let (flag, act) = if settle_only {
+            (" --settle-only", "settle")
+        } else {
+            ("", "send")
+        };
+        ensure!(
+            !sim.live() || !named.is_empty(),
+            "with provider gws, google drain takes only the records it is given, so nothing was sent or changed. Run `{atask} google drain --dry-run{flag}`, check the outcome of every record, then pass the name it shows for each record to {act}: `{atask} google drain{flag} -- NAME...`{note}",
+            atask = command(&self.root),
+            note = command_note(&self.root)
+        );
+        self.replay(false).drain_locked(sim, named, settle_only)
+    }
+
+    /// What `drain` would do with the same arguments, or with every record. It
+    /// runs the same replay on copies, so it calls and writes nothing, and it
+    /// takes every call it would make as successful.
+    pub fn drain_view(&self, named: &[String], settle_only: bool) -> Result<DrainView> {
+        let sim = Simulation::open(self, false)?;
+        sim.check_adapter()?;
+        let mut records = self.records()?;
+        let chosen = chosen(&records, named)?;
+        records.retain(|r| chosen.contains(r.id()));
+        // Settlement comes first, as in the drain.
+        records.sort_by_key(|r| (r.data["status"] == "synced", !sim.has_receipt(r.id())));
+        let mut views: Vec<_> = records
+            .iter()
+            .map(|r| RecordView {
+                id: r.id().into(),
+                op: r.data["op"].as_str().unwrap().into(),
+                outcome: "none",
+                receipt: matches!(sim.receipt(&r.data), Ok(Some(_))),
+                reason: None,
+                name: r.name(),
+            })
+            .collect();
+        let mut report = self.replay(true).drain_locked(sim, named, settle_only)?;
+        for view in &mut views {
+            view.reason = report.held.remove(&view.id);
+            view.outcome = if report.called.contains(&view.id) {
+                "send"
+            } else if view.reason.is_some() {
+                "hold"
+            } else if report.discarded.contains(&view.id) {
+                "discard"
+            } else if report.synced.contains(&view.id) {
+                "settle"
+            } else {
+                "none"
+            };
+        }
+        Ok(DrainView {
+            dry_run: true,
+            records: views,
+        })
     }
 
     /// Restrict MCP replay to the selected fixture. Check the same locked
@@ -1108,34 +1384,70 @@ impl Workspace {
             !sim.live(),
             "MCP drain requires an offline fixture. Use an isolated workspace with fake-gws"
         );
-        self.drain_locked(sim)
+        self.replay(false).drain_locked(sim, &[], false)
     }
 
-    fn drain_locked(&self, mut sim: Simulation) -> Result<DrainReport> {
+    // `self` comes from `replay`. On a preview nothing below reaches disk or
+    // the provider.
+    fn drain_locked(
+        &mut self,
+        mut sim: Simulation,
+        named: &[String],
+        settle_only: bool,
+    ) -> Result<DrainReport> {
         let mut ledger = Ledger::load(self)?;
         let mut records = self.records()?;
+        // Checked once, because a linked update rewrites its own path.
+        let chosen = chosen(&records, named)?;
+        let mut unsettled: Vec<_> = records
+            .iter()
+            .filter(|r| r.data["status"] != "synced" && !chosen.contains(r.id()))
+            .filter_map(|r| Unsettled::new(self, &sim, r))
+            .collect();
+        // The fixture's drain without names keeps going past a receipt it has
+        // to hold. A live drain always has names, and so does its view.
+        let left = |ws: &Self, sim: &Simulation, record: &Record| {
+            (sim.live() || !named.is_empty())
+                .then(|| Unsettled::new(ws, sim, record))
+                .flatten()
+        };
         let mut report = DrainReport::default();
         let mut holds = Holds::default();
         // Settle every receipt before reserving notes or considering new calls.
         // A failed settlement remains on disk with its receipt for the next run.
-        for settle_only in [true, false] {
-            if !settle_only {
+        for receipts in [true, false] {
+            if !receipts {
                 holds = Holds::inspect(self, &sim, &ledger, &records);
             }
             for record in &mut records {
-                if record.data["status"] == "synced" || sim.has_receipt(record.id()) != settle_only
+                if record.data["status"] == "synced"
+                    || sim.has_receipt(record.id()) != receipts
+                    || !chosen.contains(record.id())
                 {
                     continue;
                 }
                 let id = record.id().to_owned();
-                if let Some(reason) = holds.reason(record) {
-                    report.held.insert(id, reason.to_owned());
+                let held = holds.reason(record);
+                if let Some(reason) =
+                    Unsettled::blocks(&unsettled, self, &sim, &ledger, record, held)
+                {
+                    report.held.insert(id, reason);
+                    unsettled.extend(left(self, &sim, record));
                     continue;
                 }
                 let (receipt, targets) = match self.preflight(&sim, &ledger, record) {
                     Ok(Replay::Discard) => {
-                        record.discard_unsent()?;
+                        record.discard_unsent(self)?;
                         report.discarded.push(id);
+                        continue;
+                    }
+                    // A note, a retry time or another record can change after
+                    // the view, so the names alone do not rule out a call.
+                    Ok(Replay::LinkedPatch(_) | Replay::Apply { receipt: None, .. })
+                        if settle_only =>
+                    {
+                        let reason = record.with_live_recovery(&sim, SETTLE_ONLY.to_owned());
+                        report.held.insert(id, reason);
                         continue;
                     }
                     Ok(Replay::LinkedPatch(owner)) => {
@@ -1145,13 +1457,14 @@ impl Workspace {
                         record.data["taskPath"] = json!(owner);
                         record.data["nextRetryAt"] = json!(Utc::now().to_rfc3339());
                         record.data.as_object_mut().unwrap().remove("lastError");
-                        record.save()?;
+                        record.save(self)?;
                         ledger.adopt_confirmed(self, &sim, &record.data, &owner)?;
                         (None, vec![owner])
                     }
                     Ok(Replay::Apply { receipt, targets }) => (receipt, targets),
                     Err(error) => {
                         report.held.insert(id, format!("{error:#}"));
+                        unsettled.extend(left(self, &sim, record));
                         continue;
                     }
                 };
@@ -1169,9 +1482,15 @@ impl Workspace {
                             crate::provider::STRAY
                         ));
                         record.data["updatedAt"] = json!(Utc::now().to_rfc3339());
-                        record.save()?;
+                        record.save(self)?;
                     }
-                    let result = match sim.call(&record.data) {
+                    let called = if self.preview {
+                        Ok(Called::Done(sim.assume(&record.data)))
+                    } else {
+                        sim.call(&record.data)
+                    };
+                    report.called.insert(id.clone());
+                    let result = match called {
                         Ok(Called::Done(id)) => Some(id),
                         Ok(Called::Failed { status, error }) => {
                             record.data["status"] = json!(status);
@@ -1211,7 +1530,7 @@ impl Workspace {
                                 .saturating_add(1)
                         );
                         record.data["updatedAt"] = json!(Utc::now().to_rfc3339());
-                        record.save()?;
+                        record.save(self)?;
                         continue;
                     };
                     let result = Some(result);
@@ -1219,9 +1538,11 @@ impl Workspace {
                     // publishing it, leaving rejected preparations byte-identical.
                     if record.data["status"] == "prepared" {
                         record.data["status"] = json!("ready");
-                        record.save()?;
+                        record.save(self)?;
                     }
-                    sim.save()?;
+                    if !self.preview {
+                        sim.save()?;
+                    }
                     record.data["attempts"] = json!(
                         record.data["attempts"]
                             .as_u64()
@@ -1237,15 +1558,35 @@ impl Workspace {
                         })
                     } else if record.data["op"] == "upsert" {
                         self.task_upsert(&record.data, Some(&remote_id), true)
+                            .and_then(|edit| {
+                                edit.map_or(Ok(()), |(path, old, new)| {
+                                    self.write_note(
+                                        path,
+                                        &old,
+                                        new,
+                                        "task changed. Inspect the note before resuming google drain",
+                                    )
+                                })
+                            })
                     } else {
                         Ok(())
                     };
                     if let Err(error) = settled {
-                        let reason = settlement_failed(&error);
-                        if !settle_only && record.unfinished_insert(self, &sim, &ledger) {
+                        // The view made no call, so it has no receipt to finish.
+                        let assumed = self.preview && report.called.contains(&id);
+                        let reason = if assumed {
+                            format!(
+                                "a drain would make this call but could not settle its result: {error:#}. Repair that before you name this record"
+                            )
+                        } else {
+                            settlement_failed(&error)
+                        };
+                        if !receipts && record.unfinished_insert(self, &sim, &ledger) {
                             holds.block_kind(record, &reason);
                         }
                         report.held.insert(id, reason);
+                        let receipt = left(self, &sim, record);
+                        unsettled.extend(receipt.map(|u| Unsettled { assumed, ..u }));
                         continue;
                     }
                     record.data["googleTaskId"] = json!(remote_id);
@@ -1261,7 +1602,7 @@ impl Workspace {
                     report.failed.push(id);
                 }
                 record.data["updatedAt"] = json!(Utc::now().to_rfc3339());
-                record.save()?;
+                record.save(self)?;
             }
         }
         Ok(report)
@@ -1271,6 +1612,9 @@ impl Workspace {
 #[test]
 fn discard_failure_names_the_recovery_command_for_each_status() {
     let dir = tempfile::tempdir().unwrap();
+    fs::create_dir(dir.path().join(".maru")).unwrap();
+    fs::write(dir.path().join("atask-fixture.json"), "{}").unwrap();
+    let ws = Workspace::open_fixture(dir.path()).unwrap();
     let prepared = "cannot remove unsent prepared record pending. Check outbox permissions and run google drain again";
     let superseded = "cannot remove superseded record pending. Check outbox permissions and run calendar sync --dry-run";
     for (status, op, message) in [
@@ -1282,6 +1626,24 @@ fn discard_failure_names_the_recovery_command_for_each_status() {
             path: dir.path().join("missing.json"),
             data: json!({"id":"pending","status":status,"op":op}),
         };
-        assert_eq!(record.discard_unsent().unwrap_err().to_string(), message);
+        assert_eq!(record.discard_unsent(&ws).unwrap_err().to_string(), message);
     }
+}
+
+#[cfg(unix)]
+#[test]
+fn a_command_never_names_another_workspace() {
+    use std::os::unix::ffi::OsStrExt;
+    let root = Path::new("/tmp/it's here");
+    assert_eq!(command(root), r"atask --workspace '/tmp/it'\''s here'");
+    assert_eq!(command_note(root), "");
+    let root = Path::new(std::ffi::OsStr::from_bytes(b"/tmp/\xff"));
+    let record = Record {
+        path: root.join(".maru/today/outbox/a.json"),
+        data: json!({"id":"a","op":"delete","status":"syncing"}),
+    };
+    let reason = record.live_recovery();
+    assert!(!reason.contains(char::REPLACEMENT_CHARACTER), "{reason}");
+    assert!(reason.contains("atask --workspace \"$WORKSPACE\" google confirm"));
+    assert!(reason.contains("set WORKSPACE to the path you gave"));
 }

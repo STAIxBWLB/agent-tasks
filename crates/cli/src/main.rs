@@ -123,7 +123,17 @@ enum GoogleCommand {
     /// List outbox records and their states.
     Status,
     /// Settle receipts, then send due records.
-    Drain,
+    Drain {
+        /// Drain only these names from --dry-run (gws needs them).
+        #[arg(value_name = "ID=INTENT")]
+        names: Vec<String>,
+        /// Show the outcome of each record without a call or a write.
+        #[arg(long)]
+        dry_run: bool,
+        /// Make no provider call. Hold each record that needs one.
+        #[arg(long)]
+        settle_only: bool,
+    },
     /// Release one record for the next drain.
     Retry { id: String },
     /// Record a gws effect found applied after an unknown outcome.
@@ -192,7 +202,14 @@ fn run(cli: Cli) -> Result<()> {
         Command::Google { command } => {
             let response = match command {
                 GoogleCommand::Status => serde_json::to_value(workspace.status()?)?,
-                GoogleCommand::Drain => serde_json::to_value(workspace.drain()?)?,
+                GoogleCommand::Drain {
+                    names,
+                    dry_run: true,
+                    settle_only,
+                } => serde_json::to_value(workspace.drain_view(&names, settle_only)?)?,
+                GoogleCommand::Drain {
+                    names, settle_only, ..
+                } => serde_json::to_value(workspace.drain(&names, settle_only)?)?,
                 GoogleCommand::Retry { id } => {
                     workspace.retry(&id)?;
                     serde_json::json!({"requeued":id})

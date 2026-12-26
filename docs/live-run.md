@@ -4,13 +4,40 @@ This describes the provider for a real Google account, how its failures are reco
 
 ## No live drain yet
 
-Do not run `google drain` with `provider: gws`, for any record and for any reason, until issue #44 and items 7 to 15 of issue #43 are done. Do not run `calendar sync --simulate` with it either: the next drain, or the desktop app on its next sync, would send the records it queues. atask does not enforce this.
-
-A drain can send any record that is not `synced`, not only the one you are working on. `google status` does not show which records it would send, or for which of them atask already holds a receipt. Issue #44 adds both and then the procedure for the first live run.
+Do not run `google drain` with `provider: gws`, for any record and for any reason, until issue #46 and items 7 to 15 of issue #43 are done. Do not run `calendar sync --simulate` with it either: the desktop app would send the records it queues on its next sync. `google drain --dry-run` makes no call and is allowed. atask does not enforce this rule. It refuses a live drain only when no record is named.
 
 This also applies wherever a table or step below, `docs/outbox-recovery.md`, `docs/desktop-adoption.md`, `README.md` or a message of atask says to run `google drain`. With `provider: gws`, you may fix the cause outside atask, such as an expired login, and record an applied change with `google confirm`. Do not clear `lastError` and do not run `google retry ID` to queue a record again. On a record held as an uncertain call `google retry ID` only prints the recovery message and changes nothing, so use it there to get the `google confirm` command. The record then waits, and "While a live record is not settled" below applies.
 
 `calendar sync --dry-run` and `google status` make zero provider calls and write nothing. The first preview with `provider: gws` still takes the person's approval (issue #19).
+
+## What the view and a named drain do
+
+This describes the commands. The procedure for using them on a real account is issue #46.
+
+`google drain --dry-run` runs the checks of a drain on copies, makes no provider call and writes nothing. It lists every record in the order a drain takes them, with its `outcome`:
+
+- `send`: the drain makes a provider call for it. A landed `prepared` record is one of these. If the row also has a `reason`, the drain still makes the call, but the note or the ledger cannot take the result, so the record is held afterwards.
+- `settle`: atask holds its receipt, so the drain records the result without a call.
+- `hold`: the drain leaves it unchanged. `reason` says why and what to do.
+- `discard`: a preparation whose note edit never landed. The drain removes it without a call.
+- `none`: it is already `synced`.
+
+`receipt` says whether atask holds a receipt that matches the record. `name` is the argument that selects the record for a drain. It has the record's ID and its intent, a hash of the queued change.
+
+`google drain -- NAME...` settles, sends, holds or discards the named records and leaves every other record as it is, also when settling a named one stops blocking it. If a named record is gone or its queued change is no longer the one in its name, the whole drain is refused and nothing is sent. With `provider: gws` a drain without names is refused before it settles or sends anything. The offline fixture still drains the whole queue without names.
+
+`--settle-only` makes no provider call for any record and holds each one that needs a call. The view takes the same names and the same option and then shows that drain.
+
+What the view does not promise:
+
+- A name does not fix the outcome, which can change with the note, the retry time or another record. A record shown as `discard` can be sent by the same name once its note edit lands, and one held as not due yet once that time has passed. Only `--settle-only` rules a call out.
+- The view takes every call as successful. If a call fails, a later record it listed as `send` can be held instead, for example a new insert behind one with an unknown outcome.
+- It does not check whether the desktop app still waits for the acknowledgement of a web action (issue #38). It lists such a record as `send`.
+- The drain works through all named records before it reports. When it shows a failed or held record, later independent records may already have been sent.
+
+Receipts for the same note or item settle in the order of their record IDs, before any new call for it. A record behind a receipt that is not named, or that is named and held, is therefore held as well. Tasks and calendar events count separately here: a task completion does not wait for the calendar receipt of the same note.
+
+A record that was changed after its call no longer matches its receipt, and none of its fields says what the call was for. It holds every call and every receipt of a later record ID, tasks and calendar events alike, so it stops unrelated sends too. A prepared record whose change never landed is still discarded, whatever else is held, because that makes no call. Restore its original values, settle it with `--settle-only`, then run the view again. The fixture's drain without names does not wait for a receipt it cannot settle.
 
 ## What the adapter does
 
@@ -38,7 +65,7 @@ This also applies wherever a table or step below, `docs/outbox-recovery.md`, `do
 
 The values marked "recognized, no effect" are the ones that mean "nothing was applied". atask also accepts the older `previous attempt failed` as one of them, which is right for the offline fixture but not proven for a live call of atask 0.2.0. `google drain` lists those records under `failed`, and they wait for an explicit `google retry ID` before the next drain sends them. Every other value is listed under `held` with its reason and keeps the record held. An insert held this way also holds every later insert of its kind in the same drain. The call ends when gws exits. If a process it started is still running then, atask stops it at once and holds the record as unknown, whatever gws printed or returned. It finds such processes by gws's process group (on Windows, its job object), so a client that starts work outside of it is not supported. A process that ends in the same instant as gws can go unseen, which is why every success but a delete also has to print the item's ID.
 
-Never sign in to gws with another account while records are queued. A record does not say which account it was made for, and `google drain` sends the whole queue with the current login, where `@default` and `primary` name that account's own list and calendar.
+Never sign in to gws with another account while records are queued. A record does not say which account it was made for, and `google drain` sends every record you name with the current login, where `@default` and `primary` name that account's own list and calendar.
 
 Before `google retry ID` on an `upsert` or `calendarUpsert`, whatever the `lastError`, check that its original note is still at the record's `taskPath` and put it back if it moved. If another note is there, do not retry: an insert is linked to whatever unlinked note is at that path, and atask cannot tell it from the original.
 
@@ -49,7 +76,7 @@ Some hold messages and `docs/outbox-recovery.md` still name the offline fixture.
 These rules hold from the moment a live call fails or is held, whatever the reason, until `google status` shows every record in the outbox as `synced`:
 
 - Keep the desktop app quit and every scheduled sync paused, `maru calendar-sync` included. They do not read atask's receipts or know its holds. They can send a held record again, a new insert for a note that moved, or a change you already recorded with `google confirm`. A confirmation alone does not settle a record, so it does not end this.
-- "Keep the record held" or "leave the record held", here, in `docs/outbox-recovery.md` or in a message, means change nothing in the record and keep all of them stopped. Do not edit its `status` or delete its file so that they can start again. No command settles a record whose change can neither be sent nor confirmed, so they stay stopped until the person decides what to do.
+- "Keep the record held" or "leave the record held", here, in `docs/outbox-recovery.md` or in a message, means change nothing in the record and keep all of them stopped. Do not edit its `status` or delete its file so that they can start again. Never set it to `synced` by hand either: atask then takes the record as settled, does not compare it with its receipt and can send other records. Never rename its file or change its `id`: atask finds a receipt by the ID, so it would no longer see that receipt. Other records could then be sent, and this one a second time if its `status` changes too. No command settles a record whose change can neither be sent nor confirmed, so they stay stopped until the person decides what to do.
 - atask does not check for unfinished web actions. If a record that is not `synced` has a `webActionId` in its `recordFile`, do not edit it, unless Maru showed that action as applied before you quit it. See "Draining with atask" in `docs/desktop-adoption.md`.
 
 ### Recovering an uncertain live call
@@ -69,7 +96,7 @@ A record held with `provider_outcome_unknown:`, `provider_succeeded_local_commit
    - **Calendar patch, or a task update, completion or reopening its note already carries**: compare the item with every field step 2 lists for the `op`. If all of them match, confirm it with the record's `googleTaskId`, even if the note has changed since. If it does not, and the note still asks for that change (for a completion or reopening, its status still matches the `op`), release the record. If you cannot tell, or the note has moved on, leave the record held, because a record without its marker can no longer be confirmed.
    - **Task upsert whose saved ID no note carries** (the desktop saves a new task's ID before it links the note): if the item exists and matches, confirm it with that ID, and the drain links the note. If it exists but does not match, and the note still asks for that change, add its ID to the original note at `taskPath` as `googleTaskId`, only when that note has none and no other note carries the ID, then release the record. If the note has moved on, or you cannot tell why the item differs, leave the record held, because the replay would overwrite newer fields of the item with the queued ones. If neither it nor another item for the record exists, empty the record's `googleTaskId`, then release the record.
 
-**Confirm** means set `REMOTE_ID` to the item's ID, run the printed command, then, once a live drain is allowed, `google drain`, which settles this record without another call. If the drain lists the record under `held` instead, for example with `receipt saved but local settlement failed`, the effect is recorded but not settled: repair what the message names and run `google drain` again. The printed command has this form:
+**Confirm** means set `REMOTE_ID` to the item's ID, run the printed command, then, once a live drain is allowed, `google drain --settle-only` with the name the view shows for this record, which settles it without another call. If the drain lists the record under `held` instead, for example with `receipt saved but local settlement failed`, the effect is recorded but not settled: repair what the message names and run `google drain --settle-only` again with the name from a new view. The printed command has this form:
 
 ```sh
 atask --workspace "$WS" google confirm --intent "$INTENT" --remote-id="$REMOTE_ID" -- "$ID"
@@ -77,7 +104,7 @@ atask --workspace "$WS" google confirm --intent "$INTENT" --remote-id="$REMOTE_I
 
 It is refused, and changes nothing, unless the record was attempted, is held with one of the three markers, has no receipt, still has that exact intent and passes every replay guard. A saved ID must equal `REMOTE_ID`. One that cannot be a Google ID, such as a quoted or padded one, has to be corrected in the record file first. A calendar insert or patch needs its note at `taskPath`. A calendar event also needs its ledger entry, and a completion or reopening exactly one note with the task's ID and list, where a missing list means `@default`. For those two, atask also has to read the task links of every note, so one with broken YAML, a YAML merge or text that is not UTF-8 refuses the confirmation and is named. Repair it and run the same command again.
 
-**Release** means that the record may be sent again, so it waits until a live drain is allowed. Leave the record held until then. After that, remove `lastError` from the record file, run `google retry ID` (skip it for a record already in `ready`), then `google drain`. An ID that starts with `-` goes after `--`, as in `google retry -- ID`.
+**Release** means that the record may be sent again, so it waits until a live drain is allowed. Leave the record held until then. After that, remove `lastError` from the record file, run `google retry ID` (skip it for a record already in `ready`), then `google drain` with the name the view shows for it. An ID that starts with `-` goes after `--`, as in `google retry -- ID`.
 
 ### Records left by atask 0.2.0
 
@@ -95,4 +122,4 @@ atask 0.2.0 saved two values for loose text in the output of gws, even beside th
 
 ## Not covered
 
-The procedure for the first live run and for any other live drain (issue #44), reverse calendar synchronization, desktop UI, the bridge's live sources (`calendar bridge` refuses with `provider: gws`) and enabling a schedule.
+The procedure for the first live run and for any other live drain (issue #46), reverse calendar synchronization, desktop UI, the bridge's live sources (`calendar bridge` refuses with `provider: gws`) and enabling a schedule.
