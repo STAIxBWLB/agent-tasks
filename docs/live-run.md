@@ -51,22 +51,41 @@ A record that was changed after its call no longer matches its receipt, and none
 5. Run the approved command once: `google drain --settle-only -- NAME...` or `google drain -- NAME...`. If atask refuses it, or anything has to be repeated, start again at step 1.
 6. Check the result of every named record. To be able to stop between two calls, drain one record at a time.
 
-If a record is then not `synced`, follow "While a live record is not settled" below. Start the desktop app and the scheduled syncs again only when `google status` shows every record as `synced`. Otherwise keep them stopped and repeat these steps for each record that is left.
+If a record is then not `synced`, follow "While a live record is not settled" below, and repeat these steps for each record that is left. The desktop app and the scheduled syncs stay stopped until the person starts them as described next.
+
+## Starting the desktop app and the syncs again
+
+This is a decision of its own that the person makes, and no other approval includes it. It can be made only when both of these hold:
+
+- `google status` shows every record as `synced`.
+- `held` is empty in a new `calendar sync --dry-run`. It can name an event although no record waits, for example when the note of a synced event is now all-day. Repair what each reason says first.
+
+Until then the app and every scheduled sync, `maru calendar-sync` included, stay stopped, also when a run ends early. The two checks are necessary, but they do not show that starting is safe: atask cannot see everything that the app and the syncs do. The person reads the risks under "Records of web actions" in `docs/outbox-recovery.md` before deciding.
 
 ## The first live run
 
-Each approval is given by the person and recorded before its step runs. Issue #19 tracks them. The desktop app and every scheduled sync, `maru calendar-sync` included, stay stopped from step 1 until step 6 has passed or a step below says that they may start.
+Each approval is given by the person and recorded before its step runs. Issue #19 tracks them. The desktop app and every scheduled sync, `maru calendar-sync` included, stay stopped from step 1 until the person starts them as described in "Starting the desktop app and the syncs again", however the run ends.
 
-1. **Empty the outbox.** Before you quit the desktop app, check that it reports no unfinished web action. If it reports one, or the view lists a waiting record with a `webActionId`, the run waits: there is no safe way to finish one yet (issues #49 and #50).
-   - Quit the app, pause every scheduled sync and run `google drain --dry-run`.
-   - For a record with a `hold` or with `receipt: true`, follow "Recovering an uncertain live call" or the reason in the view. A drain here uses `--settle-only`.
-   - If a record would have to be sent, stop: the first live run waits until the person decides what to do with it. The view cannot show that the desktop app may send it safely, because the app also sends what atask does not see (the risks are under "Records of web actions" in `docs/outbox-recovery.md`).
+1. **Approval: first live preview.** It covers steps 1 and 2, but no drain. Before you quit the desktop app, check that it reports no unfinished web action. If it reports one, the run waits: there is no safe way to finish one yet (issues #49 and #50).
+   - Quit the app and pause every scheduled sync.
+   - Back up `workspace.config.yaml` and `.maru/today/`.
+   - Set `provider: gws` and the absolute `gws_binary` under `task_management`. Without `provider: gws` atask looks at the offline fixture and not at the real outbox.
+   - Run `google drain --dry-run`. It refuses a `gws_binary` that is not an absolute path to a file. It does not start gws, so it does not check the login.
+   - Go through the records by `outcome`:
+     - `none`: there is nothing to do.
+     - `settle` or `discard`: follow "Choosing what a live drain sends" with `--settle-only` and an approval of its own.
+     - `hold`: if the record has a `webActionId`, leave it as it is, and the run waits. Otherwise follow its `reason`, or "Recovering an uncertain live call" if the reason names an uncertain call. Rule 2 still applies: if the way out is to release, retry or send the record, stop as for `send`.
+     - `send`: stop. The first live run waits until the person decides what to do with the record.
    - Run the view again. Go on only if every `outcome` is `none` or there is no record.
-2. **Approval: first live preview.** Back up `.maru/today/`, set `provider: gws` and the absolute `gws_binary`, run `calendar sync --dry-run` and keep the output.
-3. **Human review of the plan.** Check the destination calendar, every insert, patch and delete, and that no delete names a foreign event. `calendar` in each action holds the values that are queued: the title (`summary`), `startIso`, `endIso` and `timeZone`. Compare them with what the event should have, because defaults fill what the note leaves out: the file name for a title, one hour for an end and the configured time zone or UTC. Read `held` as well: what it lists is not queued. If the plan has no insert, patch or delete, the run ends here without a live write, and the app and the syncs may start again. A later plan with a change starts again at step 1.
+2. **Preview.** Run `calendar sync --dry-run` and keep the output.
+3. **Human review of the plan.** Check the destination calendar, every insert, patch and delete, and that no delete names a foreign event.
+   - `calendar` in each action holds the values that are queued: the title (`summary`), `startIso`, `endIso` and `timeZone`. Compare them with what the event should have, because defaults fill what the note leaves out: the file name for a title, one hour for an end and the configured time zone or UTC.
+   - An `adopt` action queues no call, but publishing the plan saves it to the ledger, and atask can patch or delete the event from then on. For each one, compare its `eventId`, its note (`relPath`), the destination and the `calendar` values with the real event. atask takes these values as what the event has, so a later plan does not show a difference you leave.
+   - Read `held` as well: what it lists is not queued.
+   - If the plan has no insert, patch or delete, the run ends here without a live write, and nothing is published. A later plan with a change starts again at step 1.
 4. **Approval: queueing the reviewed plan.** The approval names the `fingerprint` of the reviewed plan and does not include sending. Run `calendar sync --simulate --plan FINGERPRINT` once. It sends nothing. If atask refuses because the plan has changed, go back to step 3 with a new preview. If a record is waiting, go back to step 1.
-5. **Approval: first live write.** Follow "Choosing what a live drain sends" with every record that is not `none`. Stop if their number is not the sum of the `inserts`, `patches` and `deletes` in the `counts` of the plan, or if one of them is not a `send` without a `reason`. If you stop here or the approval is refused, send nothing and keep the app quit, because it would send the queued records, until the person decides what to do with them. If the drain does not list every named record under `synced`, the run ends without a verified write: send nothing more and follow "While a live record is not settled". A new run starts at step 1 once every record is `synced`.
-6. **Convergence check.** A second `calendar sync --dry-run` shows zero inserts, patches, deletes and pending records, and `google drain --dry-run` shows only `none`. The person checks the calendar for duplicates and that foreign events are untouched. Record the calls of step 5 and the result of these checks (issue #19). Only when step 5 made at least one call and all checks pass is the first live write verified, and only then may the desktop app start again. Otherwise keep it quit until the person decides what to do.
+5. **Approval: first live write.** Follow "Choosing what a live drain sends" with every record that is not `none`. Stop if their number is not the sum of the `inserts`, `patches` and `deletes` in the `counts` of the plan, or if one of them is not a `send` without a `reason`. If you stop here or the approval is refused, send nothing and leave the queued records as they are until the person decides what to do with them. If the drain does not list every named record under `synced`, the run ends without a verified write: send nothing more and follow "While a live record is not settled". A new run starts at step 1 once every record is `synced`.
+6. **Convergence check.** A second `calendar sync --dry-run` shows zero inserts, patches, deletes and pending records, and `google drain --dry-run` shows only `none`. The person checks the calendar for duplicates and that foreign events are untouched. Record the calls of step 5 and the result of these checks (issue #19). Only when step 5 made at least one call and all checks pass is the first live write verified. Otherwise the person decides what to do next.
 7. **Approval: enabling a schedule.** This is a separate decision and needs a verified first live write. A scheduled job cannot publish without the fingerprint of a reviewed plan or drain without names, so the decision includes how it would get them.
 
 Later live changes take steps 1 to 5 as well, with a preview, a review and approvals of their own.
@@ -107,7 +126,7 @@ Some hold messages and `docs/outbox-recovery.md` still name the offline fixture.
 
 ### While a live record is not settled
 
-These rules hold from the moment a live call fails or is held, whatever the reason, until `google status` shows every record in the outbox as `synced`:
+These rules hold from the moment a live call fails or is held, whatever the reason, until `google status` shows every record in the outbox as `synced`. Even then the app and the syncs start only as "Starting the desktop app and the syncs again" describes.
 
 - Keep the desktop app quit and every scheduled sync paused, `maru calendar-sync` included. They do not read atask's receipts or know its holds. They can send a held record again, a new insert for a note that moved, or a change you already recorded with `google confirm`. A confirmation alone does not settle a record, so it does not end this.
 - "Keep the record held" or "leave the record held", here, in `docs/outbox-recovery.md` or in a message, means change nothing in the record and keep all of them stopped. Do not edit its `status` or delete its file so that they can start again. Never set it to `synced` by hand either: atask then takes the record as settled, does not compare it with its receipt and can send other records. Never rename its file or change its `id`: atask finds a receipt by the ID, so it would no longer see that receipt. Other records could then be sent, and this one a second time if its `status` changes too. No command settles a record whose change can neither be sent nor confirmed, so they stay stopped until the person decides what to do.

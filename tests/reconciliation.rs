@@ -8034,7 +8034,9 @@ fn only_gws_waits_for_the_outbox_before_it_publishes() {
             save(root, &record_path(id), record);
         }
         let plan = ok(real.path(), PREVIEW);
-        refused(real.path(), &publish_reviewed(&plan), id);
+        let reviewed = publish_reviewed(&plan);
+        refused(real.path(), &reviewed, id);
+        refused(real.path(), &reviewed, "webActionId as it is");
         ok(fake.path(), PUBLISH);
     }
     task["status"] = json!("synced");
@@ -8048,4 +8050,137 @@ fn only_gws_waits_for_the_outbox_before_it_publishes() {
     refused(fake.path(), &publish_reviewed(&plan), CHANGED);
     ok(fake.path(), PUBLISH);
     assert!(stub.calls().is_empty());
+}
+
+// Nobody reviewed dropping the queued delete, so on the real client it waits.
+#[cfg(unix)]
+#[test]
+fn gws_holds_the_queued_delete_of_a_note_that_is_live_again() {
+    use gws_stub::*;
+    let stub = Stub::new();
+    let mut entry = parse(TRACKED)["ledger"]["events"]["evt-a"].clone();
+    entry["relPath"] = json!(ONE);
+    let live_note = linked(TIMED, "evt-a");
+    let cancelled = live_note.replacen("---\n", "---\nstatus: cancelled\n", 1);
+    let case = json!({"notes":{(ONE):cancelled},
+        "ledger":{"schema":1,"events":{"evt-a":entry}}});
+    let (real, fake) = (live(&case, &stub), fixture(&case));
+    for root in [real.path(), fake.path()] {
+        assert_eq!(ok(root, PUBLISH)["counts"]["deletes"], 1);
+        put(root, ONE, &live_note);
+    }
+    let id = pending_for(fake.path(), ONE)["id"].clone();
+    assert_eq!(ok(fake.path(), PREVIEW)["superseded"], json!([id]));
+
+    let root = real.path();
+    let id = pending_for(root, ONE)["id"].as_str().unwrap().to_owned();
+    let before = snapshot(root);
+    let plan = ok(root, PREVIEW);
+    assert_eq!(plan["superseded"], json!([]));
+    assert_eq!(plan["actions"][0]["action"], "pending", "{plan}");
+    assert_eq!(plan["actions"].as_array().unwrap().len(), 1, "{plan}");
+    refused(root, &publish_reviewed(&plan), &id);
+    // This also compares the reason with the one in the preview.
+    held(root, &id, "has a live note");
+    assert_eq!(snapshot(root), before);
+    assert!(stub.calls().is_empty());
+
+    // The delete goes out once the note no longer claims the event.
+    put(root, ONE, &cancelled);
+    assert_eq!(ok(root, DRAIN)["synced"], json!([id]));
+    assert_eq!(stub.calls().len(), 1);
+}
+
+#[cfg(unix)]
+#[test]
+fn gws_deletes_an_all_day_event_in_the_order_the_message_prints() {
+    use gws_stub::*;
+    let stub = Stub::new();
+    let mut entry = parse(TRACKED)["ledger"]["events"]["evt-a"].clone();
+    entry["relPath"] = json!(ONE);
+    let tmp = live(
+        &json!({"notes":{(ONE):linked(TIMED, "evt-a")},
+            "ledger":{"schema":1,"events":{"evt-a":entry}}}),
+        &stub,
+    );
+    let root = tmp.path();
+    put(
+        root,
+        ONE,
+        &linked(&TIMED.replace("Initial", "Edited"), "evt-a"),
+    );
+    assert_eq!(ok(root, PUBLISH)["counts"]["patches"], 1);
+    let queued = pending_for(root, ONE)["id"].as_str().unwrap().to_owned();
+    let all_day = linked(ALL_DAY, "evt-a");
+    put(root, ONE, &all_day);
+    let steps = "until any queued update is synced. Then review calendar sync --dry-run, queue the delete with calendar sync --simulate --plan FINGERPRINT";
+    held(root, &queued, steps);
+    let plan = ok(root, PREVIEW);
+    let event = plan["held"]["calendarEvent:evt-a"].as_str().unwrap();
+    assert!(event.contains(steps), "{plan}");
+
+    put(
+        root,
+        ONE,
+        &all_day.replacen("---\n", "---\nstatus: cancelled\n", 1),
+    );
+    let report = viewed_drain(root, &[&name_of(root, &queued)]);
+    assert_eq!(report["synced"], json!([queued]));
+    let plan = ok(root, PREVIEW);
+    assert_eq!(plan["counts"]["deletes"], 1, "{plan}");
+    ok(root, &publish_reviewed(&plan));
+    let delete = pending_for(root, ONE)["id"].as_str().unwrap().to_owned();
+    viewed_drain(root, &[&name_of(root, &delete)]);
+    assert_eq!(get(root, LEDGER)["events"], json!({}));
+    assert_eq!(stub.calls().len(), 2);
+}
+
+// Steps 1 to 6 of "The first live run" in docs/live-run.md, from a workspace
+// that names no provider and has no fixture file.
+#[cfg(unix)]
+#[test]
+fn the_first_live_run_works_in_the_order_it_is_written() {
+    use gws_stub::*;
+    let stub = Stub::new();
+    let tmp = live(&json!({"notes":{(ONE):TIMED}}), &stub);
+    let root = tmp.path();
+    let configured = fs::read_to_string(root.join("workspace.config.yaml")).unwrap();
+    let plain: String = configured
+        .lines()
+        .filter(|l| {
+            !["provider:", "gws_"]
+                .iter()
+                .any(|k| l.trim().starts_with(k))
+        })
+        .map(|l| format!("{l}\n"))
+        .collect();
+    put(root, "workspace.config.yaml", &plain);
+    save(
+        root,
+        &record_path("done"),
+        &json!({"id":"done","op":"delete","taskPath":TWO,"googleTaskId":"T","status":"synced"}),
+    );
+    // Before step 1 sets the provider atask has nothing to inspect.
+    refused(root, VIEW, "atask-fixture.json");
+    put(root, "workspace.config.yaml", &configured);
+    let outcomes = || -> Vec<Value> {
+        let view = ok(root, VIEW);
+        let rows = view["records"].as_array().unwrap().iter();
+        rows.map(|r| r["outcome"].clone()).collect()
+    };
+    assert_eq!(outcomes(), [json!("none")]);
+    let plan = ok(root, PREVIEW);
+    ok(root, &publish_reviewed(&plan));
+    let sends = outcomes().iter().filter(|o| **o == "send").count();
+    assert_eq!(json!(sends), plan["counts"]["inserts"]);
+    let id = pending_for(root, ONE)["id"].as_str().unwrap().to_owned();
+    let report = viewed_drain(root, &[&name_of(root, &id)]);
+    assert_eq!(report["synced"], json!([id]));
+    let after = ok(root, PREVIEW);
+    for key in ["inserts", "patches", "deletes", "pending"] {
+        assert_eq!(after["counts"][key], 0, "{after}");
+    }
+    assert_eq!(after["held"], json!({}));
+    assert!(outcomes().iter().all(|o| *o == "none"));
+    assert_eq!(stub.calls().len(), 1);
 }

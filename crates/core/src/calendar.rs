@@ -251,7 +251,7 @@ impl Ledger {
         );
         // The queued times are stale. A verified receipt still settles locally.
         if receipt.is_none() && !cancelled(&doc) && all_day(&doc, path)? {
-            anyhow::bail!(all_day_hold(original, path));
+            anyhow::bail!(all_day_hold(original, path, sim.live()));
         }
         // An upsert may fill missing links only on its original note.
         Ok(vec![path.to_owned()])
@@ -392,9 +392,14 @@ fn all_day(doc: &Document, path: &str) -> Result<bool> {
         .is_some_and(|s| NaiveDate::parse_from_str(&s, "%Y-%m-%d").is_ok()))
 }
 
-fn all_day_hold(id: &str, path: &str) -> String {
+fn all_day_hold(id: &str, path: &str, live: bool) -> String {
     let (what, delete) = if id.is_empty() {
         ("an event is queued".to_owned(), "")
+    } else if live {
+        (
+            format!("event {id} is synced"),
+            ". To delete the event instead, set status: cancelled and keep the note at this path until any queued update is synced. Then review calendar sync --dry-run, queue the delete with calendar sync --simulate --plan FINGERPRINT and send it. Each drain takes the names and the approval that \"Choosing what a live drain sends\" in docs/live-run.md describes",
+        )
     } else {
         (
             format!("event {id} is synced"),
@@ -940,7 +945,7 @@ fn plan_sync(
     let hold_reason = |id: &str, path: &str| {
         let paths = &links[id];
         if paths.len() == 1 {
-            return all_day_hold(id, path);
+            return all_day_hold(id, path, sim.live());
         }
         format!(
             "event {id} is linked by {}. Keep its calendarEventId on one note, then run calendar sync --dry-run again",
@@ -1041,7 +1046,8 @@ fn plan_sync(
         let Some(data) = data else { continue };
         // A live backref cancels a queued delete only if no effect was possible.
         // Ignore that delete immediately so this scan can plan the current note.
-        if let Some(event) = id.as_deref() {
+        // The real client drops no record that nobody reviewed, so there it waits.
+        if let Some(event) = id.as_deref().filter(|_| !sim.live()) {
             for record in &pending {
                 let r = &record.data;
                 if r["op"] == "calendarDelete"
@@ -1190,6 +1196,10 @@ impl Workspace {
         simulate: bool,
         reviewed: Option<&str>,
     ) -> Result<CalendarPlan> {
+        ensure!(
+            simulate || reviewed.is_none(),
+            "a preview does not check a plan. Leave plan out to preview, or pass it with simulate to publish what you reviewed"
+        );
         let sim = Simulation::open(self, simulate)?;
         let (_, dest) = sim.destination(requested)?;
         let mut ledger = Ledger::load(self)?;
@@ -1202,7 +1212,7 @@ impl Workspace {
             // Settling a record can change the plan, so nothing may wait.
             if let Some(waiting) = records.iter().find(|r| r.data["status"] != "synced") {
                 bail!(
-                    "outbox record {} is still waiting. Run google drain --dry-run and finish every record that is not listed as none, then review a new calendar sync --dry-run",
+                    "outbox record {} is still waiting, so nothing was queued. Run google drain --dry-run to see every waiting record, and follow step 1 of \"The first live run\" in docs/live-run.md, which says when to stop. Leave a record with a webActionId as it is. Once every record is listed as none, review a new calendar sync --dry-run",
                     waiting.id()
                 );
             }

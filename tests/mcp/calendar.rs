@@ -75,6 +75,11 @@ fn calendar_previews_and_replay_match_the_cli() {
     );
     assert!(refusal.contains("reviewed"), "{refusal}");
     assert!(!root.join(OUTBOX).exists());
+    let refusal = server.refused(
+        "atask_calendar_sync",
+        json!({"mode":"dry-run","plan":plan["fingerprint"]}),
+    );
+    assert!(refusal.contains("pass it with simulate"), "{refusal}");
     let queued = server.call(
         "atask_calendar_sync",
         json!({"mode":"simulate","plan":plan["fingerprint"]}),
