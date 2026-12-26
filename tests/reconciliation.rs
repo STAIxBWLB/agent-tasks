@@ -180,13 +180,18 @@ fn viewed(root: &Path, drain: &[&str], named: &[&str]) -> Value {
             let list = r["googleTaskListId"].as_str().unwrap_or("").trim();
             (!["", "@default"].contains(&list)).then(|| list.to_owned())
         };
+        // Another spelling of a path can name the same file.
+        let note = |r: &Value| {
+            let path = root.join(r["taskPath"].as_str().unwrap());
+            fs::canonicalize(&path).unwrap_or(path)
+        };
         let one_list = kind(&a) || list(&a).zip(list(&b)).is_none_or(|(a, b)| a == b);
         let insert =
             |r: &Value| r["googleTaskId"] == "" && r["op"].as_str().unwrap().ends_with("psert");
         let unknown = report["held"][failed["id"].as_str().unwrap()].is_string();
         kind(&a) == kind(&b)
             && ((unknown || failed["reason"].is_string()) && insert(&a) && insert(&b)
-                || a["taskPath"] == b["taskPath"]
+                || note(&a) == note(&b)
                 || one_list && a["googleTaskId"] != "" && a["googleTaskId"] == b["googleTaskId"])
     };
     let failed = |r: &Value| r["outcome"] == "send" && !has("synced", &r["id"]) && tried(&r["id"]);
@@ -1507,12 +1512,51 @@ fn the_view_follows_a_note_named_in_another_case() {
             record["taskPath"] = json!(path);
             save(root, &record_path(key), &record);
         }
+        let before = snapshot(root);
         let report = viewed_drain(root, &[]);
         assert!(report["held"]["b"].is_string(), "{report}");
         assert_eq!(
             report["synced"].as_array().unwrap().len(),
             usize::from(!calendar)
         );
+        if !calendar {
+            // The first call fails, so nothing binds the note before the second.
+            for (path, raw) in before.iter().filter(|(p, _)| p.is_file()) {
+                fs::write(path, raw).unwrap();
+            }
+            let mut state = get(root, STATE);
+            state["failOnce"] = json!(["a"]);
+            save(root, STATE, &state);
+            let report = viewed_drain(root, &[]);
+            assert_eq!(report["synced"], json!(["b"]), "{report}");
+        }
+    }
+}
+
+// Dropping an insert that was never sent makes no call, so it does not wait for
+// an unresolved insert of its kind. An insert that is sent does.
+#[test]
+fn an_unresolved_insert_does_not_hold_a_discard() {
+    for calendar in [false, true] {
+        let tmp = fixture(&json!({"notes":{(ONE):TIMED}}));
+        let root = tmp.path();
+        let mut lost = insert_record(calendar, "a", ONE);
+        lost["status"] = json!("syncing");
+        lost["lastError"] = json!("odd");
+        save(root, &record_path("a"), &lost);
+        let mut prepared = insert_record(calendar, "m", TWO);
+        prepared["status"] = json!("prepared");
+        save(root, &record_path("m"), &prepared);
+        put(root, TWO, TIMED);
+        let report = viewed_drain(root, &[]);
+        assert!(report["held"]["m"].is_string(), "{report}");
+        fs::remove_file(root.join(TWO)).unwrap();
+        let plan = ok(root, PREVIEW);
+        assert_eq!(plan["held"]["m"], Value::Null, "{plan}");
+        let report = viewed_drain(root, &[]);
+        assert_eq!(report["discarded"], json!(["m"]), "{report}");
+        assert!(report["held"]["a"].is_string(), "{report}");
+        assert_eq!(call_count(root), 0);
     }
 }
 
@@ -5922,7 +5966,7 @@ mod gws_recovery {
     // wait for a changed record.
     #[test]
     fn a_changed_record_does_not_hold_a_discard() {
-        for changed_id in ["a", "z"] {
+        for (changed_id, same_note) in [("a", false), ("z", false), ("a", true), ("z", true)] {
             let stub = Stub::new();
             let note = |status: &str| {
                 format!(
@@ -5936,6 +5980,9 @@ mod gws_recovery {
             save(root, &record_path(changed_id), &changed);
             ok(root, DRAIN);
             changed["googleTaskListId"] = json!("other");
+            if same_note {
+                changed["taskPath"] = json!(ONE);
+            }
             save(root, &record_path(changed_id), &changed);
             let mut prepared = super::task_delete("m", "x");
             prepared["op"] = json!("complete");
@@ -6165,7 +6212,9 @@ mod gws_recovery {
         let mut insert = insert_record(false, "a", ONE);
         insert["googleTaskListId"] = json!("list");
         save(root, &record_path("a"), &insert);
-        let mut delete = super::task_delete("b", "pending-a");
+        let name = name_of(root, "a");
+        let intent = name.split_once('=').unwrap().1;
+        let mut delete = super::task_delete("b", &format!("pending-{intent}"));
         delete["taskPath"] = json!(TWO);
         save(root, &record_path("b"), &delete);
         let report = viewed_drain(root, &[]);

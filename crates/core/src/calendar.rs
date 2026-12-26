@@ -857,6 +857,9 @@ fn plan_sync(
         if sim.has_receipt(record.id()) {
             continue;
         }
+        if view.discards(sim, &after, record) {
+            continue;
+        }
         // An unresolved insert also holds every other new insert.
         if let Some(reason) = holds.reason(record).map(str::to_owned) {
             holds.reasons.insert(record.id().into(), reason);

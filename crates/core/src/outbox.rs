@@ -575,19 +575,19 @@ impl Unsettled {
         record: &Record,
         held: Option<&str>,
     ) -> Option<String> {
+        if ws.discards(sim, ledger, record) {
+            return None;
+        }
         let held = held.map(str::to_owned);
         if unsettled.is_empty() {
             return held;
         }
         let settles = sim.has_receipt(record.id());
         let this = Self::of(ws, sim, record);
-        // Dropping a preparation that never landed is not a call.
-        let discards = record.data["status"] == "prepared"
-            && matches!(ws.preflight(sim, ledger, record), Ok(Replay::Discard));
         let first = unsettled
             .iter()
             .filter(|u| !settles || u.id < this.id)
-            .filter(|u| u.mismatched && !discards || held.is_none() && u.shares(&this))
+            .filter(|u| u.mismatched || held.is_none() && u.shares(&this))
             .min_by_key(|u| (!u.mismatched, &u.id));
         let Some(first) = first else {
             return held;
@@ -1233,6 +1233,13 @@ impl Workspace {
                 Ok((status == Status::Done) == (op == "complete"))
             }
         }
+    }
+
+    /// Dropping a preparation that never landed is not a call, so it waits for
+    /// no other record.
+    pub(crate) fn discards(&self, sim: &Simulation, ledger: &Ledger, record: &Record) -> bool {
+        record.data["status"] == "prepared"
+            && matches!(self.preflight(sim, ledger, record), Ok(Replay::Discard))
     }
 
     pub(crate) fn preflight(
