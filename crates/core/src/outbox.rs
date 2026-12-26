@@ -488,9 +488,11 @@ fn chosen(records: &[Record], named: &[String]) -> Result<BTreeSet<String>> {
 pub(crate) struct Unsettled {
     id: String,
     calendar: bool,
-    path: PathBuf,
+    notes: BTreeSet<PathBuf>,
     list: Value,
     items: Vec<String>,
+    /// Only the view assumed it. The call was not made.
+    assumed: bool,
 }
 
 impl Unsettled {
@@ -499,19 +501,33 @@ impl Unsettled {
             .then(|| Self::of(ws, sim, record))
     }
 
-    // The note and the items a record is for. A receipt can name an item that
-    // the record does not, because an insert is queued without an ID.
+    // The notes and the items a record is for. A receipt can name an item that
+    // the record does not, because an insert is queued without an ID. It counts
+    // even if it fails verification, which only settling it requires. Calendar
+    // replay can follow an event to other notes than the queued one. If they
+    // cannot be read, preflight holds the record that would follow them.
     fn of(ws: &Workspace, sim: &Simulation, record: &Record) -> Self {
         let r = &record.data;
-        let saved = r["googleTaskId"].as_str().map(str::to_owned);
+        let saved = r["googleTaskId"].as_str();
+        let items: Vec<_> = (saved.into_iter().chain(sim.receipt_result(record.id())))
+            .filter(|id| !id.is_empty())
+            .map(str::to_owned)
+            .collect();
+        let linked = if record.calendar() {
+            crate::calendar::notes_naming(ws, &items)
+        } else {
+            Vec::new()
+        };
         Self {
             id: record.id().to_owned(),
             calendar: record.calendar(),
-            path: ws.identity(r["taskPath"].as_str().unwrap()),
-            list: r["googleTaskListId"].clone(),
-            items: (saved.into_iter().chain(sim.receipt(r).ok().flatten()))
-                .filter(|id| !id.is_empty())
+            notes: (linked.iter().map(String::as_str))
+                .chain(r["taskPath"].as_str())
+                .map(|path| ws.identity(path))
                 .collect(),
+            list: r["googleTaskListId"].clone(),
+            items,
+            assumed: false,
         }
     }
 
@@ -520,7 +536,7 @@ impl Unsettled {
         let one_list =
             self.calendar || !distinct_task_lists(self.list.as_str(), other.list.as_str());
         self.calendar == other.calendar
-            && (self.path == other.path
+            && (!self.notes.is_disjoint(&other.notes)
                 || one_list && self.items.iter().any(|id| other.items.contains(id)))
     }
 
@@ -538,15 +554,9 @@ impl Unsettled {
         }
         let settles = sim.has_receipt(record.id());
         let this = Self::of(ws, sim, record);
-        // A confirmed update is sent for the note that carries its event now.
-        let owner = (record.link_retry(sim, ledger))
-            .then(|| ledger.confirmed_owner(ws, sim, &record.data).ok())
-            .flatten()
-            .map(|path| ws.identity(&path));
-        let first = unsettled.iter().find(|u| {
-            (!settles || u.id < this.id)
-                && (u.shares(&this) || u.calendar && owner.as_ref() == Some(&u.path))
-        })?;
+        let first = unsettled
+            .iter()
+            .find(|u| (!settles || u.id < this.id) && u.shares(&this))?;
         // Settling the other one does not settle this one's own outcome.
         let own = record
             .uncertain()
@@ -558,6 +568,12 @@ impl Unsettled {
     }
 
     fn reason(&self) -> String {
+        if self.assumed {
+            return format!(
+                "record {} would get a receipt for the same note or item, and a drain could not settle it. Settled after this record, it could restore outdated values. Repair the cause shown for that record, then run google drain --dry-run again",
+                self.id
+            );
+        }
         format!(
             "record {} has a receipt for the same note or item and is not settled. Settled after this record, it could restore outdated values. Repair it first if it is held, settle it in a drain of its own with --settle-only, then run google drain --dry-run again for this record",
             self.id
@@ -1261,7 +1277,11 @@ impl Workspace {
         };
         ensure!(
             !sim.live() || !named.is_empty(),
-            "with provider gws, google drain takes only the records it is given, so nothing was sent or changed. Run `atask google drain --dry-run{flag}`, check the outcome of every record, then pass the name it shows for each record to {act}: `atask google drain{flag} -- NAME...`"
+            "with provider gws, google drain takes only the records it is given, so nothing was sent or changed. Run `{atask} google drain --dry-run{flag}`, check the outcome of every record, then pass the name it shows for each record to {act}: `{atask} google drain{flag} -- NAME...`",
+            atask = format!(
+                "atask --workspace {}",
+                quoted(&self.root.display().to_string())
+            )
         );
         self.replay(false).drain_locked(sim, named, settle_only)
     }
@@ -1507,7 +1527,8 @@ impl Workspace {
                     };
                     if let Err(error) = settled {
                         // The view made no call, so it has no receipt to finish.
-                        let reason = if self.preview && report.called.contains(&id) {
+                        let assumed = self.preview && report.called.contains(&id);
+                        let reason = if assumed {
                             format!(
                                 "a drain would make this call but could not settle its result: {error:#}. Repair that before you name this record"
                             )
@@ -1518,7 +1539,8 @@ impl Workspace {
                             holds.block_kind(record, &reason);
                         }
                         report.held.insert(id, reason);
-                        unsettled.extend(left(self, &sim, record));
+                        let receipt = left(self, &sim, record);
+                        unsettled.extend(receipt.map(|u| Unsettled { assumed, ..u }));
                         continue;
                     }
                     record.data["googleTaskId"] = json!(remote_id);

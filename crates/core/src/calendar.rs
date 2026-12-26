@@ -700,6 +700,16 @@ fn readable_link(ws: &Workspace, path: &str) -> Option<String> {
     backref(&doc)
 }
 
+// Every note that can be read and names one of these events, live or not.
+pub(crate) fn notes_naming(ws: &Workspace, events: &[String]) -> Vec<String> {
+    if events.is_empty() {
+        return Vec::new();
+    }
+    let mut paths = all_note_paths(ws).unwrap_or_default();
+    paths.retain(|path| readable_link(ws, path).is_some_and(|id| events.contains(&id)));
+    paths
+}
+
 // A caller that just scanned every note under this lock passes its links.
 // Replay reads the notes again.
 fn check_other_backrefs(
@@ -832,8 +842,8 @@ fn plan_sync(
             // independent adoption must not publish an unverified binding.
             receipt_ids.insert(format!("fake-{}", crate::revision(record.id().as_bytes())));
             // A live or confirmed receipt names the provider's own event ID.
-            if let Ok(Some(event)) = sim.receipt(&record.data) {
-                receipt_ids.insert(event);
+            if let Some(event) = sim.receipt_result(record.id()) {
+                receipt_ids.insert(event.to_owned());
             }
         }
         if sim.has_receipt(record.id()) {

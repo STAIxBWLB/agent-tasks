@@ -278,6 +278,16 @@ impl Simulation {
         }
     }
 
+    /// The item a stored receipt names, also one that does not match its record.
+    /// It can hold other records back. Settling it takes `receipt`.
+    pub(crate) fn receipt_result(&self, id: &str) -> Option<&str> {
+        let receipt = match &self.backend {
+            Backend::Fixture { fixture, .. } => fixture.receipts.get(id),
+            Backend::Gws(gws) => gws.receipt(id),
+        };
+        receipt?["result"].as_str()
+    }
+
     // A receipt and its effect share one atomic file. A crash before the local
     // record is marked synced will resume settlement without another call.
     pub fn receipt(&self, record: &Value) -> Result<Option<String>> {
