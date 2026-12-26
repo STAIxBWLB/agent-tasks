@@ -109,6 +109,10 @@ above) in `atask_lock.rs:550-596`.
 
 **Keep a single desktop consumer per workspace.** Run the desktop's explicit
 local apply after sync, and let receipts wait while the desktop is closed.
+With `provider: gws` leave the apply step out: the same action also drains the
+outbox to Google (issue #50), which the rules in
+[live-run.md](live-run.md) do not allow (issue #52). Leave a pending receipt
+as it is and follow "Checking for unfinished web actions" there.
 The CLI must leave pending and applied receipts, retry markers, receipt
 intents and the applied ledger alone. atask 0.2.0 has no code that reads or
 writes `shared/web/` or `.maru/today/web-actions/`. A lock on one machine

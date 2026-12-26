@@ -100,7 +100,7 @@ enum CalendarCommand {
     Sync {
         #[arg(
             long,
-            required_unless_present = "simulate",
+            required_unless_present_any = ["simulate", "plan"],
             conflicts_with = "simulate"
         )]
         dry_run: bool,
@@ -108,7 +108,12 @@ enum CalendarCommand {
         #[arg(long)]
         simulate: bool,
         /// Fingerprint of the reviewed --dry-run plan. Needed with provider: gws
-        #[arg(long, value_name = "FINGERPRINT", conflicts_with = "dry_run")]
+        #[arg(
+            long,
+            value_name = "FINGERPRINT",
+            requires = "simulate",
+            conflicts_with = "dry_run"
+        )]
         plan: Option<String>,
         #[arg(long)]
         destination: Option<String>,

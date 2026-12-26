@@ -5531,19 +5531,16 @@ mod gws_recovery {
                 );
                 assert!(text.contains(&expected), "{at}: {text}");
 
-                // Q1: a failed write-back whose event one live note links is
-                // released by the drain its own guidance names.
+                // Q1: a failed write-back whose event one live note links.
+                // Offline a drain sends it, live it stays held (issue #52).
                 if op == "calendar unbound"
                     && *status == "retryNeeded"
                     && marker.starts_with("write_back")
                 {
-                    assert!(
-                        text.contains("does not allow sending this record before issue #52")
-                            && !text.contains("run google drain again"),
-                        "{at}: {text}"
-                    );
+                    let calls = stub.calls().len();
                     assert!(refused(&root, ODD, &at).contains(&stays_held(&id)), "{at}");
-                    run(&root, &["google drain".into()], 1, &at);
+                    held(&root, &id, &stays_held(&id));
+                    assert_eq!(stub.calls().len(), calls, "{at}");
                     continue;
                 }
                 // An unset variable, and quotes copied from JSON output.
@@ -6365,9 +6362,10 @@ mod gws_recovery {
     }
 
     // The note of a confirmed update moved to a path whose own insert receipt
-    // is held. The update is sent for that note, so it waits as well.
+    // is held. The update stays held for its own reason, which the receipt
+    // does not replace: settling that one would not release it.
     #[test]
-    fn a_linked_retry_waits_for_a_receipt_at_the_current_path_of_its_note() {
+    fn a_linked_retry_stays_held_beside_a_receipt_for_the_same_note() {
         let stub = Stub::new();
         let (tmp, first) = pending("calendar insert", &stub);
         let root = tmp.path();
@@ -6391,7 +6389,8 @@ mod gws_recovery {
         assert_eq!(plan["held"], report["held"]);
         assert!(report["held"][&first].is_string(), "{report}");
         let why = report["held"]["second"].as_str().unwrap();
-        assert!(why.contains("has a receipt for the same note"), "{why}");
+        assert!(why.contains("has no ledger entry"), "{why}");
+        assert!(why.contains(&stays_held("second")), "{why}");
         assert_eq!(get(root, &record_path("second")), retry);
         assert_eq!(stub.calls().len(), sent);
         assert!(!root.join(LEDGER).exists());
@@ -6757,110 +6756,101 @@ mod gws_recovery {
         }
     }
 
-    // A failed write-back of an unbound event waits for its link or its due
-    // time (Q1). Until then the hold names the live check as well.
+    // Issue #46: the queued fields of an unbound event may be older than the
+    // event. Live it stays held whatever the notes link to, also when it is
+    // due, and no text asks for a change of the links.
     #[test]
-    fn held_write_back_keeps_the_recovery_steps() {
-        for (linked, reason) in [
-            (false, "has no ledger entry or verified receipt"),
-            (true, "confirmed update is not due"),
+    fn an_unbound_event_waiting_for_a_retry_stays_held() {
+        const MOVED: &str = "tasks/active/three.md";
+        let stub = Stub::new();
+        let (tmp, id) = pending("calendar unbound", &stub);
+        let root = tmp.path();
+        let mut record = get(root, &record_path(&id));
+        record["status"] = json!("retryNeeded");
+        record["attempts"] = json!(1);
+        let event = id_of_event(&record);
+        let entry =
+            |path: &str| json!({"calendarId":DEFAULT,"relPath":path,"payload":record["calendar"]});
+        // A note that moved, whose new path a publication would save.
+        put(root, MOVED, &linked(TIMED, "evt-moved"));
+        let ledger = json!({"schema":1,"events":{"evt-moved":entry("tasks/active/old.md")}});
+        let mut taken = ledger.clone();
+        taken["events"]["evt-other"] = entry(ONE);
+        let own = linked_to(&event);
+        let inactive = own.replacen("---\n", "---\nstatus: cancelled\n", 1);
+        let foreign = own.replacen("---\n", "---\ncalendarId: readonly\n", 1);
+        let calls = stub.calls().len();
+        for (one, two, ledger, cause) in [
+            (TIMED, None, &ledger, ""),
+            (&own, None, &ledger, ""),
+            (&linked(TIMED, "evt-new"), None, &ledger, ""),
+            (&own, Some(&own), &ledger, "duplicate backref for"),
+            (&inactive, None, &ledger, "is inactive"),
+            (&foreign, None, &ledger, "targets another calendar"),
+            (&own, None, &taken, "already has a ledger event evt-other"),
         ] {
-            let stub = Stub::new();
-            let (tmp, id) = pending("calendar unbound", &stub);
-            let root = tmp.path();
-            let mut record = get(root, &record_path(&id));
-            record["status"] = json!("retryNeeded");
-            record["attempts"] = json!(1);
-            record["lastError"] = json!(MARKERS[2]);
-            if linked {
-                record["nextRetryAt"] = json!("2999-01-01T00:00:00Z");
-            } else {
-                put(root, ONE, TIMED);
+            put(root, ONE, one);
+            let _ = fs::remove_file(root.join(TWO));
+            if let Some(two) = two {
+                put(root, TWO, two);
             }
-            save(root, &record_path(&id), &record);
-            let calls = stub.calls().len();
-            if !linked {
-                // Whatever is wrong with the link, the hold names the cause
-                // and no step that repairs it.
-                let own = linked_to(&id_of_event(&record));
-                let (ledger, other) = (get(root, LEDGER), "evt-other");
-                for (one, two, cause) in [
-                    (own.clone(), Some(own.clone()), "duplicate backref for"),
-                    (
-                        own.replacen("---\n", "---\nstatus: cancelled\n", 1),
-                        None,
-                        "is inactive",
-                    ),
-                    (
-                        own.replacen("---\n", "---\ncalendarId: readonly\n", 1),
-                        None,
-                        "targets another calendar",
-                    ),
-                    (own.clone(), None, "already has a ledger event evt-other"),
-                ] {
-                    put(root, ONE, &one);
-                    if let Some(two) = &two {
-                        put(root, TWO, two);
-                    }
-                    if cause.contains(other) {
-                        let mut taken = ledger.clone();
-                        taken["events"][other] = json!({"calendarId":DEFAULT,"relPath":ONE,"payload":record["calendar"]});
-                        save(root, LEDGER, &taken);
-                    }
-                    let report = held(root, &id, cause);
-                    let text = report["held"][&id].as_str().unwrap();
-                    assert!(
-                        text.contains("leave the note unlinked")
-                            && !text.contains("before replay")
-                            && !text.contains("Restore the backref"),
-                        "{text}"
-                    );
-                    let _ = fs::remove_file(root.join(TWO));
-                }
-                save(root, LEDGER, &ledger);
-                put(root, ONE, TIMED);
-            }
-            let report = held(root, &id, reason);
-            let text = refusal(root, &["google", "retry", "--", &id]);
-            for text in [report["held"][&id].as_str().unwrap(), &text] {
-                assert!(
-                    linked || text.contains("carries another calendarEventId, stop"),
-                    "{text}"
-                );
-                // Linking the note lets a drain send, so no step links it.
-                assert!(
-                    linked
-                        || text.contains("leave the note unlinked")
-                            && !text.contains("then link it on"),
-                    "{text}"
-                );
-                assert!(
-                    text.contains("no gws or node process from that call is still running")
-                        && text.contains("google confirm --intent")
-                        && text.contains("docs/live-run.md"),
-                    "{text}"
-                );
-            }
-            if linked {
-                // Once due, a settle-only drain holds it with the same steps.
-                record["nextRetryAt"] = Value::Null;
+            save(root, LEDGER, ledger);
+            for (error, due) in [
+                (Value::Null, Value::Null),
+                (Value::Null, json!("2999-01-01T00:00:00Z")),
+                (json!(MARKERS[2]), Value::Null),
+                (json!(MARKERS[2]), json!("2999-01-01T00:00:00Z")),
+            ] {
+                let at = format!("{one}, {two:?}, {error}, {due}");
+                record["lastError"] = error.clone();
+                record["nextRetryAt"] = due;
                 save(root, &record_path(&id), &record);
-                let name = name_of(root, &id);
-                let view = run(root, VIEW);
-                let mut rows = view["records"].as_array().unwrap().iter();
-                let row = rows.find(|r| r["id"] == json!(id)).unwrap();
-                assert_eq!(row["outcome"], "send");
-                let report = viewed(root, SETTLE_ONLY, &[&name]);
-                let text = report["held"][&id].as_str().unwrap();
-                assert!(
-                    text.contains("and without --settle-only")
-                        && text.contains("no gws or node process from that call is still running")
-                        && text.contains("google confirm --intent"),
-                    "{text}"
-                );
+                let before = snapshot(root);
+                let report = held(root, &id, "has no ledger entry or verified receipt");
+                let why = report["held"][&id].as_str().unwrap();
+                assert!(why.contains(cause), "{at}: {why}");
+                let settle = viewed(root, SETTLE_ONLY, &[&name_of(root, &id)]);
+                assert_eq!(settle["held"][&id], why, "{at}");
+                let plan = ok(root, PREVIEW);
+                assert_eq!(plan["held"][&id], why, "{at}");
+                let shared = plan["held"][&format!("calendarEvent:{event}")].as_str();
+                assert_eq!(shared.is_some(), two.is_some(), "{at}: {plan}");
+                refused(root, &publish_reviewed(&plan), &id);
+                let retry = refusal(root, &["google", "retry", "--", &id]);
+                assert_eq!(snapshot(root), before, "{at}");
+                for text in [why, &retry] {
+                    assert!(
+                        text.contains(
+                            "Leave the notes and their calendarEventId links as they are"
+                        ) && text.contains(&stays_held(&id)),
+                        "{at}: {text}"
+                    );
+                    // A failed write-back also names the live check.
+                    assert!(
+                        error.is_null()
+                            || text
+                                .contains("no gws or node process from that call is still running")
+                                && text.contains("google confirm --intent"),
+                        "{at}: {text}"
+                    );
+                }
+                if let Some(text) = shared {
+                    assert!(text.contains(LINKS_STAY), "{at}: {text}");
+                }
+                for text in [why, &retry, shared.unwrap_or_default()] {
+                    for step in [
+                        "on one note",
+                        "on exactly one",
+                        "Reconcile the",
+                        "Restore the backref",
+                        "unlinked",
+                    ] {
+                        assert!(!text.contains(step), "{at}: {step}: {text}");
+                    }
+                }
             }
-            assert_eq!(stub.calls().len(), calls);
         }
+        assert_eq!(stub.calls().len(), calls);
     }
 
     // `--remote-id -- ID` would otherwise save the separator as the ID, even
@@ -8143,6 +8133,28 @@ fn a_live_drain_sends_the_plain_record_beside_a_ready_web_record() {
     assert!(format!("{calls:?}").contains("events"), "{calls:?}");
 }
 
+// A fingerprint alone asks for the flag that publishes, not for the preview
+// that `--plan` conflicts with.
+#[test]
+fn a_plan_without_simulate_is_a_usage_error() {
+    let tmp = fixture(&parse(INITIAL));
+    for args in [
+        &["calendar", "sync", "--plan", "x"][..],
+        &["calendar", "sync", "--dry-run", "--plan", "x"],
+    ] {
+        let out = cli(tmp.path(), args).output().unwrap();
+        let error = String::from_utf8(out.stderr).unwrap();
+        assert_eq!(out.status.code(), Some(2), "{args:?}: {error}");
+        if args.len() == 4 {
+            let missing = error.split("Usage:").next().unwrap();
+            assert!(missing.contains("--simulate"), "{error}");
+            assert!(!missing.contains("--dry-run"), "{error}");
+        }
+    }
+    let out = cli(tmp.path(), &["calendar", "sync"]).output().unwrap();
+    assert_eq!(out.status.code(), Some(2));
+}
+
 #[cfg(unix)]
 fn publish_reviewed(plan: &Value) -> Vec<&str> {
     let mut args = PUBLISH.to_vec();
@@ -8377,8 +8389,22 @@ fn gws_holds_the_queued_delete_of_a_note_that_is_live_again() {
     assert_eq!(plan["actions"].as_array().unwrap().len(), 1, "{plan}");
     refused(root, &publish_reviewed(&plan), &id);
     // This also compares the reason with the one in the preview.
-    held(root, &id, "has a live note");
+    let report = held(root, &id, "has a live note");
+    let why = report["held"][&id].as_str().unwrap();
+    assert!(
+        why.contains("Leave the note and its calendar link as they are and keep the queued delete held: docs/live-run.md does not allow sending it before issue #52")
+            && !why.contains("Reconcile its calendar link"),
+        "{why}"
+    );
     assert_eq!(snapshot(root), before);
+    // A second note with the link changes nothing about that.
+    put(root, TWO, &live_note);
+    held(root, &id, "has a live note");
+    let plan = ok(root, PREVIEW);
+    let why = plan["held"]["calendarEvent:evt-a"].as_str().unwrap();
+    assert!(why.contains(LINKS_STAY), "{plan}");
+    assert!(!why.contains("on one note"), "{plan}");
+    fs::remove_file(root.join(TWO)).unwrap();
     assert!(stub.calls().is_empty());
 
     // An all-day note claims it too, and the message points at this delete.
@@ -8395,6 +8421,10 @@ fn gws_holds_the_queued_delete_of_a_note_that_is_live_again() {
     assert_eq!(ok(root, PREVIEW)["counts"]["deletes"], 0);
     assert_eq!(stub.calls().len(), 1);
 }
+
+// The hold of notes that share an event which still has a change waiting.
+#[cfg(unix)]
+const LINKS_STAY: &str = "Leave the notes and their links as they are and keep the queued change held: docs/live-run.md does not allow sending it before issue #52";
 
 // The hold of an all-day note whose event still has a change waiting.
 #[cfg(unix)]
@@ -8429,6 +8459,19 @@ fn gws_offers_the_delete_of_an_all_day_event_only_when_nothing_waits() {
     );
     assert_eq!(ok(root, PUBLISH)["counts"]["patches"], 1);
     let queued = pending_for(root, ONE)["id"].as_str().unwrap().to_owned();
+    // A second note with the link: both texts leave the links alone.
+    put(root, TWO, &linked(TIMED, "evt-a"));
+    held(root, &queued, "is linked at");
+    let plan = ok(root, PREVIEW);
+    for key in [&queued, "calendarEvent:evt-a"] {
+        let why = plan["held"][key].as_str().unwrap();
+        assert!(why.contains(LINKS_STAY), "{plan}");
+        assert!(
+            !why.contains("on one note") && !why.contains("Reconcile the"),
+            "{plan}"
+        );
+    }
+    fs::remove_file(root.join(TWO)).unwrap();
     let all_day = linked(ALL_DAY, "evt-a");
     put(root, ONE, &all_day);
     // Both the drain and the preview say so, for the record and the event.

@@ -137,7 +137,7 @@ impl Ledger {
         let dest = Self::destination(sim, r)?;
         let id = r["googleTaskId"].as_str().unwrap();
         let owner = live_owner(ws, sim, id, dest, false)?;
-        // Live, the hold says to leave the links alone, so name only the cause.
+        // Live, the hold leaves the links alone, so name only the cause.
         if sim.live()
             && let Some(event) = self.other_event(&owner, dest, Some(id))
         {
@@ -210,7 +210,8 @@ impl Ledger {
         let path = r["taskPath"].as_str().unwrap();
         if r["op"] == "calendarDelete" {
             require_parent(ws, path)?;
-            return delete_targets(ws, sim, r["googleTaskId"].as_str().unwrap(), links);
+            let id = r["googleTaskId"].as_str().unwrap();
+            return delete_targets(ws, sim, id, receipt.is_none(), links);
         }
         let (_, dest) = sim.destination(None)?;
         if let Some(id) = receipt {
@@ -254,7 +255,12 @@ impl Ledger {
             // Creating a link needs every note readable. An update of an
             // existing link does not.
             let complete = linked.is_none() || receipt.is_some() || r["status"] == "prepared";
-            check_other_backrefs(ws, path, expected, complete, links)?;
+            let next = if receipt.is_none() && sim.live() {
+                LINKS_STAY
+            } else {
+                "Reconcile the moved or duplicate note with the queued path before replay"
+            };
+            check_other_backrefs(ws, path, expected, complete, links, next)?;
         }
         ensure!(
             linked
@@ -406,6 +412,9 @@ fn all_day(doc: &Document, path: &str) -> Result<bool> {
         .or_else(|| text(doc, "calendar_start"))
         .is_some_and(|s| NaiveDate::parse_from_str(&s, "%Y-%m-%d").is_ok()))
 }
+
+// Live, a queued change could be sent once its links are repaired.
+const LINKS_STAY: &str = "Leave the notes and their links as they are and keep the queued change held: docs/live-run.md does not allow sending it before issue #52";
 
 // `queued`: a change of the event waits for a call. With gws that call is
 // banned until issue #52, and a deletion could only go out after it.
@@ -645,14 +654,27 @@ fn calendar_note(ws: &Workspace, path: &str, next_step: &str) -> Result<Document
     Ok(doc)
 }
 
-fn check_inactive(doc: &Document, path: &str, sim: &Simulation, id: &str) -> Result<()> {
+// `queued` is a delete that waits to be sent. Live, once the link is gone it
+// could be, so its hold leaves the link alone (issue #52).
+fn check_inactive(
+    doc: &Document,
+    path: &str,
+    sim: &Simulation,
+    id: &str,
+    queued: bool,
+) -> Result<()> {
+    let next = if queued && sim.live() {
+        "Leave the note and its calendar link as they are and keep the queued delete held: docs/live-run.md does not allow sending it before issue #52"
+    } else {
+        "Reconcile its calendar link and run calendar sync --dry-run before deleting"
+    };
     ensure!(
         cancelled(doc)
             || (!all_day(doc, path)?
                 && payload(doc, path, sim)
                     .with_context(|| format!("check calendar fields in {path:?}"))?
                     .is_none()),
-        "event {id} has a live note at {path:?}. Reconcile its calendar link and run calendar sync --dry-run before deleting"
+        "event {id} has a live note at {path:?}. {next}"
     );
     Ok(())
 }
@@ -664,6 +686,7 @@ fn delete_targets(
     ws: &Workspace,
     sim: &Simulation,
     id: &str,
+    sending: bool,
     links: Option<&Links>,
 ) -> Result<Vec<String>> {
     let (_, dest) = sim.destination(None)?;
@@ -679,7 +702,7 @@ fn delete_targets(
         {
             continue;
         }
-        check_inactive(&doc, &path, sim, id)?;
+        check_inactive(&doc, &path, sim, id, sending)?;
         ws.ensure_unclaimed(&doc)?;
         targets.push(path);
     }
@@ -689,8 +712,8 @@ fn delete_targets(
 // Both a linked retry and a moved receipt need a unique, live backref.
 // Ignored files participate in this check too.
 // Settling a receipt changes only local files, so an all-day note may own it.
-// A live retry would send once its link is repaired, so its hold names the
-// cause without that step (issue #52).
+// A live retry stays held whatever the links say, so its hold names the cause
+// without a step that repairs them (issue #52).
 fn live_owner(
     ws: &Workspace,
     sim: &Simulation,
@@ -768,11 +791,12 @@ fn check_other_backrefs(
     id: &str,
     complete: bool,
     links: Option<&Links>,
+    next: &str,
 ) -> Result<()> {
     let check = |current: &str| {
         ensure!(
             current == path,
-            "event {id} is linked at {current:?}. Reconcile the moved or duplicate note with the queued path {path:?} before replay"
+            "event {id} is linked at {current:?}, and its queued path is {path:?}. {next}"
         );
         Ok(())
     };
@@ -979,16 +1003,21 @@ fn plan_sync(
         |id: &str, all_day: bool, tracked: bool| links[id].len() > 1 || (all_day && tracked);
     let hold_reason = |id: &str, path: &str| {
         let paths = &links[id];
+        // A receipt needs no call, so its record does not count as waiting.
+        let queued = pending.iter().any(|r| {
+            !sim.has_receipt(r.id())
+                && (r.data["googleTaskId"] == id || paths.iter().any(|p| r.data["taskPath"] == *p))
+        });
         if paths.len() == 1 {
-            // A receipt needs no call, so its record does not count as waiting.
-            let queued = pending.iter().any(|r| {
-                !sim.has_receipt(r.id())
-                    && (r.data["googleTaskId"] == id || r.data["taskPath"] == path)
-            });
             return all_day_hold(id, path, sim.live(), queued);
         }
+        let next = if queued && sim.live() {
+            LINKS_STAY
+        } else {
+            "Keep its calendarEventId on one note, then run calendar sync --dry-run again"
+        };
         format!(
-            "event {id} is linked by {}. Keep its calendarEventId on one note, then run calendar sync --dry-run again",
+            "event {id} is linked by {}. {next}",
             paths
                 .iter()
                 .map(|p| format!("{p:?}"))
@@ -1005,7 +1034,7 @@ fn plan_sync(
         if ignored {
             if !other
                 && let Some(id) = id
-                && let Err(error) = check_inactive(&doc, &path, sim, &id)
+                && let Err(error) = check_inactive(&doc, &path, sim, &id, false)
             {
                 if ledger.0["events"][&id]["calendarId"] == destination
                     && must_hold(&id, all_day(&doc, &path).unwrap_or(false), true)

@@ -364,11 +364,14 @@ impl Record {
     }
 
     // Clearing the ID leaves an ordinary retryNeeded insert, so name the
-    // retry step when drain alone would hold it again. With gws both ways out
-    // send, which docs/live-run.md does not allow yet.
+    // retry step when drain alone would hold it again. With gws the record is
+    // always held, so the message names no step.
     fn link_retry_guidance(&self, live: bool) -> String {
         if live {
-            return "If the note already carries another calendarEventId, stop: keep the record held and reconcile both events by hand, never replacing that link. Otherwise keep the record held and leave the note unlinked, because once it is linked a drain sends the queued fields over the event. docs/live-run.md does not allow sending this record before issue #52".to_owned();
+            return format!(
+                "atask does not send it with provider: gws, whatever the notes link to. Leave the notes and their calendarEventId links as they are. {}",
+                self.not_yet()
+            );
         }
         let next = if self.due() {
             "google drain again".to_owned()
@@ -833,9 +836,7 @@ impl Holds {
                 // The confirmed update itself may run. Keep other inserts
                 // blocked until the binding is durable, in either ID order.
                 let reason = match ws.preflight(sim, ledger, record) {
-                    Ok(_) => record.remedy(sim, || {
-                        format!("Run google drain again after the event on {id} is bound")
-                    }),
+                    Ok(_) => format!("Run google drain again after the event on {id} is bound"),
                     Err(error) => {
                         let reason = record.with_live_recovery(sim, format!("{error:#}"));
                         holds.reasons.insert(id.into(), reason.clone());
@@ -1431,22 +1432,26 @@ impl Workspace {
         }
         if record.link_retry(sim, ledger) {
             self.fixture_note(note)?;
-            let owner = ledger.confirmed_owner(self, sim, data).with_context(|| {
+            let reason = || {
                 format!(
                     "saved event ID on {} at {note:?} has no ledger entry or verified receipt. {}",
                     record.id(),
                     record.link_retry_guidance(sim.live())
                 )
-            })?;
+            };
+            let owner = ledger
+                .confirmed_owner(self, sim, data)
+                .with_context(reason)?;
+            // The queued fields may be older than the event, and nothing has
+            // compared them (issue #52).
+            ensure!(!sim.live(), reason());
             ensure!(
                 data["nextRetryAt"].is_null()
                     || data["nextRetryAt"]
                         .as_str()
                         .and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok())
                         .is_some_and(|t| t <= Utc::now()),
-                "confirmed update is not due or has an invalid retry time. {}",
-                record.remedy(sim, || "Check nextRetryAt and run google drain when due"
-                    .into())
+                "confirmed update is not due or has an invalid retry time. Check nextRetryAt and run google drain when due"
             );
             return Ok(Replay::LinkedPatch(owner));
         }
