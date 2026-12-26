@@ -10,8 +10,9 @@ use tempfile::NamedTempFile;
 pub struct Workspace {
     pub(crate) root: PathBuf,
     /// Note text a preview reads in place of the file, because replay would
-    /// write it first. Always empty outside a preview.
-    pub(crate) projected: BTreeMap<String, String>,
+    /// write it first. The key is the note's `identity`, not the path a record
+    /// names it by. Always empty outside a preview.
+    projected: BTreeMap<PathBuf, String>,
     /// A preview runs the code that writes, and nothing it saves reaches disk.
     pub(crate) preview: bool,
 }
@@ -62,6 +63,27 @@ impl Workspace {
         }
     }
 
+    /// One value for every path that names the same file, such as another case
+    /// on a case-insensitive volume.
+    pub(crate) fn identity(&self, path: &str) -> PathBuf {
+        self.checked(path)
+            .ok()
+            .and_then(|p| p.canonicalize().ok())
+            .unwrap_or_else(|| self.root.join(path))
+    }
+
+    /// What a preview would have written to this note before now.
+    pub(crate) fn projected(&self, path: &str) -> Option<&String> {
+        if self.projected.is_empty() {
+            return None;
+        }
+        self.projected.get(&self.identity(path))
+    }
+
+    pub(crate) fn nothing_projected(&self) -> bool {
+        self.projected.is_empty()
+    }
+
     /// Publish a note edit planned from `old`, or project it in a preview.
     pub(crate) fn write_note(
         &mut self,
@@ -71,7 +93,7 @@ impl Workspace {
         changed: &'static str,
     ) -> Result<()> {
         if self.preview {
-            self.projected.insert(path, new);
+            self.projected.insert(self.identity(&path), new);
             return Ok(());
         }
         let file = self.checked(&path)?;

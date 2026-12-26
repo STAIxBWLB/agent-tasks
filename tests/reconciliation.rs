@@ -153,17 +153,27 @@ fn viewed_drain(root: &Path, named: &[&str]) -> Value {
             assert_eq!(fs::read(file).unwrap(), before[file], "{id} is not named");
         }
     }
-    let tried = |id: &Value| {
+    let queued = |id: &Value| -> Value {
         let path = record_path(id.as_str().unwrap());
-        let queued: Value = serde_json::from_slice(&before[&root.join(&path)]).unwrap();
-        get(root, &path)["attempts"].as_u64() > queued["attempts"].as_u64()
+        serde_json::from_slice(&before[&root.join(path)]).unwrap()
+    };
+    let tried = |id: &Value| {
+        let after = get(root, &record_path(id.as_str().unwrap()));
+        after["attempts"].as_u64() > queued(id)["attempts"].as_u64()
     };
     let has = |list: &str, id: &Value| report[list].as_array().unwrap().contains(id);
     let rows = view["records"].as_array().unwrap();
     let sends: Vec<_> = rows.iter().filter(|r| r["outcome"] == "send").collect();
     // The view takes every call as successful. A call that failed can change
-    // what happens to later records of its kind, and to nothing else.
-    let kind = |r: &Value| r["op"].as_str().unwrap().starts_with("calendar");
+    // what happens to a later insert of its kind and to a later record for the
+    // same note or item, and to nothing else.
+    let changes = |failed: &Value, later: &Value| {
+        let (a, b) = (queued(&failed["id"]), queued(&later["id"]));
+        let kind = |r: &Value| r["op"].as_str().unwrap().starts_with("calendar");
+        let insert = b["googleTaskId"] == "" && b["op"].as_str().unwrap().ends_with("psert");
+        kind(&a) == kind(&b)
+            && (insert || ["taskPath", "googleTaskId"].iter().any(|k| a[k] == b[k]))
+    };
     let failed = |r: &Value| r["outcome"] == "send" && !has("synced", &r["id"]) && tried(&r["id"]);
     if rows.iter().any(failed) {
         assert!(made > 0 && made <= sends.len(), "{view} {report}");
@@ -174,10 +184,10 @@ fn viewed_drain(root: &Path, named: &[&str]) -> Value {
     for (at, row) in rows.iter().enumerate() {
         let id = &row["id"];
         assert!(listed.insert(id.as_str().unwrap()), "{id} is listed twice");
-        if ["send", "hold"].iter().any(|o| row["outcome"] == *o)
-            && rows[..=at]
-                .iter()
-                .any(|r| failed(r) && kind(r) == kind(row))
+        let own = failed(row);
+        if !own
+            && ["send", "hold"].iter().any(|o| row["outcome"] == *o)
+            && rows[..at].iter().any(|r| failed(r) && changes(r, row))
         {
             continue;
         }
@@ -187,6 +197,14 @@ fn viewed_drain(root: &Path, named: &[&str]) -> Value {
                 c[calls..].iter().filter(|c| c["record"] == *id).count()
             });
             assert_eq!(called, usize::from(row["outcome"] == "send"), "{row}");
+        }
+        if own {
+            let held = report["held"][id.as_str().unwrap()].is_string();
+            assert!(
+                has("failed", id) != held && !has("discarded", id),
+                "{row} {report}"
+            );
+            continue;
         }
         let outcome = match row["outcome"].as_str().unwrap() {
             // Held after its call, because the note cannot take the result.
@@ -1209,6 +1227,38 @@ fn the_view_with_names_shows_what_that_drain_does() {
     assert_eq!(get(root, &record_path("a"))["status"], "ready");
 }
 
+// Two paths can name one note where the volume ignores case. The view follows
+// the note, as the drain does.
+#[test]
+fn the_view_follows_a_note_named_in_another_case() {
+    for calendar in [false, true] {
+        let tmp = fixture(&parse(INITIAL));
+        let root = tmp.path();
+        let note = |id: &str| task_upsert(id)["taskPath"].as_str().unwrap().to_owned();
+        let other = note("a").replace("focus", "Focus");
+        assert_ne!(other, note("a"));
+        if !root.join(&other).exists() {
+            return;
+        }
+        for (key, id, path) in [("a", "accepted", note("a")), ("b", "stale", other)] {
+            let mut record = if calendar {
+                insert_record(true, key, &path)
+            } else {
+                task_upsert(id)
+            };
+            record["id"] = json!(key);
+            record["taskPath"] = json!(path);
+            save(root, &record_path(key), &record);
+        }
+        let report = viewed_drain(root, &[]);
+        assert!(report["held"]["b"].is_string(), "{report}");
+        assert_eq!(
+            report["synced"].as_array().unwrap().len(),
+            usize::from(!calendar)
+        );
+    }
+}
+
 // A receipt left out of the drain settles later. A newer call for the same
 // item would then be followed by the older link.
 #[test]
@@ -1295,6 +1345,31 @@ fn an_unnamed_receipt_holds_the_same_task_id_only_in_its_own_list() {
         assert_eq!(report["held"]["b"].is_string(), waits, "{list} {report}");
         assert_eq!(report["synced"] == json!(["b"]), !waits, "{list} {report}");
     }
+}
+
+// An insert is queued without an ID, so only its receipt names the item.
+#[test]
+fn an_unnamed_receipt_holds_an_insert_of_the_same_item_at_another_path() {
+    let tmp = pair();
+    let root = tmp.path();
+    save(root, &record_path("z"), &insert_record(false, "z", ONE));
+    assert_eq!(ok(root, DRAIN)["synced"], json!(["z"]));
+    let item = get(root, &record_path("z"))["googleTaskId"].clone();
+    let mut insert = insert_record(false, "z", ONE);
+    insert["status"] = json!("syncing");
+    save(root, &record_path("z"), &insert);
+    // The receipt of a deletion of that item, from before the note moved.
+    let mut delete = task_delete("a", item.as_str().unwrap());
+    delete["taskPath"] = json!(TWO);
+    delete["googleTaskListId"] = insert["googleTaskListId"].clone();
+    save(root, &record_path("a"), &delete);
+    let mut state = get(root, STATE);
+    state["receipts"]["a"] = state["receipts"]["z"].clone();
+    save(root, STATE, &state);
+
+    let report = viewed_drain(root, &[&name_of(root, "z")]);
+    let why = report["held"]["z"].as_str().unwrap();
+    assert!(why.contains("record a has a receipt"), "{report}");
 }
 
 #[test]
@@ -5268,6 +5343,83 @@ mod gws_recovery {
                     assert_eq!(stub.calls().len(), calls, "{at}");
                 }
             }
+        }
+    }
+
+    // Waiting for an older receipt does not answer whether this record's own
+    // call landed, so the hold says how to settle that as well.
+    #[test]
+    fn a_wait_for_a_receipt_still_says_how_to_recover_the_record() {
+        for marker in [MARKERS[0], "a value from another version"] {
+            let stub = Stub::new();
+            let (tmp, first) = pending("task patch", &stub);
+            let root = tmp.path();
+            ok(root, DRAIN);
+            let mut record = get(root, &record_path(&first));
+            record["status"] = json!("syncing");
+            save(root, &record_path(&first), &record);
+            record["id"] = json!("second");
+            record["payload"]["title"] = json!("Newer");
+            record["status"] = json!("retryNeeded");
+            record["lastError"] = json!(marker);
+            save(root, &record_path("second"), &record);
+            let sent = stub.calls().len();
+
+            let report = viewed_drain(root, &[&name_of(root, "second")]);
+            let why = report["held"]["second"].as_str().unwrap();
+            assert!(why.contains("has a receipt"), "{why}");
+            if marker == MARKERS[0] {
+                let step = format!(
+                    "google confirm --intent {} --remote-id=\"$REMOTE_ID\" -- second",
+                    name_of(root, "second").split_once('=').unwrap().1
+                );
+                assert!(why.contains(&step), "{why}");
+                shell(root, &format!("atask --workspace . {step}"), ODD).unwrap();
+            } else {
+                assert!(why.contains("Verify nothing was applied"), "{why}");
+                assert!(why.contains("clear lastError and run google retry second"));
+                record.as_object_mut().unwrap().remove("lastError");
+                save(root, &record_path("second"), &record);
+                paste(root, "google retry second", marker);
+            }
+            let report = viewed_drain(root, &[]);
+            assert_eq!(report["synced"], json!([first, "second"]), "{report}");
+            let calls = sent + usize::from(marker != MARKERS[0]);
+            assert_eq!(stub.calls().len(), calls, "{marker}");
+        }
+    }
+
+    #[test]
+    fn the_calendar_preview_holds_what_waits_for_an_older_receipt() {
+        let stub = Stub::new();
+        let (tmp, id) = pending("calendar patch", &stub);
+        let root = tmp.path();
+        let mut record = get(root, &record_path(&id));
+        fs::remove_file(root.join(record_path(&id))).unwrap();
+        for id in ["first", "second"] {
+            record["id"] = json!(id);
+            save(root, &record_path(id), &record);
+            fs::write(stub.dir.path().join("say"), json!({"id":ODD}).to_string()).unwrap();
+            stub.mode("say");
+            assert_eq!(ok(root, DRAIN)["synced"], json!([id]));
+        }
+        for id in ["first", "second"] {
+            let mut record = get(root, &record_path(id));
+            record["status"] = json!("syncing");
+            if id == "first" {
+                record["calendar"]["summary"] = json!("Changed after the call");
+            }
+            save(root, &record_path(id), &record);
+        }
+        // Neither a receipt nor a call may go ahead of the one that is held.
+        record["id"] = json!("third");
+        save(root, &record_path("third"), &record);
+        let plan = ok(root, PREVIEW);
+        let report = viewed_drain(root, &[]);
+        assert_eq!(plan["held"], report["held"]);
+        for id in ["second", "third"] {
+            let why = report["held"][id].as_str().unwrap();
+            assert!(why.contains("record first has a receipt"), "{report}");
         }
     }
 

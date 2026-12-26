@@ -484,40 +484,70 @@ fn chosen(records: &[Record], named: &[String]) -> Result<BTreeSet<String>> {
 // A receipt that a named drain leaves unsettled, because it is not named or is
 // held. Settling it later writes its link and ledger entry again, so no other
 // call for its item, and no settlement that comes after it, may overtake it.
-struct Unsettled {
+pub(crate) struct Unsettled {
     id: String,
     calendar: bool,
-    path: Value,
+    path: PathBuf,
     list: Value,
-    items: [Option<String>; 2],
+    items: Vec<String>,
 }
 
 impl Unsettled {
-    fn new(sim: &Simulation, record: &Record) -> Option<Self> {
+    pub(crate) fn new(ws: &Workspace, sim: &Simulation, record: &Record) -> Option<Self> {
+        sim.has_receipt(record.id())
+            .then(|| Self::of(ws, sim, record))
+    }
+
+    // The note and the items a record is for. A receipt can name an item that
+    // the record does not, because an insert is queued without an ID.
+    fn of(ws: &Workspace, sim: &Simulation, record: &Record) -> Self {
         let r = &record.data;
-        sim.has_receipt(record.id()).then(|| Self {
+        let saved = r["googleTaskId"].as_str().map(str::to_owned);
+        Self {
             id: record.id().to_owned(),
             calendar: record.calendar(),
-            path: r["taskPath"].clone(),
+            path: ws.identity(r["taskPath"].as_str().unwrap()),
             list: r["googleTaskListId"].clone(),
-            items: [
-                r["googleTaskId"].as_str().map(str::to_owned),
-                sim.receipt(r).ok().flatten(),
-            ],
-        })
+            items: (saved.into_iter().chain(sim.receipt(r).ok().flatten()))
+                .filter(|id| !id.is_empty())
+                .collect(),
+        }
     }
 
     // A task ID names one task only within its list.
-    fn shares(&self, record: &Record) -> bool {
-        let r = &record.data;
-        let one_list = self.calendar
-            || !distinct_task_lists(self.list.as_str(), r["googleTaskListId"].as_str());
-        self.calendar == record.calendar()
-            && (self.path.is_string() && self.path == r["taskPath"]
-                || one_list
-                    && r["googleTaskId"].as_str().is_some_and(|id| {
-                        !id.is_empty() && self.items.iter().flatten().any(|i| i == id)
-                    }))
+    fn shares(&self, other: &Self) -> bool {
+        let one_list =
+            self.calendar || !distinct_task_lists(self.list.as_str(), other.list.as_str());
+        self.calendar == other.calendar
+            && (self.path == other.path
+                || one_list && self.items.iter().any(|id| other.items.contains(id)))
+    }
+
+    /// Why a record has to wait for one of these receipts, if it does.
+    /// Receipts settle in the order of their IDs, and calls come after them.
+    pub(crate) fn blocks(
+        unsettled: &[Self],
+        ws: &Workspace,
+        sim: &Simulation,
+        ledger: &Ledger,
+        record: &Record,
+    ) -> Option<String> {
+        if unsettled.is_empty() {
+            return None;
+        }
+        let settles = sim.has_receipt(record.id());
+        let this = Self::of(ws, sim, record);
+        let first = unsettled
+            .iter()
+            .find(|u| (!settles || u.id < this.id) && u.shares(&this))?;
+        // Settling the other one does not settle this one's own outcome.
+        let own = record
+            .uncertain()
+            .then(|| record.check_replay(sim, ledger, false));
+        Some(match own {
+            Some(Err(own)) => format!("{}. Also: {own:#}", first.reason()),
+            _ => first.reason(),
+        })
     }
 
     fn reason(&self) -> String {
@@ -656,22 +686,17 @@ impl Holds {
             {
                 holds.block_kind(record, &reason);
             }
-            if record.new_insert() {
-                let file = ws.fixture_note(path);
-                let identity = file
-                    .ok()
-                    .and_then(|p| p.canonicalize().ok())
-                    .unwrap_or_else(|| ws.root.join(path));
-                if let Some(first) = inserts.insert((record.calendar(), identity), id) {
-                    let why = format!(
-                        "duplicate inserts {first} and {id} for {path:?}. Reconcile the duplicate records before replay"
-                    );
-                    for key in [first, id] {
-                        holds
-                            .reasons
-                            .entry(key.into())
-                            .or_insert_with(|| why.clone());
-                    }
+            if record.new_insert()
+                && let Some(first) = inserts.insert((record.calendar(), ws.identity(path)), id)
+            {
+                let why = format!(
+                    "duplicate inserts {first} and {id} for {path:?}. Reconcile the duplicate records before replay"
+                );
+                for key in [first, id] {
+                    holds
+                        .reasons
+                        .entry(key.into())
+                        .or_insert_with(|| why.clone());
                 }
             }
         }
@@ -777,7 +802,7 @@ impl Workspace {
 
     fn task_note(&self, path: &str) -> Result<Document> {
         let file = self.fixture_note(path)?;
-        let raw = match self.projected.get(path) {
+        let raw = match self.projected(path) {
             Some(text) => text.clone(),
             None => fs::read_to_string(file).with_context(|| {
                 format!(
@@ -1292,13 +1317,13 @@ impl Workspace {
         let mut unsettled: Vec<_> = records
             .iter()
             .filter(|r| r.data["status"] != "synced" && !chosen.contains(r.id()))
-            .filter_map(|r| Unsettled::new(&sim, r))
+            .filter_map(|r| Unsettled::new(self, &sim, r))
             .collect();
         // The fixture's drain without names keeps going past a receipt it has
         // to hold. A live drain always has names, and so does its view.
-        let left = |sim: &Simulation, record: &Record| {
+        let left = |ws: &Self, sim: &Simulation, record: &Record| {
             (sim.live() || !named.is_empty())
-                .then(|| Unsettled::new(sim, record))
+                .then(|| Unsettled::new(ws, sim, record))
                 .flatten()
         };
         let mut report = DrainReport::default();
@@ -1321,13 +1346,9 @@ impl Workspace {
                     report.held.insert(id, reason.to_owned());
                     continue;
                 }
-                // Receipts settle in the order of their IDs, named or not.
-                if let Some(first) = unsettled
-                    .iter()
-                    .find(|u| (!settle_only || u.id < id) && u.shares(record))
-                {
-                    report.held.insert(id, first.reason());
-                    unsettled.extend(left(&sim, record));
+                if let Some(reason) = Unsettled::blocks(&unsettled, self, &sim, &ledger, record) {
+                    report.held.insert(id, reason);
+                    unsettled.extend(left(self, &sim, record));
                     continue;
                 }
                 let (receipt, targets) = match self.preflight(&sim, &ledger, record) {
@@ -1350,7 +1371,7 @@ impl Workspace {
                     Ok(Replay::Apply { receipt, targets }) => (receipt, targets),
                     Err(error) => {
                         report.held.insert(id, format!("{error:#}"));
-                        unsettled.extend(left(&sim, record));
+                        unsettled.extend(left(self, &sim, record));
                         continue;
                     }
                 };
@@ -1470,7 +1491,7 @@ impl Workspace {
                             holds.block_kind(record, &reason);
                         }
                         report.held.insert(id, reason);
-                        unsettled.extend(left(&sim, record));
+                        unsettled.extend(left(self, &sim, record));
                         continue;
                     }
                     record.data["googleTaskId"] = json!(remote_id);

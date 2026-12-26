@@ -30,3 +30,4 @@ This project runs agent-hub: other coding agents and the hub console user reach 
 ## Outbox recovery
 
 - When changing replay holds, test the suggested commands in `tests/reconciliation.rs` for a known outcome marker and for an unrecognized `lastError` when nothing was sent. An unsent write has no receipt to restore.
+- Test every drain hold with `viewed_drain`: view, preview and drain agree by note file, receipt result and order.

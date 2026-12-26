@@ -1,7 +1,7 @@
 //! Plan from a complete synthetic note scan. Only simulation enqueues work.
 use crate::{
     Workspace,
-    outbox::{Holds, Record, Replay, settlement_failed},
+    outbox::{Holds, Record, Replay, Unsettled, settlement_failed},
     simulation::Simulation,
     storage::atomic,
     text,
@@ -597,7 +597,7 @@ fn read_replay_note(ws: &Workspace, path: &str) -> Result<Document> {
 }
 
 fn calendar_note(ws: &Workspace, path: &str, next_step: &str) -> Result<Document> {
-    let raw = match ws.projected.get(path) {
+    let raw = match ws.projected(path) {
         Some(text) => text.clone(),
         None => fs::read_to_string(ws.checked(path)?).with_context(|| {
             format!("incomplete calendar scan. Check permissions and encoding of {path:?}")
@@ -691,7 +691,7 @@ type Links = BTreeMap<String, Vec<String>>;
 
 // The event a note names, even if its other calendar fields are invalid.
 fn readable_link(ws: &Workspace, path: &str) -> Option<String> {
-    let raw = match ws.projected.get(path) {
+    let raw = match ws.projected(path) {
         Some(text) => text.clone(),
         None => fs::read_to_string(ws.checked(path).ok()?).ok()?,
     };
@@ -778,9 +778,16 @@ fn plan_sync(
     let mut view = ws.replay(true);
     let mut settled = BTreeSet::new();
     let mut failed = BTreeMap::new();
+    // Only a live drain keeps to the order of its receipts.
+    let mut unsettled = Vec::new();
     for record in &pending {
         let id = record.id();
         if !sim.has_receipt(id) {
+            continue;
+        }
+        if let Some(reason) = Unsettled::blocks(&unsettled, &view, sim, &after, record) {
+            failed.insert(id.to_owned(), reason);
+            unsettled.extend(Unsettled::new(&view, sim, record));
             continue;
         }
         match project_receipt(&mut view, sim, &mut after, record) {
@@ -789,12 +796,22 @@ fn plan_sync(
             }
             Err(error) => {
                 failed.insert(id.to_owned(), format!("{error:#}"));
+                if sim.live() {
+                    unsettled.extend(Unsettled::new(&view, sim, record));
+                }
             }
         }
     }
     let left = records.iter().filter(|r| !settled.contains(r.id()));
     let mut holds = Holds::inspect(&view, sim, &after, left);
     holds.reasons.extend(failed);
+    for record in pending.iter().filter(|r| !sim.has_receipt(r.id())) {
+        if holds.reason(record).is_none()
+            && let Some(reason) = Unsettled::blocks(&unsettled, &view, sim, &after, record)
+        {
+            holds.reasons.insert(record.id().into(), reason);
+        }
+    }
     // New work still waits for every unfinished insert, settled or not.
     let insert_waits = Holds::inspect(ws, sim, ledger, records)
         .calendar_insert
@@ -1039,7 +1056,7 @@ fn plan_sync(
         }
         let r = &record.data;
         // Reread the notes if the scan missed a link or a receipt changes one.
-        let links = (unreadable.is_none() && view.projected.is_empty()).then_some(&links);
+        let links = (unreadable.is_none() && view.nothing_projected()).then_some(&links);
         let checked = after
             .authorize(sim, r, None)
             .and_then(|()| after.validate_note(&view, sim, r, None, links));
