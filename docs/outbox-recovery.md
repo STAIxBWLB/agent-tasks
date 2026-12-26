@@ -172,17 +172,25 @@ also sends every other record that is due. Before you open the app:
    yet" in [live-run.md](live-run.md) also covers `--settle-only`.
 2. Check every record listed as `send` or with this reason against its note.
    The app sends a completion that is already acknowledged also when the task
-   was reopened since. If a change is no longer wanted, keep the app closed and
-   leave the record held.
+   was reopened since. If a change is no longer wanted, or two of these records
+   without a `googleTaskId` name the same note (the app would create the item
+   twice), keep the app closed and leave the record held.
+3. Look for a `complete` or `reopen` among the same records, unrelated ones
+   included. The app sends those as a full update (PUT) that carries only the
+   status, and Google can then clear the title, notes and due date of the task.
+   atask would use PATCH, so the view does not show this. If there is one, keep
+   the app closed and leave the record held until the person decides.
 
 Then open the app and choose Today > Sync status > Apply web changes. The app
 shows that button only while an action or a Top change from the web waits to be
 applied. It is missing when the app has already taken over the action but could
 not send the record, for example because it could not start gws. **Refresh all**
 in the same place then sends it, but first puts every failed or blocked record
-back to `ready` and sends those too. Use it only if all of this holds:
+back to `ready` and sends those too. If one of them is a create of unknown
+outcome without an ID, the app refuses and sends nothing at all. Use it only if
+all of this holds:
 
-- Nothing has changed since you did steps 1 and 2.
+- Nothing has changed since you did steps 1 to 3.
 - The record is `ready`. Refresh all leaves a `prepared` one alone.
 - `google status` shows no record as `retryNeeded` or `authBlocked`.
 
@@ -191,9 +199,11 @@ not `synced` afterwards.
 
 **If the reason says to keep the app closed**, a call may already have been
 made, for example by atask 0.2.0, which does not hold these records, or the app
-cannot read the record. No command settles such a record, and there is no safe
-procedure by hand yet (issue #49). Quit the app, pause every scheduled sync, and leave the record, its note and
-its receipt as they are until the person decides what to do. Do not set the
+cannot finish the record: it cannot read it, or its `op` is not one that the
+app takes from the web (`upsert` and `complete`). No command settles such a
+record, and there is no safe procedure by hand yet (issue #49). Quit the app,
+pause every scheduled sync, and leave the record, its note and its receipt as
+they are until the person decides what to do. Do not set the
 record to `synced`, and do not clear its error, its `attempts` or its times to
 make it look never tried. Either can let atask or the app send a change that is
 outdated or was already applied. If the record has a receipt, the records that

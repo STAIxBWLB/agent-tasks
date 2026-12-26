@@ -82,17 +82,20 @@ impl Record {
         if !self.web_action() || self.data["status"] == "synced" {
             return None;
         }
-        // The app only takes up a record that it can read and can tell was never
-        // tried (Maru `unsent_web_record`).
+        // The app only finishes a task upsert or completion that it can read and
+        // can tell was never tried (Maru `describes` and `unsent_web_record`).
         let r = &self.data;
         let optional = |v: &Value| v.is_null() || v.is_string();
         let payload = &r["payload"];
         let readable = optional(&r["googleTaskListId"])
-            && (r["op"] != "upsert"
+            && r["calendarId"].is_null()
+            && r["calendar"].is_null()
+            && (r["op"] == "complete" && payload.is_null()
                 || payload["title"].is_string()
                     && payload["notes"].is_string()
                     && optional(&payload["due"]));
         let untried = readable
+            && (r["op"] == "upsert" || r["op"] == "complete")
             && (r["status"] == "ready" || r["status"] == "prepared")
             && self.preparation_conflicts(sim).is_empty()
             && r["webActionId"].is_string()
@@ -103,7 +106,7 @@ impl Record {
         let next = if sim.receipt(r).is_err() {
             "It no longer matches its receipt, so what its call changed is unknown and other records may wait for it. Keep the app closed and leave the record held. See \"Records of web actions\" in docs/outbox-recovery.md"
         } else if !untried {
-            "Nothing proves that it was never tried, so its call may already have been applied, and the app could send it again. Keep the app closed and leave the record held. See \"Records of web actions\" in docs/outbox-recovery.md"
+            "Its call may already have been applied, so the app could send it again, or the app cannot finish a record of this form. Keep the app closed and leave the record held. See \"Records of web actions\" in docs/outbox-recovery.md"
         } else {
             "The app sends other waiting records too, also ones that atask holds. Follow \"Records of web actions\" in docs/outbox-recovery.md before you open it, then use Today > Sync status > Apply web changes"
         };

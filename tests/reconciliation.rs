@@ -7603,7 +7603,11 @@ fn a_web_record_is_left_to_the_desktop_in_every_state() {
         let bytes = fs::read(root.join(&file)).unwrap();
         let rows = ok(root, STATUS);
         let row = |id: &str| rows.as_array().unwrap().iter().find(|r| r["id"] == id);
-        assert_eq!(row("plain").unwrap()["webHold"], Value::Null, "{at}");
+        assert_eq!(
+            row("plain").unwrap().get("webHold"),
+            Some(&Value::Null),
+            "{at}"
+        );
         assert_eq!(row("web").unwrap()["status"], record["status"], "{at}");
         let listed = row("web").unwrap()["webHold"].clone();
         let name = name_of(root, "web");
@@ -7662,25 +7666,53 @@ fn only_a_web_action_id_holds_a_record() {
     }
 }
 
+#[test]
+fn a_synced_web_record_is_history() {
+    let tmp = pair();
+    let root = tmp.path();
+    let mut record = web(task_upsert("x"));
+    record["id"] = json!("a");
+    record["status"] = json!("synced");
+    save(root, &record_path("a"), &record);
+    let before = snapshot(root);
+    assert_eq!(ok(root, STATUS)[0].get("webHold"), Some(&Value::Null));
+    assert_eq!(ok(root, VIEW)["records"][0]["outcome"], "none");
+    ok(root, DRAIN);
+    assert_eq!(snapshot(root), before);
+}
+
 // The app skips a record that it cannot read, so it would never finish it.
 #[test]
 fn a_web_record_the_app_cannot_read_names_no_app() {
-    for (at, value, next) in [
-        ("/payload/due", json!("2026-01-01"), APP),
-        ("/payload/due", json!(1), STAY),
-        ("/payload/notes", Value::Null, STAY),
-        ("/payload/title", json!(1), STAY),
-        ("/googleTaskListId", json!(1), STAY),
+    let payload = |due: Value| json!({"title":"T","notes":"","due":due});
+    let calendar = insert_record(true, "a", ONE)["calendar"].clone();
+    for (op, at, value, next) in [
+        ("upsert", "payload", payload(json!("2026-01-01")), APP),
+        ("upsert", "payload", payload(json!(1)), STAY),
+        ("upsert", "payload", json!({"title":"T"}), STAY),
+        ("upsert", "payload", Value::Null, STAY),
+        ("upsert", "payload", json!({"title":1,"notes":""}), STAY),
+        ("upsert", "googleTaskListId", json!(1), STAY),
+        ("upsert", "calendarId", json!(1), STAY),
+        ("upsert", "calendar", calendar, STAY),
+        ("complete", "payload", payload(Value::Null), APP),
+        ("complete", "payload", Value::Null, APP),
+        ("complete", "payload", json!({"title":"T"}), STAY),
+        // It reads this one, but has no web action of this kind.
+        ("reopen", "payload", payload(Value::Null), STAY),
     ] {
         let tmp = pair();
         let root = tmp.path();
         let mut record = web(insert_record(false, "a", ONE));
-        record["payload"]["due"] = Value::Null;
-        *record.pointer_mut(at).unwrap() = value.clone();
+        record["op"] = json!(op);
+        if op != "upsert" {
+            record["googleTaskId"] = json!("x");
+        }
+        record[at] = value.clone();
         save(root, &record_path("a"), &record);
         let report = viewed_drain(root, &[]);
         let why = report["held"]["a"].as_str().unwrap();
-        assert!(why.contains(next), "{at} {value}: {why}");
+        assert!(why.contains(next), "{op} {at} {value}: {why}");
         assert_eq!(call_count(root), 0);
     }
 }
@@ -7788,7 +7820,7 @@ fn a_web_record_with_a_receipt_stays_held() {
 
 // A second insert for one note is held for both. The web one keeps its reason.
 #[test]
-fn a_web_insert_beside_another_one_names_the_app() {
+fn a_web_insert_beside_another_one_keeps_its_reason() {
     for calendar in [true, false] {
         let tmp = pair();
         let root = tmp.path();
@@ -7801,7 +7833,8 @@ fn a_web_insert_beside_another_one_names_the_app() {
         }
         let before = snapshot(root);
         let report = ok(root, DRAIN);
-        assert!(report["held"]["b"].as_str().unwrap().contains(APP));
+        let next = if calendar { STAY } else { APP };
+        assert!(report["held"]["b"].as_str().unwrap().contains(next));
         for id in ["a", "c"] {
             assert!(report["held"][id].is_string(), "{report}");
         }
@@ -7829,7 +7862,7 @@ fn calendar_commands_leave_a_web_record_alone() {
         assert_eq!(ok(root, args)["superseded"], json!([]), "{args:?}");
         assert_eq!(get(root, &record_path(id)), deletion);
     }
-    assert!(ok(root, DRAIN)["held"][id].as_str().unwrap().contains(APP));
+    assert!(ok(root, DRAIN)["held"][id].as_str().unwrap().contains(STAY));
 
     let tmp = fixture(&json!({"notes":{(ONE):TIMED}}));
     let root = tmp.path();

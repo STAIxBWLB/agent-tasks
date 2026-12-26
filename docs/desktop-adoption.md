@@ -187,7 +187,10 @@ on one row and Refresh all in Today > Sync status each end with a drain of
 every due row, and so does the desktop's calendar sync
 (`src/components/today/TodaySyncStatus.tsx:189,229,255`,
 `calendar_sync.rs:621`). Only rows of an unacknowledged web action are left
-out. Refresh all also puts every failed or blocked row back to `ready` first.
+out. Refresh all also puts every failed or blocked row back to `ready` first,
+or refuses and sends nothing if one of them is a create of unknown outcome
+without an ID. A completion or reopening goes out as a PUT with only the status,
+which can clear the title, notes and due date of the task in Google.
 Before you use one of them, follow the checks under "Records of web actions" in
 [outbox-recovery.md](outbox-recovery.md).
 
