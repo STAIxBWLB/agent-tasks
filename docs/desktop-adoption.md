@@ -149,15 +149,15 @@ does not restate it.
 ### Draining with atask
 
 On the offline fixture `atask google drain` sends every row in
-`.maru/today/outbox/` that it finds eligible. With `provider: gws` it only
-settles the rows named on the command line and holds each row that needs a
-call (issue #52). `atask google drain --dry-run` lists what each row would do.
-With `--settle-only` it sends nothing on the fixture either. The block, the
+`.maru/today/outbox/` that it finds eligible. With `provider: gws` it takes
+only the rows named on the command line and holds each one that needs a call
+and has no current `sendApproval`, which the app never writes (issue #52). `atask google drain --dry-run` lists what each row would do.
+With `--settle-only` it sends nothing on the fixture either. The approval, the
 names, the view, `--settle-only` and the rule for web actions below came
 after v0.2.0. In v0.2.0, the version this guide pins, `atask google drain`
 takes no arguments and with `provider: gws` it sends every eligible row. Do
-not run it there: the steps in `docs/live-run.md` need the names and allow only
-drains with `--settle-only`. A drain can exit with status 0 while leaving rows unsent. The command prints its
+not run it there: the steps in `docs/live-run.md` need the names and the
+approval. A drain can exit with status 0 while leaving rows unsent. The command prints its
 report as JSON: `synced`, `failed` and `discarded` are lists of record IDs,
 and `held` is an object that maps each held record ID to its reason
 (`outbox.rs:280-285`, crates/cli `main.rs:185`). Read all four before

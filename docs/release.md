@@ -34,16 +34,29 @@ Expect four `OK` lines. If a check fails, discard that download and check
 the run and version before using the files.
 
 The tests send through a switch that a release build must not contain
-([live-run.md](live-run.md)). Look for its name in each binary.
+([live-run.md](live-run.md)). Look for its name in the binary of each of the
+four archives:
 
 ```sh
-for archive in dist/*.tar.gz; do
-  echo "$(tar -xOzf "$archive" atask | grep -ac ATASK_TEST_LIVE_SEND) $archive"
-done
+check_switch() (
+  file="$(mktemp)" || exit 1
+  trap 'rm -f "$file"' EXIT
+  for archive in "$@"; do
+    tar -xOzf "$archive" atask > "$file" && [ -s "$file" ] ||
+      { echo "cannot read atask in $archive"; exit 1; }
+    found=0
+    grep -aq ATASK_TEST_LIVE_SEND "$file" || found=$?
+    [ "$found" -eq 1 ] ||
+      { echo "the test switch may be in $archive"; exit 1; }
+  done
+  [ "$#" -eq 4 ] || { echo "expected 4 archives, not $#"; exit 1; }
+  echo "no test switch in $# archives"
+)
+check_switch dist/*.tar.gz
 ```
 
-Expect four lines that start with `0` and no error from `tar`, which would
-also end in a `0`. Do not tag a commit whose build shows another number.
+Go on only if the last line says `no test switch in 4 archives`. Do not tag a
+commit whose build fails this check.
 
 ## Linux container rehearsal
 
@@ -217,6 +230,5 @@ done
 ```
 
 Every attestation has to verify. The tag run builds the archives again, so
-repeat the search for the test switch from the rehearsal with
-`published/*.tar.gz` in place of `dist/*.tar.gz`. It has to print the same
-four zeros.
+repeat the check for the test switch from the rehearsal, with the same
+function: `check_switch published/*.tar.gz`. It has to end with the same line.
