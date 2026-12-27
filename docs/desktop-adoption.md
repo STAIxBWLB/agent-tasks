@@ -107,12 +107,13 @@ above) in `atask_lock.rs:550-596`.
 
 ## Web receipts (AC3)
 
-**Keep a single desktop consumer per workspace.** Run the desktop's explicit
-local apply after sync, and let receipts wait while the desktop is closed.
-With `provider: gws` leave the apply step out: the same action also drains the
-outbox to Google (issue #50), which the rules in
-[live-run.md](live-run.md) do not allow (issue #52). Leave a pending receipt
-as it is and follow "Checking for unfinished web actions" there.
+**Keep a single desktop consumer per workspace.** Let receipts wait while the
+desktop is closed. **Do not run the desktop's apply action where it can reach
+Google.** The same action then sends every due row of the outbox (issue #50).
+The desktop takes gws from its own setting or from `PATH` and does not read
+the `provider` of atask, so this holds for every workspace, one without
+`provider: gws` included. No step here runs it. Leave a pending receipt as it
+is and see "Checking for unfinished web actions" in [live-run.md](live-run.md).
 The CLI must leave pending and applied receipts, retry markers, receipt
 intents and the applied ledger alone. atask 0.2.0 has no code that reads or
 writes `shared/web/` or `.maru/today/web-actions/`. A lock on one machine
@@ -148,15 +149,15 @@ does not restate it.
 ### Draining with atask
 
 On the offline fixture `atask google drain` sends every row in
-`.maru/today/outbox/` that it finds eligible. With `provider: gws` it sends
-only the rows named on the command line, and `atask google drain --dry-run`
-lists what each row would do. With `--settle-only` it sends nothing. The
+`.maru/today/outbox/` that it finds eligible. With `provider: gws` it only
+settles the rows named on the command line and holds each row that needs a
+call (issue #52). `atask google drain --dry-run` lists what each row would do.
+With `--settle-only` it sends nothing on the fixture either. The block, the
 names, the view, `--settle-only` and the rule for web actions below came
 after v0.2.0. In v0.2.0, the version this guide pins, `atask google drain`
 takes no arguments and with `provider: gws` it sends every eligible row. Do
-not run it there: the steps in `docs/live-run.md` need the names. For now they
-allow only drains with `--settle-only` and the one sending drain of the first
-live run (issue #52). A drain can exit with status 0 while leaving rows unsent. The command prints its
+not run it there: the steps in `docs/live-run.md` need the names and allow only
+drains with `--settle-only`. A drain can exit with status 0 while leaving rows unsent. The command prints its
 report as JSON: `synced`, `failed` and `discarded` are lists of record IDs,
 and `held` is an object that maps each held record ID to its reason
 (`outbox.rs:280-285`, crates/cli `main.rs:185`). Read all four before
@@ -194,8 +195,8 @@ out. Refresh all also puts every failed or blocked row back to `ready` first,
 or refuses and sends nothing if one of them is a create of unknown outcome
 without an ID. A completion or reopening goes out as a PUT with only the status,
 which can clear the title, notes and due date of the task in Google.
-Read the risks under "Records of web actions" in
-[outbox-recovery.md](outbox-recovery.md) before you use one of them.
+Use none of them where the desktop can reach Google. The risks are under
+"Records of web actions" in [outbox-recovery.md](outbox-recovery.md).
 
 ## Remaining work
 

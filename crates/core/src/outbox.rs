@@ -321,6 +321,18 @@ impl Record {
         }
     }
 
+    /// Every record that needs a call passes here, in a drain, in its view and
+    /// in calendar sync, after the reasons of the record itself. `google retry`
+    /// passes too, because the desktop app sends what it releases.
+    pub(crate) fn check_send(&self, sim: &Simulation) -> Result<()> {
+        ensure!(
+            sim.sends(),
+            "record {} needs a provider call, and atask makes none with provider: gws before issue #52, so it was not sent or changed. Leave the record, its notes and their links as they are",
+            self.id()
+        );
+        Ok(())
+    }
+
     fn not_yet(&self) -> String {
         format!(
             "Keep record {} held: docs/live-run.md does not allow sending it before issue #52",
@@ -600,7 +612,7 @@ const SETTLE_ONLY: &str = "this record needs a provider call and a drain with --
 // The records a drain may settle or send. No names means every record. A
 // record that changed since its name was shown stops the whole drain.
 fn chosen(records: &[Record], named: &[String]) -> Result<BTreeSet<String>> {
-    const VIEW: &str = "Nothing was sent or changed. Run google drain --dry-run again, with --settle-only if this drain had it, and pass the names it shows. Before a live drain that sends, also compare every record with the reviewed plan again: step 5 of \"The first live run\" in docs/live-run.md";
+    const VIEW: &str = "Nothing was sent or changed. Run google drain --dry-run again, with --settle-only if this drain had it, and pass the names it shows.";
     if named.is_empty() {
         return Ok(records.iter().map(|r| r.id().to_owned()).collect());
     }
@@ -1184,7 +1196,7 @@ impl Workspace {
         if !record.effect_unrecorded(&sim) || r["status"] == "prepared" {
             let next = match record.check_replay(&sim, &ledger, false) {
                 Err(reason) => format!("{reason:#}"),
-                Ok(_) => "Check its original note, then run google drain --dry-run, which shows what a drain does with every record. \"Choosing what a live drain sends\" in docs/live-run.md says which of them a drain may name".into(),
+                Ok(_) => "Check its original note, then run google drain --dry-run, which shows what a drain does with every record. \"Choosing what a live drain settles\" in docs/live-run.md says which of them a drain may name".into(),
             };
             bail!(
                 "record {id} is not held with an unrecorded provider outcome, so it cannot be confirmed. {next}"
@@ -1214,17 +1226,18 @@ impl Workspace {
             },
             "remote ID for {id} must be the ID of the item this record created, or exactly its saved googleTaskId"
         );
+        // Before any advice to move the note: nothing settles this one yet.
+        ensure!(
+            record.new_insert() || !record.calendar() || ledger.owns(saved),
+            "saved event ID on {id} has no ledger entry, so this change cannot be confirmed. {}",
+            record.not_yet()
+        );
         // A receipt settles these without the checks a new call gets, so they
         // are made here. One already on disk may still follow a moved note.
         if let Some(reason) = record.missing_calendar_note(self, &sim) {
             bail!("{reason}");
         }
         record.check_task_list()?;
-        ensure!(
-            record.new_insert() || !record.calendar() || ledger.owns(saved),
-            "saved event ID on {id} has no ledger entry, so this change cannot be confirmed. {}",
-            record.not_yet()
-        );
         // The same match a replay needs (validate_task), so a note that only
         // shares the ID never vouches for a transition.
         if matches!(r["op"].as_str(), Some("complete" | "reopen")) {
@@ -1276,6 +1289,7 @@ impl Workspace {
         } else if let Some(reason) = holds.reasons.get(id) {
             anyhow::bail!("{reason}");
         }
+        record.check_send(&sim)?;
         if record.calendar() {
             ledger.authorize(&sim, &record.data, None)?;
         }
@@ -1456,6 +1470,10 @@ impl Workspace {
             return Ok(Replay::LinkedPatch(owner));
         }
         let receipt = record.check_replay(sim, ledger, false)?;
+        // Dropping a preparation that never landed is not a call.
+        if receipt.is_none() && (data["status"] != "prepared" || self.prepared_landed(record)?) {
+            record.check_send(sim)?;
+        }
         self.fixture_note(note)?;
         if record.calendar() {
             ledger.authorize(sim, data, receipt.as_deref())?;
@@ -1507,7 +1525,7 @@ impl Workspace {
         let sim = Simulation::open(self, true)?;
         ensure!(
             !sim.live() || !named.is_empty(),
-            "with provider gws a drain takes only the records it is given, so nothing was sent or changed. Run `{atask} google drain --dry-run --settle-only`, check the outcome of every record, then pass the name it shows for each record to settle: `{atask} google drain --settle-only -- NAME...`. Until issue #52 is done, docs/live-run.md allows a drain that sends only in step 5 of \"The first live run\"{note}",
+            "with provider gws a drain takes only the records it is given, so nothing was sent or changed. Run `{atask} google drain --dry-run --settle-only`, check the outcome of every record, then pass the name it shows for each record to settle: `{atask} google drain --settle-only -- NAME...`. A record that needs a call stays held with or without --settle-only, because atask makes no call with provider: gws before issue #52{note}",
             atask = command(&self.root),
             note = command_note(&self.root)
         );

@@ -193,6 +193,15 @@ impl Simulation {
         matches!(self.backend, Backend::Gws(_))
     }
 
+    /// False with the real client: atask sends and publishes nothing there
+    /// before issue #52. Only the tests lift this, for their stub client. The
+    /// variable does nothing in a build without debug assertions, which every
+    /// release build is.
+    pub fn sends(&self) -> bool {
+        !self.live()
+            || (cfg!(debug_assertions) && std::env::var_os("ATASK_TEST_LIVE_SEND").is_some())
+    }
+
     pub fn bridge_input(&self) -> Result<&Value> {
         let Backend::Fixture { fixture, .. } = &self.backend else {
             anyhow::bail!(

@@ -413,32 +413,28 @@ fn all_day(doc: &Document, path: &str) -> Result<bool> {
         .is_some_and(|s| NaiveDate::parse_from_str(&s, "%Y-%m-%d").is_ok()))
 }
 
-// Live, a queued change could be sent once its links are repaired.
+// Live, a queued change is not sent before issue #52, whatever its notes say.
 const LINKS_STAY: &str = "Leave the notes and their links as they are and keep the queued change held: docs/live-run.md does not allow sending it before issue #52";
 
-// `queued`: a change of the event waits for a call. With gws that call is
-// banned until issue #52, and a deletion could only go out after it.
+// `queued`: a change of the event waits for a call. With gws nothing is sent
+// or published before issue #52, so no step here says that it would be.
 fn all_day_hold(id: &str, path: &str, live: bool, queued: bool) -> String {
     let what = if id.is_empty() {
         "an event is queued".to_owned()
     } else {
         format!("event {id} is synced")
     };
-    let delete = match (live, queued) {
-        (true, true) => {
-            " and keep the queued change held: docs/live-run.md does not allow sending it, or deleting the event instead, before issue #52"
-        }
+    let next = match (live, queued) {
+        (true, true) => LINKS_STAY,
         (true, false) => {
-            ". To delete the event instead, set status: cancelled and keep the note at this path. If calendar sync --dry-run then shows the delete of this event, it can be published and sent only with the whole plan, in \"The first live run\" of docs/live-run.md, which reviews and approves every action of the plan. After that run no other live change is allowed before issue #52"
+            "Restore a time in calendarStart. To delete the event instead, set status: cancelled and keep the note at this path. atask does not publish that delete with provider: gws before issue #52"
         }
-        (false, _) if id.is_empty() => "",
+        (false, _) if id.is_empty() => "Restore a time in calendarStart",
         (false, _) => {
-            ". To delete the event instead, set status: cancelled and keep the note at this path until google drain has sent any queued update, then run calendar sync --simulate and google drain"
+            "Restore a time in calendarStart. To delete the event instead, set status: cancelled and keep the note at this path until google drain has sent any queued update, then run calendar sync --simulate and google drain"
         }
     };
-    format!(
-        "{what}, but {path:?} is now an all-day note, which is not supported. Restore a time in calendarStart{delete}"
-    )
+    format!("{what}, but {path:?} is now an all-day note, which is not supported. {next}")
 }
 
 fn payload(doc: &Document, path: &str, sim: &Simulation) -> Result<Option<Value>> {
@@ -943,7 +939,10 @@ fn plan_sync(
                     .reasons
                     .insert(record.id().into(), format!("{error:#}"));
             }
-        } else if let Err(error) = record.check_replay(sim, &after, false) {
+        } else if let Err(error) = record
+            .check_replay(sim, &after, false)
+            .and_then(|_| record.check_send(sim))
+        {
             holds
                 .reasons
                 .entry(record.id().into())
@@ -1270,6 +1269,10 @@ impl Workspace {
             "a preview does not check a plan. Leave plan out to preview, or pass it with simulate to publish what you reviewed"
         );
         let sim = Simulation::open(self, simulate)?;
+        ensure!(
+            !simulate || sim.sends(),
+            "atask does not publish to the real calendar (provider: gws) before issue #52, so nothing was queued or changed. calendar sync --dry-run still shows the plan"
+        );
         let (_, dest) = sim.destination(requested)?;
         let mut ledger = Ledger::load(self)?;
         let records = self.records()?;
@@ -1281,7 +1284,7 @@ impl Workspace {
             // Settling a record can change the plan, so nothing may wait.
             if let Some(waiting) = records.iter().find(|r| r.data["status"] != "synced") {
                 bail!(
-                    "outbox record {} is still waiting, so nothing was queued. Run google drain --dry-run to see every waiting record, and follow step 1 of \"The first live run\" in docs/live-run.md, which says when to stop. Leave a record with a webActionId as it is. Once every record is listed as none, review a new calendar sync --dry-run",
+                    "outbox record {} is still waiting, so nothing was queued. Run google drain --dry-run to see every waiting record. Leave a record with a webActionId as it is. Once every record is listed as none, review a new calendar sync --dry-run",
                     waiting.id()
                 );
             }

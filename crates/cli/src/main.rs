@@ -97,6 +97,8 @@ enum Command {
 #[derive(Subcommand)]
 enum CalendarCommand {
     /// Preview (--dry-run) or enqueue (--simulate) calendar operations.
+    ///
+    /// With provider: gws only the preview works until issue #52 is done.
     Sync {
         #[arg(
             long,
@@ -104,10 +106,10 @@ enum CalendarCommand {
             conflicts_with = "simulate"
         )]
         dry_run: bool,
-        /// Enqueue; google drain sends it
+        /// Enqueue for google drain. Refused with provider: gws
         #[arg(long)]
         simulate: bool,
-        /// Fingerprint of the reviewed --dry-run plan. Needed with provider: gws
+        /// Publish only if the plan still has this --dry-run fingerprint
         #[arg(
             long,
             value_name = "FINGERPRINT",
@@ -130,7 +132,7 @@ enum CalendarCommand {
 enum GoogleCommand {
     /// List outbox records and their states.
     Status,
-    /// Settle receipts, then send due records.
+    /// Settle receipts, then send due records (gws: settle only).
     Drain {
         /// Drain only these names from --dry-run (gws needs them).
         #[arg(value_name = "ID=INTENT")]
@@ -142,7 +144,7 @@ enum GoogleCommand {
         #[arg(long)]
         settle_only: bool,
     },
-    /// Release one record for the next drain.
+    /// Release one record for the next drain (refused with gws).
     Retry { id: String },
     /// Record a gws effect found applied after an unknown outcome.
     Confirm {
