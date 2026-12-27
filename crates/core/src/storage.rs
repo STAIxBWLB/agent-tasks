@@ -80,10 +80,6 @@ impl Workspace {
         self.projected.get(&self.identity(path))
     }
 
-    pub(crate) fn nothing_projected(&self) -> bool {
-        self.projected.is_empty()
-    }
-
     /// Publish a note edit planned from `old`, or project it in a preview.
     pub(crate) fn write_note(
         &mut self,

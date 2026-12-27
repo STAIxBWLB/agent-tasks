@@ -193,6 +193,11 @@ impl Record {
             && !sim.has_receipt(self.id())
     }
 
+    // Neither a note nor an ID settles this one, so no text may ask for them.
+    fn unconfirmable(&self, sim: &Simulation, ledger: &Ledger) -> bool {
+        self.awaits_confirmation(sim) && ledger.unbound(&self.data)
+    }
+
     // A saved ID without a binding remains unfinished in every unsynced
     // state. Only an empty-ID insert needs evidence of an attempted call.
     fn unfinished_insert(&self, ws: &Workspace, sim: &Simulation, ledger: &Ledger) -> bool {
@@ -210,14 +215,24 @@ impl Record {
             || (r["op"] == "upsert" && !ws.task_linked(r["googleTaskId"].as_str().unwrap()))
     }
 
-    fn missing_calendar_note(&self, ws: &Workspace, sim: &Simulation) -> Option<String> {
+    fn missing_calendar_note(
+        &self,
+        ws: &Workspace,
+        sim: &Simulation,
+        ledger: &Ledger,
+    ) -> Option<String> {
         let path = self.data["taskPath"].as_str().unwrap();
         if self.data["op"] != "calendarUpsert" || ws.fixture_note(path).is_ok_and(|p| p.is_file()) {
             return None;
         }
         // A drain cannot finish a record that waits for a person, and could
         // send others. A confirmation needs the note until it settles.
-        let next = if self.awaits_confirmation(sim) {
+        let next = if self.unconfirmable(sim, ledger) {
+            format!(
+                "Its saved event ID has no ledger entry, so it cannot be confirmed either. {}",
+                self.not_yet()
+            )
+        } else if self.awaits_confirmation(sim) {
             "Put the note back at that path and leave it there until this record is confirmed and shows synced, then move it. Do not run a drain before the confirmation".to_owned()
         } else if sim.has_receipt(self.id()) {
             format!(
@@ -357,6 +372,14 @@ impl Record {
         } else {
             ""
         }
+    }
+
+    fn check_payload(&self) -> Result<()> {
+        ensure!(
+            self.data["op"] != "upsert" || self.data["payload"]["title"].is_string(),
+            "missing task upsert payload. Repair the outbox before replay"
+        );
+        Ok(())
     }
 
     // The desktop sends a blank list ID as is. Never redirect it to the
@@ -560,6 +583,20 @@ impl Record {
     }
 }
 
+/// What is wrong, without the steps after it. A quoted path can hold a period.
+fn first_sentence(reason: &str) -> &str {
+    let (mut quoted, mut last) = (false, ' ');
+    for (at, c) in reason.char_indices() {
+        match c {
+            '"' if last != '\\' => quoted = !quoted,
+            ' ' if last == '.' && !quoted => return &reason[..at - 1],
+            _ => {}
+        }
+        last = c;
+    }
+    reason
+}
+
 /// POSIX single quoting for a value printed inside a command to paste.
 fn quoted(value: &str) -> String {
     format!("'{}'", value.replace('\'', "'\\''"))
@@ -742,6 +779,10 @@ impl Unsettled {
             Some(format!("{:#}", own?.err()?))
         });
         Some(match own {
+            // No step for this record helps while the desktop holds the first.
+            Some(own) if first.web && record.web_hold(sim).is_none() => {
+                format!("{}. Also: {}", first.reason(), first_sentence(&own))
+            }
             Some(own) => format!("{}. Also: {own}", first.reason()),
             None => first.reason(),
         })
@@ -858,8 +899,15 @@ impl Holds {
                 holds.block_kind(record, &reason);
                 continue;
             }
-            let mut missing = record.missing_calendar_note(ws, sim);
+            let mut missing = record.missing_calendar_note(ws, sim, ledger);
             if missing.is_some() && r["status"] == "prepared" {
+                // Nothing was sent for it, so only the record itself waits.
+                if web.is_some()
+                    && record.preparation_conflicts(sim).is_empty()
+                    && ws.prepared_landed(record).is_ok_and(|landed| !landed)
+                {
+                    continue;
+                }
                 // A missing path must not hide a contradictory preparation.
                 match ws.preflight(sim, ledger, record) {
                     Ok(Replay::Discard) => continue,
@@ -868,7 +916,13 @@ impl Holds {
                 }
             }
             // Restoring the note is not enough when a live call may have landed.
-            missing = missing.map(|reason| record.with_live_recovery(sim, reason));
+            missing = missing.map(|reason| {
+                if record.unconfirmable(sim, ledger) {
+                    reason
+                } else {
+                    record.with_live_recovery(sim, reason)
+                }
+            });
             if let Some(reason) = &missing {
                 holds.reasons.insert(id.into(), reason.clone());
             }
@@ -1211,7 +1265,10 @@ impl Workspace {
             let quoted = ['"', '\'']
                 .iter()
                 .any(|q| v.starts_with(*q) && v.ends_with(*q));
-            !quoted && v.trim() == v && v.bytes().any(|b| b.is_ascii_alphanumeric())
+            !quoted
+                && v.trim() == v
+                && !v.contains(char::is_control)
+                && v.bytes().any(|b| b.is_ascii_alphanumeric())
         };
         let saved = r["googleTaskId"].as_str().unwrap();
         ensure!(
@@ -1234,7 +1291,7 @@ impl Workspace {
         );
         // A receipt settles these without the checks a new call gets, so they
         // are made here. One already on disk may still follow a moved note.
-        if let Some(reason) = record.missing_calendar_note(self, &sim) {
+        if let Some(reason) = record.missing_calendar_note(self, &sim, &ledger) {
             bail!("{reason}");
         }
         record.check_task_list()?;
@@ -1283,7 +1340,7 @@ impl Workspace {
         // An explicit retry can release an empty-ID interruption, but
         // cannot erase the evidence of a saved ID awaiting its binding.
         if record.new_insert() && record.data["status"] == "syncing" {
-            if let Some(reason) = record.missing_calendar_note(self, &sim) {
+            if let Some(reason) = record.missing_calendar_note(self, &sim, &ledger) {
                 anyhow::bail!("{reason}");
             }
         } else if let Some(reason) = holds.reasons.get(id) {
@@ -1453,12 +1510,12 @@ impl Workspace {
                     record.link_retry_guidance(sim.live())
                 )
             };
+            // The queued fields may be older than the event, and nothing has
+            // compared them (issue #52). No state of its notes changes that.
+            ensure!(!sim.live(), reason());
             let owner = ledger
                 .confirmed_owner(self, sim, data)
                 .with_context(reason)?;
-            // The queued fields may be older than the event, and nothing has
-            // compared them (issue #52).
-            ensure!(!sim.live(), reason());
             ensure!(
                 data["nextRetryAt"].is_null()
                     || data["nextRetryAt"]
@@ -1474,17 +1531,16 @@ impl Workspace {
         // once: it can change, and two answers could miss both exits.
         let landed = data["status"] != "prepared" || self.prepared_landed(record)?;
         if receipt.is_none() && landed {
+            // Damage is named before the block, which hides everything else.
+            record.check_payload()?;
+            record.check_task_list()?;
             record.check_send(sim)?;
         }
         self.fixture_note(note)?;
         if record.calendar() {
             ledger.authorize(sim, data, receipt.as_deref())?;
-        } else if data["op"] == "upsert" {
-            ensure!(
-                data["payload"]["title"].is_string(),
-                "missing task upsert payload. Repair the outbox before replay"
-            );
         }
+        record.check_payload()?;
         if receipt.is_none() {
             record.check_task_list()?;
         }
@@ -1493,7 +1549,7 @@ impl Workspace {
         }
         if record.calendar() {
             if receipt.is_none()
-                && let Some(reason) = record.missing_calendar_note(self, sim)
+                && let Some(reason) = record.missing_calendar_note(self, sim, ledger)
             {
                 bail!("{reason}");
             }

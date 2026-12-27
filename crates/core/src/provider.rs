@@ -9,6 +9,10 @@
 //! Only a fixed outcome class and the exit code are recorded.
 use crate::storage::atomic;
 use anyhow::{Context, Result, ensure};
+use serde::{
+    Deserialize, Deserializer,
+    de::{MapAccess, SeqAccess, Visitor},
+};
 use serde_json::{Value, json};
 use std::{
     collections::BTreeMap,
@@ -245,7 +249,7 @@ impl Gws {
                 streams: Some(streams),
                 ..
             } if streams.iter().any(|out| broken(out)) => unknown(
-                "gws printed a JSON object that is cut off or malformed, so its result was not used"
+                "gws printed a JSON object that is cut off, malformed or repeats a field, so its result was not used"
                     .into(),
             ),
             Run::Exit {
@@ -638,13 +642,73 @@ fn unknown(detail: String) -> Called {
     ))
 }
 
+/// Whether an object names a field that decides an outcome twice. `Value` keeps
+/// only the last one, which could hide a server error or a second result.
+struct Repeated(bool);
+
+impl<'de> Deserialize<'de> for Repeated {
+    fn deserialize<D: Deserializer<'de>>(from: D) -> Result<Self, D::Error> {
+        from.deserialize_any(RepeatedVisitor)
+    }
+}
+
+struct RepeatedVisitor;
+
+impl<'de> Visitor<'de> for RepeatedVisitor {
+    type Value = Repeated;
+
+    fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        f.write_str("a JSON value")
+    }
+
+    fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Repeated, A::Error> {
+        const OUTCOME: &[&str] = &["error", "code", "reason", "errors", "details", "id"];
+        let (mut repeated, mut seen) = (false, Vec::new());
+        while let Some((key, value)) = map.next_entry::<String, Repeated>()? {
+            repeated |= value.0 || seen.contains(&key);
+            if OUTCOME.contains(&key.as_str()) {
+                seen.push(key);
+            }
+        }
+        Ok(Repeated(repeated))
+    }
+
+    fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Repeated, A::Error> {
+        let mut repeated = false;
+        while let Some(value) = seq.next_element::<Repeated>()? {
+            repeated |= value.0;
+        }
+        Ok(Repeated(repeated))
+    }
+
+    fn visit_unit<E>(self) -> Result<Repeated, E> {
+        Ok(Repeated(false))
+    }
+    fn visit_bool<E>(self, _: bool) -> Result<Repeated, E> {
+        Ok(Repeated(false))
+    }
+    fn visit_i64<E>(self, _: i64) -> Result<Repeated, E> {
+        Ok(Repeated(false))
+    }
+    fn visit_u64<E>(self, _: u64) -> Result<Repeated, E> {
+        Ok(Repeated(false))
+    }
+    fn visit_f64<E>(self, _: f64) -> Result<Repeated, E> {
+        Ok(Repeated(false))
+    }
+    fn visit_str<E>(self, _: &str) -> Result<Repeated, E> {
+        Ok(Repeated(false))
+    }
+}
+
 /// Every whole JSON object in one output stream, wherever it starts.
 fn objects(out: &[u8]) -> Vec<Value> {
     scan(out).0
 }
 
-/// Whether an object in one output stream could not be read to its end. Any
-/// brace that opens no whole object counts, except in a `{word}` of loose text.
+/// Whether an object in one output stream could not be read to its end or
+/// repeats a field that decides the outcome. Any brace that opens no whole
+/// object counts, except in a `{word}` of loose text.
 fn broken(out: &[u8]) -> bool {
     scan(out).1
 }
@@ -658,7 +722,9 @@ fn scan(out: &[u8]) -> (Vec<Value>, bool) {
         let mut stream = serde_json::Deserializer::from_slice(&out[at..]).into_iter::<Value>();
         match stream.next() {
             Some(Ok(value)) => {
-                at += stream.byte_offset();
+                let end = at + stream.byte_offset();
+                broken |= serde_json::from_slice(&out[at..end]).map_or(true, |Repeated(r)| r);
+                at = end;
                 found.push(value);
             }
             _ => {
