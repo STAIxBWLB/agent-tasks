@@ -88,7 +88,7 @@ impl Workspace {
                     .is_some_and(|(_, ext)| ext.eq_ignore_ascii_case("md"))
                 && !note.contains(['\\', ':'])
                 && note.split('/').all(|s| !matches!(s, "" | "." | "..")),
-            "invalid fixture note path {note:?}. Choose a Markdown file under tasks/ or calendar/"
+            "invalid note path {note:?}. Choose a Markdown file under tasks/ or calendar/"
         );
         self.checked(note)
     }
@@ -358,7 +358,7 @@ impl Simulation {
     pub fn assume(&mut self, record: &Value) -> String {
         let key = record["id"].as_str().unwrap();
         let result = match record["googleTaskId"].as_str().unwrap() {
-            "" if self.live() => format!("pending-{:x}", RandomState::new().hash_one(key)),
+            "" if self.live() => stand_in(key),
             _ => result_id(record),
         };
         match &mut self.backend {
@@ -432,6 +432,11 @@ impl Simulation {
             .insert(key.into(), json!({"intent":intent(record),"result":id}));
         Ok(Called::Done(id))
     }
+}
+
+/// An ID for an item that has none yet.
+pub(crate) fn stand_in(key: &str) -> String {
+    format!("pending-{:x}", RandomState::new().hash_one(key))
 }
 
 fn result_id(record: &Value) -> String {

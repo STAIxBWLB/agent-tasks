@@ -95,13 +95,30 @@ impl Ledger {
         self.0["events"].get(id).is_some()
     }
 
-    /// Whether the ledger has the event of this record on the record's own
-    /// calendar. The same ID on another calendar is another event.
-    pub fn tracks(&self, sim: &Simulation, r: &Value) -> bool {
-        let id = r["googleTaskId"].as_str().unwrap_or_default();
-        let entry = &self.0["events"][id]["calendarId"];
-        (r["calendarId"].as_str().zip(entry.as_str()))
-            .is_some_and(|(own, dest)| own == dest || sim.matches_calendar(own, dest))
+    /// Refuses a change to an event that the ledger does not have on the
+    /// record's calendar. The same ID on another calendar is another event.
+    pub fn check_tracked(&self, sim: &Simulation, r: &Value) -> Result<()> {
+        let dest = Self::destination(sim, r)?;
+        let id = r["googleTaskId"].as_str().unwrap();
+        ensure!(
+            id.is_empty() || self.0["events"][id]["calendarId"] == dest,
+            "its saved event ID has no ledger entry on its calendar"
+        );
+        Ok(())
+    }
+
+    /// The event that the note of this insert links, or that the ledger already
+    /// has for it. No other ID can settle the insert.
+    pub fn known_event(
+        &self,
+        ws: &Workspace,
+        sim: &Simulation,
+        r: &Value,
+    ) -> Result<Option<String>> {
+        let path = r["taskPath"].as_str().unwrap();
+        let dest = Self::destination(sim, r)?;
+        let linked = backref(&read_replay_note(ws, path)?);
+        Ok(linked.or_else(|| self.other_event(path, dest, None).map(str::to_owned)))
     }
 
     // Another event the ledger already has for this note.
@@ -125,7 +142,7 @@ impl Ledger {
         Ok(())
     }
 
-    pub fn destination<'a>(sim: &'a Simulation, r: &Value) -> Result<&'a str> {
+    fn destination<'a>(sim: &'a Simulation, r: &Value) -> Result<&'a str> {
         let target = r["calendarId"]
             .as_str()
             .context("missing calendarId. Restore the outbox destination")?;
@@ -708,22 +725,6 @@ fn delete_targets(
     Ok(targets)
 }
 
-/// Whether the plan of these records adopts the event on this calendar. It asks
-/// the planner itself, because a link alone does not say so: its note may be on
-/// another calendar, cancelled, all-day, ignored or one of two.
-pub(crate) fn plan_adopts(
-    ws: &Workspace,
-    sim: &Simulation,
-    ledger: &Ledger,
-    records: &[Record],
-    calendar: &str,
-    event: &str,
-) -> Result<bool> {
-    let (_, dest) = sim.destination(Some(calendar))?;
-    let plan = plan_sync(ws, sim, &mut ledger.clone(), records, dest)?;
-    Ok((plan.actions.iter()).any(|a| a.action == "adopt" && a.event_id.as_deref() == Some(event)))
-}
-
 // Both a linked retry and a moved receipt need a unique, live backref.
 // Ignored files participate in this check too.
 // Settling a receipt changes only local files, so an all-day note may own it.
@@ -964,7 +965,7 @@ fn plan_sync(
                     .insert(record.id().into(), format!("{error:#}"));
             }
         } else if let Err(error) = record
-            .check_replay(sim, &after, false)
+            .check_replay(&view, sim, &after, false)
             .and_then(|_| record.check_send(sim))
         {
             holds
