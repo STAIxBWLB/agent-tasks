@@ -135,6 +135,13 @@ impl Ledger {
 
     fn check_insert_path(&self, path: &str, dest: &str, receipt: Option<&str>) -> Result<()> {
         if let Some(event) = self.other_event(path, dest, receipt) {
+            // The note can already link the item of the receipt. No step may
+            // replace that link.
+            if let Some(id) = receipt {
+                bail!(
+                    "the ledger .maru/today/calendar-sync.json has calendar note {path:?} for event {event}, and this record is for event {id}. Leave the link of the note and the ledger as they are, and keep the record held until the person has decided which event belongs to the note"
+                );
+            }
             bail!(
                 "calendar note {path:?} already has a ledger event {event}. Restore the backref to keep the event, then run calendar sync --dry-run again. Without it that preview shows the delete of the event, and this note gets no new event before that delete is synced"
             );
@@ -403,7 +410,7 @@ fn validate_field(doc: &Document, key: &str, alias: &str) -> Result<()> {
     Ok(())
 }
 
-fn backref(doc: &Document) -> Option<String> {
+pub(crate) fn backref(doc: &Document) -> Option<String> {
     text(doc, "calendarEventId").or_else(|| text(doc, "calendar_event_id"))
 }
 fn calendar(doc: &Document) -> Option<String> {

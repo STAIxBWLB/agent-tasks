@@ -333,6 +333,15 @@ impl Record {
                     .is_some_and(|e| e.starts_with("write_back_failed:")))
     }
 
+    // The saved ID and the one of the receipt.
+    fn items(&self, sim: &Simulation) -> Vec<String> {
+        let saved = self.data["googleTaskId"].as_str().map(str::to_owned);
+        let receipt = sim.receipt(&self.data).ok().flatten();
+        (saved.into_iter().chain(receipt))
+            .filter(|id| !id.is_empty())
+            .collect()
+    }
+
     // Only a due retryNeeded record replays on drain alone.
     fn due(&self) -> bool {
         let r = &self.data;
@@ -826,12 +835,8 @@ impl Unsettled {
     // cannot be read, preflight holds the record that would follow them.
     fn of(ws: &Workspace, sim: &Simulation, record: &Record) -> Self {
         let r = &record.data;
-        let receipt = sim.receipt(r);
-        let mismatched = receipt.is_err();
-        let saved = r["googleTaskId"].as_str().map(str::to_owned);
-        let items: Vec<_> = (saved.into_iter().chain(receipt.ok().flatten()))
-            .filter(|id| !id.is_empty())
-            .collect();
+        let mismatched = sim.receipt(r).is_err();
+        let items = record.items(sim);
         let linked = if record.calendar() {
             crate::calendar::notes_naming(ws, &items)
         } else {
@@ -1001,13 +1006,14 @@ struct Claim {
     note: PathBuf,
     task: Option<String>,
     list: Option<String>,
+    event: Option<String>,
     refusal: String,
 }
 
 /// The notes with a desktop execution claim, which only the desktop app may
-/// change. Every reason, and every refusal that a text repeats, goes through
-/// here where it leaves atask, so that no check has to look for a claim before
-/// it names a next step.
+/// change. The reason of every hold, and every refusal that it repeats, goes
+/// through here where it leaves atask, so that no check has to look for a claim
+/// before it names a next step.
 #[derive(Default)]
 pub(crate) struct Claims(Vec<Claim>);
 
@@ -1041,6 +1047,7 @@ impl Claims {
                 note: ws.identity(&path),
                 task: text(&doc, "googleTaskId"),
                 list: text(&doc, "googleTaskListId"),
+                event: crate::calendar::backref(&doc),
                 path,
             })
         };
@@ -1074,15 +1081,20 @@ impl Claims {
         // stay as they are: a task that was completed or deleted.
         let confirmable = (record.awaits_confirmation(sim) || record.nothing_to_delete())
             && ws.confirmable(sim, record, None).is_ok();
-        let this = Unsettled::of(ws, sim, record);
+        // One scan found the links of every claimed note, so no record scans.
+        let note = record.data["taskPath"].as_str().map(|p| ws.identity(p));
+        let list = record.data["googleTaskListId"].as_str();
+        let items = record.items(sim);
+        let names = |id: &Option<String>| id.as_ref().is_some_and(|id| items.contains(id));
         self.first(reason, |c| {
             if confirmable {
                 return false;
             }
-            this.notes.contains(&c.note)
-                || !this.calendar
-                    && c.task.as_ref().is_some_and(|id| this.items.contains(id))
-                    && !distinct_task_lists(this.list.as_str(), c.list.as_deref())
+            note.as_ref() == Some(&c.note)
+                || record.calendar() && names(&c.event)
+                || !record.calendar()
+                    && names(&c.task)
+                    && !distinct_task_lists(list, c.list.as_deref())
         })
     }
 
@@ -1128,12 +1140,12 @@ impl Claims {
                 *reason = self.reason(ws, sim, record, std::mem::take(reason));
                 continue;
             }
-            let notes = match key.split_once(':') {
-                Some(("calendarInsert", path)) => vec![path.to_owned()],
-                Some((_, event)) => crate::calendar::notes_naming(ws, &[event.to_owned()]),
-                None => Vec::new(),
+            let concerns = |c: &Claim| match key.split_once(':') {
+                Some(("calendarInsert", path)) => c.path == path,
+                Some((_, event)) => c.event.as_deref() == Some(event),
+                None => false,
             };
-            if let Some(claim) = self.first(reason, |c| notes.contains(&c.path)) {
+            if let Some(claim) = self.first(reason, concerns) {
                 *reason = claim;
             }
         }
@@ -1769,7 +1781,8 @@ impl Workspace {
         );
         // The desktop app takes the lock of atask for its writes, but an editor
         // or a sync service does not. This narrows the time in which one of them
-        // can replace the file unseen, and does not close it.
+        // can replace the file unseen, and does not close it. The same goes for a
+        // file that appears at the target now: the rename replaces it.
         ensure!(
             record.unchanged(),
             "record {id} changed while it was checked, so it was not moved. Make sure the desktop app is closed, then run google status again"

@@ -7467,16 +7467,43 @@ mod gws_recovery {
         let mut record = get(root, &record_path(&id));
         record["status"] = json!("syncing");
         record["attempts"] = json!(1);
-        record["calendar"].as_object_mut().unwrap().remove("start");
+        let calendar = record["calendar"].as_object_mut().unwrap();
+        assert!(calendar.remove("startIso").is_some());
         save(root, &record_path(&id), &record);
         put(root, "tasks/a:b.md", "");
-        assert!(!confirm(root, &id, ODD).unwrap_err().contains("claim"));
+        // This check refuses before any reads the note.
+        let error = confirm(root, &id, ODD).unwrap_err();
+        assert!(error.contains("invalid calendar payload"), "{error}");
         let note = fs::read_to_string(root.join(ONE)).unwrap();
         put(root, ONE, &note.replacen("---\n", "---\ntaskId: t1\n", 1));
         let claim = json!({"taskId":"t1","taskPath":ONE,"lifecycle":"active"});
         save(root, ".maru/task-execution/t1.json", &claim);
         let error = confirm(root, &id, ODD).unwrap_err();
         assert!(error.contains("execution claim"), "{error}");
+    }
+
+    // Both events may be right, so no text asks to replace the link.
+    #[test]
+    fn a_confirmation_with_two_events_for_the_note_keeps_its_link() {
+        let stub = Stub::new();
+        let (tmp, id) = pending("calendar patch", &stub);
+        let root = tmp.path();
+        let mut record = get(root, &record_path(&id));
+        record["status"] = json!("syncing");
+        record["attempts"] = json!(1);
+        save(root, &record_path(&id), &record);
+        let mut ledger = get(root, LEDGER);
+        ledger["events"]["evt-2"] = ledger["events"][ODD].clone();
+        save(root, LEDGER, &ledger);
+        let mut texts = vec![confirm(root, &id, ODD).unwrap_err()];
+        for view in [&["google", "drain", "--dry-run"][..], PREVIEW] {
+            texts.push(held_reason(&run(root, view), &id).unwrap());
+        }
+        for text in texts {
+            assert!(text.contains("for event evt-2"), "{text}");
+            assert!(text.contains("Leave the link of the note"), "{text}");
+            assert!(!text.contains("Restore the backref"), "{text}");
+        }
     }
 
     // An impossible ID is named where it is: in the note, or in the ledger.
