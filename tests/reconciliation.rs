@@ -6945,7 +6945,8 @@ mod gws_recovery {
                 // A plan needs every note, so it names the unreadable one alone.
                 assert_eq!(out.status.code(), Some(1), "{error}");
                 assert!(
-                    error.starts_with("atask: incomplete calendar scan."),
+                    error.starts_with("atask: incomplete calendar scan.")
+                        || error.contains("unsupported YAML merge key"),
                     "{error}"
                 );
                 error
@@ -6964,6 +6965,106 @@ mod gws_recovery {
             };
             text.contains("google confirm --intent") || text.contains("confirm the record instead")
         })
+    }
+
+    // Gives every note a desktop execution claim. Then each text about the
+    // record names the claim, says nothing about a change of a note, and offers
+    // no command, whatever the text was without the claim.
+    fn claims_come_first(root: &Path, id: &str, remote: &str, unreadable: bool, at: &str) {
+        const STEPS: [&str; 12] = [
+            "Restore",
+            "Repair",
+            "Reconcile",
+            "Correct",
+            "Expand",
+            "Put the note back",
+            "put the ID back",
+            "remove that link",
+            "remove the field",
+            "Its delete waits",
+            "google confirm --intent",
+            "confirm the record instead",
+        ];
+        for lifecycle in ["active", "released"] {
+            let (_outer, copied) = copy(root);
+            let root = copied.as_path();
+            let mut claimed = false;
+            for (note, task) in [(ONE, "t1"), (TWO, "t2")] {
+                if let Ok(text) = fs::read_to_string(root.join(note)) {
+                    let text = text.replacen("---\n", &format!("---\ntaskId: {task}\n"), 1);
+                    put(root, note, &text);
+                    let claim = json!({"taskId":task,"taskPath":note,"lifecycle":lifecycle});
+                    save(root, &format!(".maru/task-execution/{task}.json"), &claim);
+                    claimed = true;
+                }
+            }
+            if !claimed {
+                continue;
+            }
+            let before = snapshot(root);
+            let name = name_of(root, id);
+            let intent = name.split_once('=').unwrap().1;
+            // Only what settles without a change of a note can still be
+            // confirmed, and is still offered.
+            let (_outer, tried) = copy(root);
+            let fits = confirm(&tried, id, remote).is_ok();
+            let op = name_op(root, id);
+            assert!(
+                !fits || ["complete", "reopen", "delete"].contains(&&*op),
+                "{at}"
+            );
+            let commands: [&[&str]; 6] = [
+                VIEW,
+                PREVIEW,
+                DRAIN,
+                &["google", "retry", "--", id],
+                &end_args(id, intent, false),
+                &[
+                    "google",
+                    "confirm",
+                    "--intent",
+                    intent,
+                    &format!("--remote-id={remote}"),
+                    "--",
+                    id,
+                ],
+            ];
+            for args in &commands[..if fits { 5 } else { 6 }] {
+                let args = *args;
+                let at = format!("{at}, {lifecycle}, {args:?}");
+                let out = shipped_cli(root, args).output().unwrap();
+                let texts = if out.status.success() {
+                    let report: Value = serde_json::from_slice(&out.stdout).unwrap();
+                    let own = held_reason(&report, id);
+                    let calendar = op.starts_with("calendar");
+                    assert!(
+                        own.is_some() || (args == PREVIEW && !calendar),
+                        "{at}: {report}"
+                    );
+                    let held = report["held"].as_object().into_iter().flatten();
+                    let held = held.map(|(_, why)| why.as_str().unwrap().to_owned());
+                    held.chain(own).collect()
+                } else if args == PREVIEW && unreadable {
+                    continue;
+                } else {
+                    vec![String::from_utf8(out.stderr).unwrap()]
+                };
+                for text in texts {
+                    assert_eq!(text.contains("execution claim"), !fits, "{at}: {text}");
+                    let steps = &STEPS[..if fits { 10 } else { 12 }];
+                    let step = steps.iter().find(|step| text.contains(**step));
+                    assert!(step.is_none(), "{at}: {step:?} in {text}");
+                }
+            }
+            assert_eq!(snapshot(root), before, "{at}");
+        }
+    }
+
+    fn name_op(root: &Path, id: &str) -> String {
+        get(root, &record_path(id))["op"]
+            .as_str()
+            .unwrap()
+            .to_owned()
     }
 
     // Everything the command refuses for a reason other than the event's entry.
@@ -7024,6 +7125,13 @@ mod gws_recovery {
             ("task insert", "impossible link", false, |root, _| {
                 edit(root, "---\n", "---\ngoogleTaskId: '\"evt-1\"'\n");
             }),
+            ("task insert", "linked on another list", false, |root, _| {
+                edit(
+                    root,
+                    "---\n",
+                    "---\ngoogleTaskId: evt-1\ngoogleTaskListId: other\n",
+                );
+            }),
             ("task patch", "as it is", true, |_, _| {}),
             ("task patch", "no title", false, |_, r| {
                 r["payload"].as_object_mut().unwrap().remove("title");
@@ -7042,6 +7150,26 @@ mod gws_recovery {
             ("task reopen", "two notes", false, |root, _| twin(root)),
             ("task complete", "unreadable note", false, |root, _| {
                 fs::write(root.join(TWO), b"\xff").unwrap();
+            }),
+            (
+                "task complete",
+                "merge in another note",
+                false,
+                |root, _| {
+                    put(root, TWO, "---\nbase: &b {x: 1}\n<<: *b\n---\n");
+                },
+            ),
+            ("calendar delete", "as it is", true, |_, _| {}),
+            ("calendar delete", "linked again", false, |root, _| {
+                edit(root, "status: cancelled\n", "");
+            }),
+            ("calendar delete", "linked all day", false, |root, _| {
+                edit(root, "status: cancelled\n", "");
+                edit(root, "2026-07-21T10:00:00Z", "2026-07-21");
+            }),
+            ("calendar delete", "linked twice", false, |root, _| {
+                edit(root, "status: cancelled\n", "");
+                twin(root);
             }),
             ("task delete", "as it is", true, |_, _| {}),
             ("task delete", "saved ID empty", false, |_, r| {
@@ -7066,7 +7194,11 @@ mod gws_recovery {
             // Some of these records no command reads at all.
             let readable = shipped_cli(root, STATUS).output().unwrap().status.success();
             let offered = if readable {
-                offers(root, &id, *change == "unreadable note")
+                offers(
+                    root,
+                    &id,
+                    ["unreadable note", "merge in another note"].contains(change),
+                )
             } else {
                 [false; 5]
             };
@@ -7088,6 +7220,7 @@ mod gws_recovery {
             }
             let saved = record["googleTaskId"].as_str().unwrap();
             let remote = if saved.is_empty() { "evt-1" } else { saved };
+            claims_come_first(root, &id, remote, *change == "unreadable note", &at);
             let accepted = confirm(root, &id, remote);
             assert_eq!(accepted.is_ok(), *fits, "{at}: {accepted:?}");
             assert_eq!(snapshot(root) == before, !fits, "{at}");
@@ -7275,6 +7408,78 @@ mod gws_recovery {
         confirm(root, &id, ODD).unwrap();
         assert_eq!(ok(root, DRAIN)["synced"], json!([id]));
         assert_eq!(get(root, LEDGER)["events"], json!({}));
+    }
+
+    // The delete of a gone event needs its links removed, so the entry of the
+    // event does not tell the person to keep them. A claim comes before both.
+    #[test]
+    fn a_linked_event_leaves_the_step_to_its_waiting_delete() {
+        let stub = Stub::new();
+        for (twice, confirmed) in [(false, false), (true, false), (false, true)] {
+            let at = format!("{twice}, {confirmed}");
+            let (tmp, id) = pending("calendar delete", &stub);
+            let root = tmp.path();
+            let mut record = get(root, &record_path(&id));
+            record["status"] = json!("authBlocked");
+            record["attempts"] = json!(1);
+            record["lastError"] = json!(GONE);
+            save(root, &record_path(&id), &record);
+            if confirmed {
+                confirm(root, &id, ODD).unwrap();
+            }
+            let note = fs::read_to_string(root.join(ONE)).unwrap();
+            let mut active = note.replace("status: cancelled\n", "");
+            if !twice {
+                active = active.replace("2026-07-21T10:00:00Z", "2026-07-21");
+            }
+            put(root, ONE, &active);
+            if twice {
+                put(root, TWO, &active);
+            }
+            let key = format!("calendarEvent:{ODD}");
+            let report = ok(root, PREVIEW);
+            let why = held_reason(&report, &key).unwrap();
+            if !confirmed {
+                assert!(
+                    why.contains(&format!("waits as record {id}")),
+                    "{at}: {why}"
+                );
+                assert!(!why.contains(LINKS_STAY), "{at}: {why}");
+                let own = held_reason(&report, &id).unwrap();
+                assert!(own.contains("remove that link"), "{at}: {own}");
+            }
+            claims_come_first(root, &id, ODD, false, &at);
+            // As the hold of the record says.
+            put(root, ONE, TIMED);
+            let _ = fs::remove_file(root.join(TWO));
+            if !confirmed {
+                confirm(root, &id, ODD).unwrap();
+            }
+            assert_eq!(ok(root, DRAIN)["synced"], json!([id]), "{at}");
+        }
+    }
+
+    // An impossible ID is named where it is: in the note, or in the ledger.
+    #[test]
+    fn an_impossible_event_id_is_named_where_it_is() {
+        let stub = Stub::new();
+        let (tmp, id) = pending("calendar insert", &stub);
+        let root = tmp.path();
+        let mut record = get(root, &record_path(&id));
+        record["status"] = json!("syncing");
+        record["attempts"] = json!(1);
+        save(root, &record_path(&id), &record);
+        let entry = json!({"calendarId":DEFAULT,"relPath":ONE,"payload":record["calendar"]});
+        save(
+            root,
+            LEDGER,
+            &json!({"schema":1,"events":{"not an id":entry}}),
+        );
+        let report = held(root, &id, "calendar-sync.json");
+        let why = report["held"][&id].as_str().unwrap();
+        assert!(!why.contains("already carries"), "{why}");
+        put(root, ONE, &linked_to("not an id"));
+        held(root, &id, "already carries");
     }
 
     // Only the desktop app may change a claimed note, so the claim is named
