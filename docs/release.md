@@ -213,9 +213,10 @@ for archive in published/*.tar.gz; do
   gh attestation verify "$archive" --repo STAIxBWLB/agent-tasks \
     --signer-workflow STAIxBWLB/agent-tasks/.github/workflows/release.yml \
     --source-ref "refs/tags/$tag"
-  echo "$(tar -xOzf "$archive" atask | grep -ac ATASK_TEST_LIVE_SEND) $archive"
 done
 ```
 
-The tag run builds the archives again, so the last line looks for the test
-switch in the published binaries too. Expect `0` for each, as in the rehearsal.
+Every attestation has to verify. The tag run builds the archives again, so
+repeat the search for the test switch from the rehearsal with
+`published/*.tar.gz` in place of `dist/*.tar.gz`. It has to print the same
+four zeros.
