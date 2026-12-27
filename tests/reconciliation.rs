@@ -4873,7 +4873,7 @@ fn gws_confirmed_insert_settles_without_another_call() {
     let step = format!("google drain --settle-only -- {}", name_of(root, &id));
     let warned = |text: &str| {
         text.contains("already has a receipt. Run google drain --dry-run --settle-only -- ")
-            && text.contains(&format!("then run {step}, which settles it"))
+            && text.contains(&format!("If it shows settle, run {step}, which settles it"))
     };
     assert!(warned(&String::from_utf8_lossy(&out.stderr)));
     assert!(warned(&refusal(root, &["google", "retry", &id])));
@@ -7500,9 +7500,98 @@ mod gws_recovery {
             texts.push(held_reason(&run(root, view), &id).unwrap());
         }
         for text in texts {
-            assert!(text.contains("for event evt-2"), "{text}");
+            assert!(text.contains("evt-2") && text.contains(ODD), "{text}");
             assert!(text.contains("Leave the link of the note"), "{text}");
             assert!(!text.contains("Restore the backref"), "{text}");
+        }
+    }
+
+    // The advice to restore a link needs a note without one, and one event.
+    #[test]
+    fn a_new_insert_never_replaces_the_link_of_its_note() {
+        let cases = [
+            (None, &["evt-a"][..], true),
+            (None, &["evt-a", "evt-b"], false),
+            (Some("evt-b"), &["evt-a", "evt-b"], false),
+            (Some("evt-b"), &["evt-a"], false),
+        ];
+        for (link, events, single) in cases {
+            for status in ["ready", "syncing"] {
+                let at = format!("{link:?}, {events:?}, {status}");
+                let stub = Stub::new();
+                let (tmp, id) = pending("calendar insert", &stub);
+                let root = tmp.path();
+                let mut record = get(root, &record_path(&id));
+                record["status"] = json!(status);
+                save(root, &record_path(&id), &record);
+                let entry = json!({"calendarId":record["calendarId"],"relPath":ONE,"payload":record["calendar"]});
+                let mut ledger = json!({"schema":1,"events":{}});
+                if root.join(LEDGER).exists() {
+                    ledger = get(root, LEDGER);
+                }
+                for event in events {
+                    ledger["events"][event] = entry.clone();
+                }
+                save(root, LEDGER, &ledger);
+                if let Some(link) = link {
+                    let linked = format!("---\ncalendarEventId: {link}\n");
+                    put(root, ONE, &TIMED.replacen("---\n", &linked, 1));
+                }
+                let view = run(root, &["google", "drain", "--dry-run"]);
+                let held = held_reason(&view, &id).unwrap();
+                let texts = format!("{view} {}", run(root, PREVIEW));
+                // An interrupted insert can be confirmed with that one event.
+                let restore = single && status == "ready";
+                assert_eq!(
+                    texts.contains("Restore the backref"),
+                    restore,
+                    "{at}: {texts}"
+                );
+                let several = "Leave the link of the note and the ledger as they are";
+                assert_eq!(held.contains(several), !single, "{at}: {held}");
+            }
+        }
+    }
+
+    // The same ID in another calendar is another event.
+    #[test]
+    fn a_claim_on_a_foreign_event_does_not_hide_the_reason() {
+        for foreign in [true, false] {
+            let stub = Stub::new();
+            let (tmp, id) = pending("calendar delete", &stub);
+            let root = tmp.path();
+            let mut record = get(root, &record_path(&id));
+            record["status"] = json!("authBlocked");
+            record["attempts"] = json!(1);
+            record["lastError"] = json!(GONE);
+            save(root, &record_path(&id), &record);
+            let mut ledger = get(root, LEDGER);
+            ledger["events"] = json!({});
+            save(root, LEDGER, &ledger);
+            let calendar = if foreign { "calendarId: other\n" } else { "" };
+            let note = format!(
+                "---\ntaskId: t2\ncalendarEventId: {}\n{calendar}calendarStart: '2026-07-21T10:00:00Z'\n---\n",
+                json!(ODD)
+            );
+            put(root, TWO, &note);
+            let claim = json!({"taskId":"t2","taskPath":TWO,"lifecycle":"active"});
+            save(root, ".maru/task-execution/t2.json", &claim);
+            let mut texts = vec![confirm(root, &id, ODD).unwrap_err()];
+            for view in [&["google", "drain", "--dry-run"][..], PREVIEW] {
+                texts.push(held_reason(&run(root, view), &id).unwrap());
+            }
+            for text in texts {
+                assert_eq!(
+                    text.contains("execution claim"),
+                    !foreign,
+                    "{foreign}: {text}"
+                );
+                assert_eq!(
+                    text.contains("no ledger entry"),
+                    foreign,
+                    "{foreign}: {text}"
+                );
+            }
         }
     }
 
@@ -8133,7 +8222,7 @@ mod gws_recovery {
         // The refusal of a second one prints the drain that settles it, whole.
         let (done, text) = run(&["--remote-id=-evt", &id]);
         assert!(!done);
-        for (mark, outcome) in [("Run ", "settle"), ("then run ", "")] {
+        for (mark, outcome) in [("Run ", "settle"), ("shows settle, run ", "")] {
             let (_, step) = text.split_once(&format!("{mark}google drain")).unwrap();
             let step = step.split(',').next().unwrap();
             let step = format!("atask --workspace . google drain{step}");

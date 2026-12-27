@@ -177,7 +177,7 @@ impl Record {
     /// The next step for a record that only has to be settled.
     fn settle_step(&self) -> String {
         format!(
-            "Run google drain --dry-run --settle-only -- {}, which shows what that drain does with this record, then run {}, which settles it and makes no call",
+            "Run google drain --dry-run --settle-only -- {}, which shows what that drain does with this record. If it shows settle, run {}, which settles it and makes no call",
             self.name(),
             self.settle_command()
         )
@@ -362,7 +362,8 @@ impl Record {
             "uncertain or interrupted record {id} has no matching receipt, so the gws call may or may not have been applied. First follow"
         );
         const STEPS: &str = "of \"Recovering an uncertain live call\" in docs/live-run.md: keep the desktop app closed, make sure no gws or node process from that call is still running";
-        if let Err(refusal) = ws.check_confirmation(sim, self, None) {
+        // `Claims::reason` replaces this text where the hold leaves atask.
+        if let Err(refusal) = ws.confirmable(sim, self, None) {
             return format!(
                 "{first} steps 1 to 3 {STEPS}. {}. Otherwise keep the record held, or give it up as \"Ending a record\" there says",
                 Self::refused(&refusal)
@@ -635,7 +636,7 @@ impl Record {
                 let place = if self.calendar() { "calendar" } else { "list" };
                 let (confirm, note) = self.confirm_command();
                 let (target, check, gone) = if self.nothing_to_delete() {
-                    let done = match ws.check_confirmation(sim, self, None) {
+                    let done = match ws.confirmable(sim, self, None) {
                         Ok(_) => format!(
                             "set REMOTE_ID to that googleTaskId and run `{confirm}`, {SETTLE_AFTER} {id}{note}"
                         ),
@@ -1007,6 +1008,7 @@ struct Claim {
     task: Option<String>,
     list: Option<String>,
     event: Option<String>,
+    calendar: Option<String>,
     refusal: String,
 }
 
@@ -1029,6 +1031,15 @@ impl std::fmt::Display for Claimed {
 
 impl std::error::Error for Claimed {}
 
+impl Claim {
+    /// Whether the note links this event of this calendar. The same ID in
+    /// another calendar is another event.
+    fn links(&self, sim: &Simulation, event: &str, calendar: Option<&str>) -> bool {
+        let other = |key: &String| calendar.is_some_and(|dest| !sim.matches_calendar(key, dest));
+        self.event.as_deref() == Some(event) && !self.calendar.as_ref().is_some_and(other)
+    }
+}
+
 impl Claims {
     /// A note that cannot be read shows no claim here. The guide covers it.
     pub fn read(ws: &Workspace) -> Self {
@@ -1048,6 +1059,7 @@ impl Claims {
                 task: text(&doc, "googleTaskId"),
                 list: text(&doc, "googleTaskListId"),
                 event: crate::calendar::backref(&doc),
+                calendar: crate::calendar::calendar(&doc),
                 path,
             })
         };
@@ -1085,15 +1097,16 @@ impl Claims {
         let note = record.data["taskPath"].as_str().map(|p| ws.identity(p));
         let list = record.data["googleTaskListId"].as_str();
         let items = record.items(sim);
-        let names = |id: &Option<String>| id.as_ref().is_some_and(|id| items.contains(id));
+        let calendar = sim.destination(record.data["calendarId"].as_str());
+        let calendar = calendar.ok().map(|(_, dest)| dest);
         self.first(reason, |c| {
             if confirmable {
                 return false;
             }
             note.as_ref() == Some(&c.note)
-                || record.calendar() && names(&c.event)
+                || record.calendar() && items.iter().any(|id| c.links(sim, id, calendar))
                 || !record.calendar()
-                    && names(&c.task)
+                    && c.task.as_ref().is_some_and(|id| items.contains(id))
                     && !distinct_task_lists(list, c.list.as_deref())
         })
     }
@@ -1130,6 +1143,7 @@ impl Claims {
         ws: &Workspace,
         sim: &Simulation,
         records: &[Record],
+        calendar: &str,
         reasons: &mut BTreeMap<String, String>,
     ) {
         if self.0.is_empty() {
@@ -1142,7 +1156,7 @@ impl Claims {
             }
             let concerns = |c: &Claim| match key.split_once(':') {
                 Some(("calendarInsert", path)) => c.path == path,
-                Some((_, event)) => c.event.as_deref() == Some(event),
+                Some((_, event)) => c.links(sim, event, Some(calendar)),
                 None => false,
             };
             if let Some(claim) = self.first(reason, concerns) {
@@ -1601,12 +1615,8 @@ impl Workspace {
         sim.save()
     }
 
-    /// Every check of `google confirm` on a record whose change may have been
-    /// applied, or whose delete found no item. It saves nothing, so every text
-    /// that offers the command asks here first. It reads what is on disk, also
-    /// in a preview, because that is what the command will find. Without
-    /// `remote_id` it takes the saved ID, and for an insert that has none the
-    /// one its note or the ledger allows. Returns the ID it accepted.
+    /// `confirmable` for a refusal that a command gives, which names a claim
+    /// first. A hold gets its claim from the `Claims` that its scan has read.
     fn check_confirmation(
         &self,
         sim: &Simulation,
@@ -1619,6 +1629,12 @@ impl Workspace {
         })
     }
 
+    /// Every check of `google confirm` on a record whose change may have been
+    /// applied, or whose delete found no item. It saves nothing, so every text
+    /// that offers the command asks here first. It reads what is on disk, also
+    /// in a preview, because that is what the command will find. Without
+    /// `remote_id` it takes the saved ID, and for an insert that has none the
+    /// one its note or the ledger allows. Returns the ID it accepted.
     fn confirmable(
         &self,
         sim: &Simulation,
@@ -1841,7 +1857,7 @@ impl Workspace {
             record.not_yet()
         );
         if record.calendar() {
-            ledger.authorize(sim, &record.data, None)?;
+            ledger.authorize(self, sim, &record.data, None)?;
         }
         let r = &mut record.data;
         // An imported interruption may have zero attempts. An explicit retry
@@ -2047,7 +2063,7 @@ impl Workspace {
         let data = &record.data;
         self.fixture_note(data["taskPath"].as_str().unwrap())?;
         if record.calendar() {
-            ledger.authorize(sim, data, receipt.as_deref())?;
+            ledger.authorize(self, sim, data, receipt.as_deref())?;
         }
         record.check_payload()?;
         if receipt.is_none() {

@@ -133,20 +133,33 @@ impl Ledger {
             .map(|(event, _)| event.as_str())
     }
 
-    fn check_insert_path(&self, path: &str, dest: &str, receipt: Option<&str>) -> Result<()> {
-        if let Some(event) = self.other_event(path, dest, receipt) {
-            // The note can already link the item of the receipt. No step may
-            // replace that link.
-            if let Some(id) = receipt {
-                bail!(
-                    "the ledger .maru/today/calendar-sync.json has calendar note {path:?} for event {event}, and this record is for event {id}. Leave the link of the note and the ledger as they are, and keep the record held until the person has decided which event belongs to the note"
-                );
-            }
-            bail!(
-                "calendar note {path:?} already has a ledger event {event}. Restore the backref to keep the event, then run calendar sync --dry-run again. Without it that preview shows the delete of the event, and this note gets no new event before that delete is synced"
-            );
-        }
-        Ok(())
+    // Only a note without a link, with one event in the ledger, is told to
+    // restore it. Any other link may be the right one, so no text replaces it.
+    fn check_insert_path(
+        &self,
+        ws: &Workspace,
+        path: &str,
+        dest: &str,
+        receipt: Option<&str>,
+    ) -> Result<()> {
+        let Some(other) = self.other_event(path, dest, receipt) else {
+            return Ok(());
+        };
+        let entries = self.0["events"].as_object().unwrap().iter();
+        let events: BTreeSet<String> = entries
+            .filter(|(_, entry)| entry["calendarId"] == dest && entry["relPath"] == path)
+            .map(|(event, _)| event.clone())
+            .chain(receipt.map(str::to_owned))
+            .chain(readable_link(ws, path))
+            .collect();
+        ensure!(
+            events.len() == 1,
+            "calendar note {path:?} is tied to more than one event ({}) by its link, this record or the ledger .maru/today/calendar-sync.json. Leave the link of the note and the ledger as they are, and keep the record held until the person has decided which event belongs to the note",
+            Vec::from_iter(events).join(", ")
+        );
+        bail!(
+            "calendar note {path:?} already has a ledger event {other}. Restore the backref to keep the event, then run calendar sync --dry-run again. Without it that preview shows the delete of the event, and this note gets no new event before that delete is synced"
+        );
     }
 
     fn destination<'a>(sim: &'a Simulation, r: &Value) -> Result<&'a str> {
@@ -170,7 +183,7 @@ impl Ledger {
         let dest = Self::destination(sim, r)?;
         let id = r["googleTaskId"].as_str().unwrap();
         let owner = live_owner(ws, sim, id, dest, false)?;
-        self.check_insert_path(&owner, dest, Some(id))?;
+        self.check_insert_path(ws, &owner, dest, Some(id))?;
         ws.ensure_unclaimed(&read_replay_note(ws, &owner)?)?;
         Ok(owner)
     }
@@ -195,7 +208,13 @@ impl Ledger {
     }
 
     // Some(id) means the effect already happened: local settlement only.
-    pub fn authorize(&self, sim: &Simulation, r: &Value, receipt: Option<&str>) -> Result<()> {
+    pub fn authorize(
+        &self,
+        ws: &Workspace,
+        sim: &Simulation,
+        r: &Value,
+        receipt: Option<&str>,
+    ) -> Result<()> {
         let dest = Self::destination(sim, r)?;
         let id = r["googleTaskId"].as_str().unwrap();
         if r["op"] == "calendarUpsert" {
@@ -209,7 +228,7 @@ impl Ledger {
                 return Ok(());
             }
             if id.is_empty() {
-                return self.check_insert_path(r["taskPath"].as_str().unwrap(), dest, receipt);
+                return self.check_insert_path(ws, r["taskPath"].as_str().unwrap(), dest, receipt);
             }
         }
         let entry = &self.0["events"][id];
@@ -257,7 +276,7 @@ impl Ledger {
                         && (entry["relPath"] == path || entry["relPath"] == target)),
                 "receipt event {id} has a conflicting ledger owner. Reconcile its destination and note path before replay"
             );
-            self.check_insert_path(&target, dest, Some(id))?;
+            self.check_insert_path(ws, &target, dest, Some(id))?;
             if target != path {
                 return Ok(vec![target]);
             }
@@ -413,7 +432,7 @@ fn validate_field(doc: &Document, key: &str, alias: &str) -> Result<()> {
 pub(crate) fn backref(doc: &Document) -> Option<String> {
     text(doc, "calendarEventId").or_else(|| text(doc, "calendar_event_id"))
 }
-fn calendar(doc: &Document) -> Option<String> {
+pub(crate) fn calendar(doc: &Document) -> Option<String> {
     text(doc, "calendarId").or_else(|| text(doc, "calendar_id"))
 }
 fn cancelled(doc: &Document) -> bool {
@@ -797,7 +816,7 @@ fn live_owner(
             if sim.live() {
                 ""
             } else {
-                ". Restore the original event link before replay"
+                ". Restore the original event link before replay, but only on a note without an event link"
             }
         )
     })
@@ -1196,7 +1215,7 @@ fn plan_sync(
                     && r["googleTaskId"] == event
                     && record.never_sent(sim)
                     && !record.web_action()
-                    && ledger.authorize(sim, r, None).is_ok()
+                    && ledger.authorize(ws, sim, r, None).is_ok()
                 {
                     require_parent(ws, r["taskPath"].as_str().unwrap())?;
                     superseded.insert(record.id().to_owned());
@@ -1238,7 +1257,7 @@ fn plan_sync(
         // Reread the notes if the scan missed a link.
         let links = unreadable.is_none().then_some(&links_after);
         let checked = after
-            .authorize(sim, r, None)
+            .authorize(&view, sim, r, None)
             .and_then(|()| after.validate_note(&view, sim, r, None, links));
         if let Err(error) = checked {
             holds
@@ -1299,7 +1318,7 @@ fn plan_sync(
     }
     actions.retain(|a| {
         if a.action == "insert"
-            && let Err(error) = ledger.check_insert_path(&a.rel_path, destination, None)
+            && let Err(error) = ledger.check_insert_path(&view, &a.rel_path, destination, None)
         {
             holds
                 .reasons
@@ -1313,7 +1332,7 @@ fn plan_sync(
     for record in records.iter().filter(|r| !r.calendar()) {
         holds.reasons.remove(record.id());
     }
-    (holds.claims).over_plan(&view, sim, records, &mut holds.reasons);
+    (holds.claims).over_plan(&view, sim, records, destination, &mut holds.reasons);
     let count = |kind: &str| actions.iter().filter(|a| a.action == kind).count();
     let counts = json!({
         "scanned": scanned, "unchanged": unchanged, "pending": count("pending"),
@@ -1408,7 +1427,7 @@ impl Workspace {
                 record["calendar"] = payload.clone();
             }
             ledger
-                .authorize(&sim, &record, None)
+                .authorize(self, &sim, &record, None)
                 .and_then(|()| ledger.validate_note(self, &sim, &record, None, Some(&plan.links)))
                 .map_err(claimed)?;
             if sim.live() {
