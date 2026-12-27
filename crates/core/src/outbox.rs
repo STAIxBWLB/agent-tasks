@@ -105,7 +105,7 @@ impl Record {
         fs::remove_file(&self.path).with_context(|| {
             let id = self.id();
             if self.data["status"] == "prepared" {
-                format!("cannot remove unsent prepared record {id}. Check outbox permissions and run google drain again")
+                format!("cannot remove unsent prepared record {id}. Check outbox permissions and run google drain --dry-run, which shows its next step")
             } else {
                 format!("cannot remove superseded record {id}. Check outbox permissions and run calendar sync --dry-run")
             }
@@ -218,9 +218,15 @@ impl Record {
         // A drain cannot finish a record that waits for a person, and could
         // send others. A confirmation needs the note until it settles.
         let next = if self.awaits_confirmation(sim) {
-            "Put the note back at that path and leave it there until this record is confirmed or released and shows synced, then move it. Do not run a drain before the confirmation or the release"
+            "Put the note back at that path and leave it there until this record is confirmed and shows synced, then move it. Do not run a drain before the confirmation".to_owned()
+        } else if sim.has_receipt(self.id()) {
+            format!(
+                "Put the note back at that path. {}. Then move it again",
+                self.settle_step()
+            )
         } else {
-            "Put the note back at that path, run google drain, then move it again"
+            let fixture = "Put the note back at that path, run google drain, then move it again";
+            self.remedy(sim, || fixture.to_owned())
         };
         Some(format!(
             "{} calendar upsert {} has no accessible note at {path:?}. {next}",
@@ -305,6 +311,35 @@ impl Record {
         }
     }
 
+    // The way out of a hold that sends. With gws docs/live-run.md does not
+    // allow it yet, so the record stays held (issue #52).
+    fn remedy(&self, sim: &Simulation, fixture: impl FnOnce() -> String) -> String {
+        if sim.live() {
+            self.not_yet()
+        } else {
+            fixture()
+        }
+    }
+
+    /// Every record that needs a call passes here, in a drain, in its view and
+    /// in calendar sync, after the reasons of the record itself. `google retry`
+    /// passes too, because the desktop app sends what it releases.
+    pub(crate) fn check_send(&self, sim: &Simulation) -> Result<()> {
+        ensure!(
+            sim.sends(),
+            "record {} needs a provider call, and atask makes none with provider: gws before issue #52, so it was not sent or changed. Leave the record, its notes and their links as they are",
+            self.id()
+        );
+        Ok(())
+    }
+
+    fn not_yet(&self) -> String {
+        format!(
+            "Keep record {} held: docs/live-run.md does not allow sending it before issue #52",
+            self.id()
+        )
+    }
+
     // The retry command as printed: an ID shaped like a flag goes after `--`.
     fn retry_command(&self) -> String {
         let id = self.id();
@@ -341,8 +376,15 @@ impl Record {
     }
 
     // Clearing the ID leaves an ordinary retryNeeded insert, so name the
-    // retry step when drain alone would hold it again.
-    fn link_retry_guidance(&self) -> String {
+    // retry step when drain alone would hold it again. With gws the record is
+    // always held, so the message names no step.
+    fn link_retry_guidance(&self, live: bool) -> String {
+        if live {
+            return format!(
+                "atask does not send it with provider: gws, whatever the notes link to. Leave the notes and their calendarEventId links as they are. {}",
+                self.not_yet()
+            );
+        }
         let next = if self.due() {
             "google drain again".to_owned()
         } else {
@@ -379,13 +421,14 @@ impl Record {
         if status == "prepared" {
             ensure!(
                 !retry,
-                "prepared record {id} cannot be retried. Check the original note and outbox, then run google drain instead"
+                "prepared record {id} cannot be retried. Check the original note and outbox, then run google drain --dry-run, which shows its next step"
             );
             let conflicts = self.preparation_conflicts(sim);
             ensure!(
                 conflicts.is_empty(),
-                "prepared record {id} has conflicting evidence ({}). Reconcile the original note with the outbox. Reset attempts to 0 and clear any error, retry time or receipt only after verifying the change was never sent. Then run google drain again",
-                conflicts.join(", ")
+                "prepared record {id} has conflicting evidence ({}). {}",
+                conflicts.join(", "),
+                self.remedy(sim, || "Reconcile the original note with the outbox. Reset attempts to 0 and clear any error, retry time or receipt only after verifying the change was never sent. Then run google drain again".into())
             );
         }
         ensure!(
@@ -404,7 +447,7 @@ impl Record {
         if self.link_retry(sim, ledger) {
             let reason = format!(
                 "saved event ID on {id} has no ledger entry or verified receipt. {}",
-                self.link_retry_guidance()
+                self.link_retry_guidance(sim.live())
             );
             bail!("{}", self.with_live_recovery(sim, reason));
         }
@@ -426,14 +469,18 @@ impl Record {
             };
             if !self.new_insert() && ledger.unbound(r) {
                 bail!(
-                    "record {id} has an unrecognized lastError and an uncertain outcome. Inspect it with google status. Its saved ID has no ledger binding, so retry cannot release it. Keep lastError in {} and reconcile ownership as docs/outbox-recovery.md Q1 describes before any replay",
-                    self.path.display()
+                    "record {id} has an unrecognized lastError and an uncertain outcome. Inspect it with google status. Its saved ID has no ledger binding, so retry cannot release it. {}",
+                    self.remedy(sim, || format!(
+                        "Keep lastError in {} and reconcile ownership as docs/outbox-recovery.md Q1 describes before any replay",
+                        self.path.display()
+                    ))
                 );
             }
-            let link = self.note_check();
+            // Only gws saves the next two errors.
             if crate::provider::permission_denied(error) {
                 bail!(
-                    "the provider refused the request of record {id}, so nothing was applied. Restore the access that lastError in google status names, then {link}clear lastError and run {next}"
+                    "the provider refused the request of record {id}, so nothing was applied. lastError in google status names the access to restore. {}",
+                    self.not_yet()
                 );
             }
             if error == crate::provider::NOT_FOUND {
@@ -447,13 +494,13 @@ impl Record {
                         format!(
                             "the {place} and the googleTaskId, and that the gws login can open the {place}. The note needs no check"
                         ),
-                        "If the item is already gone, nothing is left to delete, but no command settles the record yet, so keep it held",
+                        "If the item is already gone, nothing is left to delete, but no command settles the record yet",
                     )
                 } else if self.new_insert() {
                     (
                         format!("the {place}"),
                         format!("the {place} and that the gws login can open it"),
-                        "If it is gone for good, keep the record held and reconcile the note by hand",
+                        "If it is gone for good, reconcile the note by hand",
                     )
                 } else {
                     (
@@ -461,24 +508,34 @@ impl Record {
                         format!(
                             "the {place} and the googleTaskId, that the gws login can open them, and that the note still carries that ID"
                         ),
-                        "If it is gone for good, keep the record held and reconcile the note by hand",
+                        "If it is gone for good, reconcile the note by hand",
                     )
                 };
                 bail!(
-                    "the provider did not find {target} for record {id}, so nothing was applied. Sending the record again fails the same way until its target can be found. In google status check {check}. Once the target can be found again, {link}clear lastError and run {next}. {gone}"
+                    "the provider did not find {target} for record {id}, so nothing was applied. In google status check {check}. {gone}. {}",
+                    self.not_yet()
                 );
             }
             bail!(
-                "record {id} has an unrecognized lastError and an uncertain outcome. Inspect it with google status. Verify nothing was applied for this record, then {link}clear lastError and run {next}. If you cannot verify that, keep the record held"
+                "record {id} has an unrecognized lastError and an uncertain outcome. Inspect it with google status. {}",
+                self.remedy(sim, || format!(
+                    "Verify nothing was applied for this record, then {}clear lastError and run {next}. If you cannot verify that, keep the record held",
+                    self.note_check()
+                ))
             );
         }
         ensure!(
             !ledger.unbound(r),
-            "saved event ID on {id} has no matching receipt. Reconcile the event and restore its fixture receipt before running google drain"
+            "saved event ID on {id} has no matching receipt. {}",
+            self.remedy(sim, || {
+                "Reconcile the event and restore its fixture receipt before running google drain"
+                    .into()
+            })
         );
         ensure!(
             status != "syncing" || error.is_empty(),
-            "interrupted record {id} has an error and no receipt. Reconcile its fixture outcome before replay"
+            "interrupted record {id} has an error and no receipt. {}",
+            self.remedy(sim, || "Reconcile its fixture outcome before replay".into())
         );
         if status == "prepared" {
             return Ok(None);
@@ -491,9 +548,12 @@ impl Record {
         } else {
             ensure!(
                 status == "ready" || self.due(),
-                "record {id} is {status} and has no receipt. Verify no effect was committed, then {}run {} and google drain",
-                self.note_check(),
-                self.retry_command()
+                "record {id} is {status} and has no receipt. Inspect it with google status. {}",
+                self.remedy(sim, || format!(
+                    "Verify no effect was committed, then {}run {} and google drain",
+                    self.note_check(),
+                    self.retry_command()
+                ))
             );
         }
         Ok(None)
@@ -552,7 +612,7 @@ const SETTLE_ONLY: &str = "this record needs a provider call and a drain with --
 // The records a drain may settle or send. No names means every record. A
 // record that changed since its name was shown stops the whole drain.
 fn chosen(records: &[Record], named: &[String]) -> Result<BTreeSet<String>> {
-    const VIEW: &str = "Nothing was sent or changed. Run google drain --dry-run again, with --settle-only if this drain had it, and pass the names it shows";
+    const VIEW: &str = "Nothing was sent or changed. Run google drain --dry-run again, with --settle-only if this drain had it, and pass the names it shows.";
     if named.is_empty() {
         return Ok(records.iter().map(|r| r.id().to_owned()).collect());
     }
@@ -731,7 +791,7 @@ pub struct DrainReport {
 
 pub(crate) fn settlement_failed(record: &Record, error: &anyhow::Error) -> String {
     format!(
-        "receipt saved but local settlement failed: {error:#}. Repair the fixture and run {} to finish without another call",
+        "receipt saved but local settlement failed: {error:#}. Repair the cause and run {} to finish without another call",
         record.settle_command()
     )
 }
@@ -823,9 +883,12 @@ impl Holds {
                     && !sim.has_receipt(id)
                 {
                     format!(
-                        "saved task ID {} has no live link or receipt. Restore the matching receipt and run google drain. Without one, find the original note and put it back at {path:?} if it moved. If it has no googleTaskId and no other note carries this ID, put the ID back on it and run {}. If it has a different ID, or another note carries this one or is at that path, stop: keep the record held and reconcile both",
+                        "saved task ID {} has no live link or receipt. {}",
                         r["googleTaskId"],
-                        record.retry_command()
+                        record.remedy(sim, || format!(
+                            "Restore the matching receipt and run google drain. Without one, find the original note and put it back at {path:?} if it moved. If it has no googleTaskId and no other note carries this ID, put the ID back on it and run {}. If it has a different ID, or another note carries this one or is at that path, stop: keep the record held and reconcile both",
+                            record.retry_command()
+                        ))
                     )
                 } else {
                     match record.check_replay(sim, ledger, false) {
@@ -834,9 +897,9 @@ impl Holds {
                             "Check the receipt and note at {path:?}, then run {} to finish binding",
                             record.settle_command()
                         ),
-                        Ok(None) => format!(
+                        Ok(None) => record.remedy(sim, || format!(
                             "Check the saved task link at {path:?} and rerun google drain after binding"
-                        ),
+                        )),
                     }
                 };
                 // Freeze the block for this pass regardless of ID order. The
@@ -954,12 +1017,19 @@ impl Workspace {
                 let file = r.path.display().to_string();
                 let web_hold = r.web_hold(&sim);
                 let v = r.data;
+                // The present wording, so that no live record tells its reader
+                // to retry. The two texts of a fixture run keep their cause.
+                let error = v["lastError"].as_str().map(|e| match e {
+                    FAILED | RELEASED_DELETE if sim.live() => e.split_once(". ").unwrap().0,
+                    _ => crate::provider::present_wording(e),
+                });
                 // The destination and record file are what a held live
                 // record's recovery tells the operator to inspect.
                 json!({
                     "id": v["id"], "op": v["op"], "status": v["status"],
                     "googleTaskId": v["googleTaskId"], "attempts": v["attempts"],
-                    "lastError": v["lastError"], "nextRetryAt": v["nextRetryAt"],
+                    "lastError": error.map_or(v["lastError"].clone(), Value::from),
+                    "nextRetryAt": v["nextRetryAt"],
                     "calendarId": v["calendarId"], "googleTaskListId": v["googleTaskListId"],
                     "taskPath": v["taskPath"], "recordFile": file,
                     "intent": crate::simulation::intent(&v),
@@ -989,7 +1059,7 @@ impl Workspace {
         for key in ["googleTaskId", "googleTaskListId"] {
             ensure!(
                 doc.field(key).is_none_or(|v| v.is_string() || v.is_null()),
-                "invalid {key} in {path:?}. Restore a single ID or remove the field, then rerun google drain"
+                "invalid {key} in {path:?}. Restore a single ID or remove the field, then run google drain --dry-run again"
             );
         }
         Ok(doc)
@@ -1095,12 +1165,13 @@ impl Workspace {
     /// Record a live effect a person found applied after an unknown outcome.
     /// The record must have been attempted and be held without a receipt under
     /// a `provider_outcome_unknown:`, `provider_succeeded_local_commit_failed:`
-    /// or `write_back_failed:` marker. `expected_intent` must be the intent
-    /// `google status` showed, so the confirmation binds to that exact record
-    /// version. A saved ID must match `remote_id` exactly and already belong
-    /// to the record's note. The receipt uses the existing schema and is saved
-    /// only after every replay guard accepts it under the workspace lock;
-    /// drain then settles it locally without another call.
+    /// or `write_back_failed:` marker, or with the `previous attempt failed` of
+    /// atask 0.2.0. `expected_intent` must be the intent `google status`
+    /// showed, so the confirmation binds to that exact record version. A saved
+    /// ID must match `remote_id` exactly and already belong to the record's
+    /// note. The receipt uses the existing schema and is saved only after every
+    /// replay guard accepts it under the workspace lock; drain then settles it
+    /// locally without another call.
     pub fn confirm_applied(&self, id: &str, expected_intent: &str, remote_id: &str) -> Result<()> {
         let mut sim = Simulation::open(self, true)?;
         let record = self.records()?.into_iter().find(|r| r.id() == id);
@@ -1125,7 +1196,7 @@ impl Workspace {
         if !record.effect_unrecorded(&sim) || r["status"] == "prepared" {
             let next = match record.check_replay(&sim, &ledger, false) {
                 Err(reason) => format!("{reason:#}"),
-                Ok(_) => "Check its original note, then run google drain --dry-run, which shows what a drain does with every record. To leave the other records alone, pass google drain only the names it shows for the records to settle or send".into(),
+                Ok(_) => "Check its original note, then run google drain --dry-run, which shows what a drain does with every record. \"Choosing what a live drain settles\" in docs/live-run.md says which of them a drain may name".into(),
             };
             bail!(
                 "record {id} is not held with an unrecorded provider outcome, so it cannot be confirmed. {next}"
@@ -1155,16 +1226,18 @@ impl Workspace {
             },
             "remote ID for {id} must be the ID of the item this record created, or exactly its saved googleTaskId"
         );
+        // Before any advice to move the note: nothing settles this one yet.
+        ensure!(
+            record.new_insert() || !record.calendar() || ledger.owns(saved),
+            "saved event ID on {id} has no ledger entry, so this change cannot be confirmed. {}",
+            record.not_yet()
+        );
         // A receipt settles these without the checks a new call gets, so they
         // are made here. One already on disk may still follow a moved note.
         if let Some(reason) = record.missing_calendar_note(self, &sim) {
             bail!("{reason}");
         }
         record.check_task_list()?;
-        ensure!(
-            record.new_insert() || !record.calendar() || ledger.owns(saved),
-            "saved event ID on {id} has no ledger entry. Restore its ownership as docs/outbox-recovery.md Q1 describes before confirming"
-        );
         // The same match a replay needs (validate_task), so a note that only
         // shares the ID never vouches for a transition.
         if matches!(r["op"].as_str(), Some("complete" | "reopen")) {
@@ -1216,6 +1289,7 @@ impl Workspace {
         } else if let Some(reason) = holds.reasons.get(id) {
             anyhow::bail!("{reason}");
         }
+        record.check_send(&sim)?;
         if record.calendar() {
             ledger.authorize(&sim, &record.data, None)?;
         }
@@ -1372,13 +1446,19 @@ impl Workspace {
         }
         if record.link_retry(sim, ledger) {
             self.fixture_note(note)?;
-            let owner = ledger.confirmed_owner(self, sim, data).with_context(|| {
+            let reason = || {
                 format!(
                     "saved event ID on {} at {note:?} has no ledger entry or verified receipt. {}",
                     record.id(),
-                    record.link_retry_guidance()
+                    record.link_retry_guidance(sim.live())
                 )
-            })?;
+            };
+            let owner = ledger
+                .confirmed_owner(self, sim, data)
+                .with_context(reason)?;
+            // The queued fields may be older than the event, and nothing has
+            // compared them (issue #52).
+            ensure!(!sim.live(), reason());
             ensure!(
                 data["nextRetryAt"].is_null()
                     || data["nextRetryAt"]
@@ -1390,6 +1470,10 @@ impl Workspace {
             return Ok(Replay::LinkedPatch(owner));
         }
         let receipt = record.check_replay(sim, ledger, false)?;
+        // Dropping a preparation that never landed is not a call.
+        if receipt.is_none() && (data["status"] != "prepared" || self.prepared_landed(record)?) {
+            record.check_send(sim)?;
+        }
         self.fixture_note(note)?;
         if record.calendar() {
             ledger.authorize(sim, data, receipt.as_deref())?;
@@ -1439,14 +1523,9 @@ impl Workspace {
     /// provider call is held instead.
     pub fn drain(&self, named: &[String], settle_only: bool) -> Result<DrainReport> {
         let sim = Simulation::open(self, true)?;
-        let (flag, act) = if settle_only {
-            (" --settle-only", "settle")
-        } else {
-            ("", "send")
-        };
         ensure!(
             !sim.live() || !named.is_empty(),
-            "with provider gws, google drain takes only the records it is given, so nothing was sent or changed. Run `{atask} google drain --dry-run{flag}`, check the outcome of every record, then pass the name it shows for each record to {act}: `{atask} google drain{flag} -- NAME...`{note}",
+            "with provider gws a drain takes only the records it is given, so nothing was sent or changed. Run `{atask} google drain --dry-run --settle-only`, check the outcome of every record, then pass the name it shows for each record to settle: `{atask} google drain --settle-only -- NAME...`. A record that needs a call stays held with or without --settle-only, because atask makes no call with provider: gws before issue #52{note}",
             atask = command(&self.root),
             note = command_note(&self.root)
         );
@@ -1688,7 +1767,7 @@ impl Workspace {
                                         path,
                                         &old,
                                         new,
-                                        "task changed. Inspect the note before resuming google drain",
+                                        "task changed. Inspect the note, then run google drain --dry-run, which shows the next step",
                                     )
                                 })
                             })
@@ -1739,7 +1818,7 @@ fn discard_failure_names_the_recovery_command_for_each_status() {
     fs::create_dir(dir.path().join(".maru")).unwrap();
     fs::write(dir.path().join("atask-fixture.json"), "{}").unwrap();
     let ws = Workspace::open_fixture(dir.path()).unwrap();
-    let prepared = "cannot remove unsent prepared record pending. Check outbox permissions and run google drain again";
+    let prepared = "cannot remove unsent prepared record pending. Check outbox permissions and run google drain --dry-run, which shows its next step";
     let superseded = "cannot remove superseded record pending. Check outbox permissions and run calendar sync --dry-run";
     for (status, op, message) in [
         ("prepared", "upsert", prepared),

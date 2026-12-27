@@ -97,16 +97,26 @@ enum Command {
 #[derive(Subcommand)]
 enum CalendarCommand {
     /// Preview (--dry-run) or enqueue (--simulate) calendar operations.
+    ///
+    /// With provider: gws only the preview works until issue #52 is done.
     Sync {
         #[arg(
             long,
-            required_unless_present = "simulate",
+            required_unless_present_any = ["simulate", "plan"],
             conflicts_with = "simulate"
         )]
         dry_run: bool,
-        /// Enqueue; google drain sends it
+        /// Enqueue for google drain. Refused with provider: gws
         #[arg(long)]
         simulate: bool,
+        /// Publish only if the plan still has this --dry-run fingerprint
+        #[arg(
+            long,
+            value_name = "FINGERPRINT",
+            requires = "simulate",
+            conflicts_with = "dry_run"
+        )]
+        plan: Option<String>,
         #[arg(long)]
         destination: Option<String>,
     },
@@ -122,7 +132,7 @@ enum CalendarCommand {
 enum GoogleCommand {
     /// List outbox records and their states.
     Status,
-    /// Settle receipts, then send due records.
+    /// Settle receipts, then send due records (gws: settle only).
     Drain {
         /// Drain only these names from --dry-run (gws needs them).
         #[arg(value_name = "ID=INTENT")]
@@ -134,7 +144,7 @@ enum GoogleCommand {
         #[arg(long)]
         settle_only: bool,
     },
-    /// Release one record for the next drain.
+    /// Release one record for the next drain (refused with gws).
     Retry { id: String },
     /// Record a gws effect found applied after an unknown outcome.
     Confirm {
@@ -191,11 +201,14 @@ fn run(cli: Cli) -> Result<()> {
             let plan = match command {
                 CalendarCommand::Sync {
                     simulate,
+                    plan,
                     destination,
                     ..
-                } => serde_json::to_value(
-                    workspace.calendar_sync(destination.as_deref(), simulate)?,
-                )?,
+                } => serde_json::to_value(workspace.calendar_sync(
+                    destination.as_deref(),
+                    simulate,
+                    plan.as_deref(),
+                )?)?,
                 CalendarCommand::Bridge { destination, .. } => {
                     workspace.calendar_bridge(destination.as_deref())?
                 }

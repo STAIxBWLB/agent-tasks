@@ -69,7 +69,21 @@ fn calendar_previews_and_replay_match_the_cli() {
     }
     assert!(!root.join(OUTBOX).exists());
     assert_eq!(read(root, STATE), original);
-    let queued = server.call("atask_calendar_sync", json!({"mode":"simulate"}));
+    let refusal = server.refused(
+        "atask_calendar_sync",
+        json!({"mode":"simulate","plan":"other"}),
+    );
+    assert!(refusal.contains("reviewed"), "{refusal}");
+    assert!(!root.join(OUTBOX).exists());
+    let refusal = server.refused(
+        "atask_calendar_sync",
+        json!({"mode":"dry-run","plan":plan["fingerprint"]}),
+    );
+    assert!(refusal.contains("pass it with simulate"), "{refusal}");
+    let queued = server.call(
+        "atask_calendar_sync",
+        json!({"mode":"simulate","plan":plan["fingerprint"]}),
+    );
     assert_eq!(queued["counts"], plan["counts"]);
     let pending = server.call("atask_google_status", json!({}));
     assert_eq!(pending, cli(root, &["google", "status"]));

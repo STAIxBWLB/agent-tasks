@@ -64,10 +64,10 @@ const TOOLS: &[Tool] = &[
     },
     Tool {
         name: "atask_calendar_sync",
-        description: "Preview with dry-run or enqueue locally with simulate. Neither sends events.",
+        description: "Preview with dry-run or enqueue locally with simulate. Neither sends events. With provider: gws simulate is refused.",
         read_only: false,
         required: &["mode"],
-        optional: &["destination"],
+        optional: &["destination", "plan"],
     },
     Tool {
         name: "atask_calendar_bridge",
@@ -127,6 +127,9 @@ fn property(key: &str) -> Value {
         }
         "day" => {
             json!({"type":"string","description":"Explicit Today logical day (YYYY-MM-DD). Otherwise use desktop settings."})
+        }
+        "plan" => {
+            json!({"type":"string","description":"Only with simulate: the fingerprint of the reviewed dry-run plan."})
         }
         "mode" => json!({"type":"string","enum":["dry-run","simulate"]}),
         "bucket" => json!({"type":"string","enum":["active","backlog","archive","calendar"]}),
@@ -238,9 +241,11 @@ pub(super) fn call(root: &Path, name: &str, args: &Value) -> Result<Value> {
         }
         "atask_calendar_sync" => {
             let simulate = required("mode")? == "simulate";
-            return Ok(serde_json::to_value(
-                ws.calendar_sync(destination, simulate)?,
-            )?);
+            return Ok(serde_json::to_value(ws.calendar_sync(
+                destination,
+                simulate,
+                field("plan"),
+            )?)?);
         }
         "atask_calendar_bridge" => return ws.calendar_bridge(destination),
         "atask_google_status" => return Ok(serde_json::to_value(ws.status()?)?),
