@@ -180,6 +180,8 @@ enum GoogleCommand {
         /// States that you checked: the change left nothing unknown
         ///
         /// Not applied, not needed, or a note or the ledger still names it.
+        ///
+        /// Never for the delete of a gone event that the ledger still names.
         #[arg(long)]
         not_applied: bool,
     },

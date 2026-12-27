@@ -574,6 +574,24 @@ impl Workspace {
         checked.or_else(|error| self.ensure_unclaimed(doc).and(Err(error)))
     }
 
+    // The same for a note that the check knows by its path. One that cannot be
+    // read shows no claim, and nobody can edit it as it is.
+    fn claim_first_at(&self, path: &str, checked: Result<()>) -> Result<()> {
+        checked.or_else(|error| {
+            let raw = match self.projected(path) {
+                Some(text) => Some(text.clone()),
+                None => self
+                    .checked(path)
+                    .ok()
+                    .and_then(|p| fs::read_to_string(p).ok()),
+            };
+            match raw.and_then(|raw| Document::parse(&raw).ok()) {
+                Some(doc) => self.claim_first(&doc, Err(error)),
+                None => Err(error),
+            }
+        })
+    }
+
     fn allow_completion(&self, doc: &Document) -> Result<()> {
         const REFUSAL: &str =
             "maruCompletionRequired: review and accept completion in the Maru desktop app";

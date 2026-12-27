@@ -144,11 +144,7 @@ impl Ledger {
             let taken = Err(anyhow::anyhow!(
                 "calendar note {path:?} already has a ledger event {event}. Restore the backref to keep the event, then run calendar sync --dry-run again. Without it that preview shows the delete of the event, and this note gets no new event before that delete is synced"
             ));
-            // An unreadable note shows no claim, and nobody can edit it as it is.
-            return match read_replay_note(ws, path) {
-                Ok(doc) => ws.claim_first(&doc, taken),
-                Err(_) => taken,
-            };
+            return ws.claim_first_at(path, taken);
         }
         Ok(())
     }
@@ -683,7 +679,8 @@ fn calendar_note(ws: &Workspace, path: &str, next_step: &str) -> Result<Document
     };
     let doc = Document::parse(&raw)
         .with_context(|| format!("Repair the frontmatter in {path:?}, then {next_step}"))?;
-    validate_links(&doc).with_context(|| format!("check calendar fields in {path:?}"))?;
+    ws.claim_first(&doc, validate_links(&doc))
+        .with_context(|| format!("check calendar fields in {path:?}"))?;
     Ok(doc)
 }
 
@@ -843,11 +840,13 @@ fn check_other_backrefs(
     next: &str,
 ) -> Result<()> {
     let check = |current: &str| {
-        ensure!(
-            current == path,
+        if current == path {
+            return Ok(());
+        }
+        let linked = Err(anyhow::anyhow!(
             "event {id} is linked at {current:?}, and its queued path is {path:?}. {next}"
-        );
-        Ok(())
+        ));
+        ws.claim_first_at(current, linked)
     };
     if let Some(links) = links {
         return links

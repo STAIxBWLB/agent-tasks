@@ -6910,7 +6910,7 @@ mod gws_recovery {
     // Whether each command that explains the record offers its confirmation. This
     // reads the reason for this record alone. No command writes, except that the
     // drain settles other records and sends this one while its approval counts.
-    fn offers(root: &Path, id: &str) -> [bool; 5] {
+    fn offers(root: &Path, id: &str, unreadable: bool) -> [bool; 5] {
         let calendar = get(root, &record_path(id))["op"]
             .as_str()
             .unwrap()
@@ -6941,10 +6941,13 @@ mod gws_recovery {
             let writes = sent && args == DRAIN;
             assert_eq!(kept() != before, writes, "{args:?} and the files");
             let error = String::from_utf8(out.stderr).unwrap();
-            let unread = "atask: incomplete calendar scan.";
-            let text = if args == PREVIEW && error.starts_with(unread) {
+            let text = if args == PREVIEW && unreadable {
                 // A plan needs every note, so it names the unreadable one alone.
                 assert_eq!(out.status.code(), Some(1), "{error}");
+                assert!(
+                    error.starts_with("atask: incomplete calendar scan."),
+                    "{error}"
+                );
                 error
             } else if [VIEW, PREVIEW, DRAIN].contains(&args) {
                 assert_eq!(out.status.code(), Some(0), "{args:?}: {error}");
@@ -7063,7 +7066,7 @@ mod gws_recovery {
             // Some of these records no command reads at all.
             let readable = shipped_cli(root, STATUS).output().unwrap().status.success();
             let offered = if readable {
-                offers(root, &id)
+                offers(root, &id, *change == "unreadable note")
             } else {
                 [false; 5]
             };
@@ -7071,6 +7074,14 @@ mod gws_recovery {
             let mut expected = [*fits; 5];
             expected[1] &= op.starts_with("calendar");
             assert_eq!(offered, expected, "{at}");
+            if *fits {
+                let why = if op.ends_with("insert") {
+                    "which nothing can do before the ID is known"
+                } else {
+                    "confirm the record instead"
+                };
+                end_refused(root, &id, false, why);
+            }
             assert_eq!(snapshot(root), before, "{at}");
             if !readable {
                 continue;
@@ -7131,7 +7142,7 @@ mod gws_recovery {
                     save(root, &record_path(&id), &record);
 
                     let before = snapshot(root);
-                    let offers = offers(root, &id);
+                    let offers = offers(root, &id, false);
                     let (_outer, copied) = copy(root);
                     let accepted = confirm(&copied, &id, ODD);
                     let known = matches!(bound, "here" | "by key");
@@ -7272,27 +7283,27 @@ mod gws_recovery {
     fn a_claim_comes_before_the_advice_to_change_a_link() {
         const CLAIM: &str = ".maru/task-execution/t1.json";
         let stub = Stub::new();
-        let check = |root: &Path, key: &str, advice: &str| {
-            let claimed = fs::read_to_string(root.join(ONE)).unwrap();
-            put(
-                root,
-                ONE,
-                &claimed.replacen("---\n", "---\ntaskId: t1\n", 1),
-            );
-            let reasons = || {
-                let mut found = vec![];
-                for args in [VIEW, PREVIEW] {
-                    let report = shipped(root, args);
-                    found.extend(held_reason(&report, key));
-                }
-                assert!(!found.is_empty(), "{key}");
-                found
+        const BOTH: &[&[&str]] = &[VIEW, PREVIEW];
+        let check = |root: &Path, commands: &[&[&str]], key: &str, note: &str, advice: &str| {
+            let text = fs::read_to_string(root.join(note)).unwrap();
+            put(root, note, &text.replacen("---\n", "---\ntaskId: t1\n", 1));
+            // Each command names the reason itself, or the error stops it.
+            let reasons = || -> Vec<String> {
+                let reason = |args: &&[&str]| {
+                    let out = shipped_cli(root, args).output().unwrap();
+                    if !out.status.success() {
+                        return String::from_utf8(out.stderr).unwrap();
+                    }
+                    let report = serde_json::from_slice(&out.stdout).unwrap();
+                    held_reason(&report, key).unwrap_or_else(|| panic!("{args:?}: {report}"))
+                };
+                commands.iter().map(reason).collect()
             };
             for reason in reasons() {
                 assert!(reason.contains(advice), "{reason}");
             }
             for lifecycle in ["active", "released"] {
-                let claim = json!({"taskId":"t1","taskPath":ONE,"lifecycle":lifecycle});
+                let claim = json!({"taskId":"t1","taskPath":note,"lifecycle":lifecycle});
                 save(root, CLAIM, &claim);
                 for reason in reasons() {
                     assert!(
@@ -7313,7 +7324,7 @@ mod gws_recovery {
         save(root, &record_path(&id), &record);
         let note = fs::read_to_string(root.join(ONE)).unwrap();
         put(root, ONE, &note.replace("status: cancelled\n", ""));
-        check(root, &id, "remove that link");
+        check(root, BOTH, &id, ONE, "remove that link");
         let error = confirm(root, &id, ODD).unwrap_err();
         assert!(error.contains("execution claim"), "{error}");
 
@@ -7325,18 +7336,46 @@ mod gws_recovery {
         record["attempts"] = json!(1);
         save(root, &record_path(&id), &record);
         put(root, ONE, &linked_to("not an id"));
-        check(root, &id, "remove that link");
+        check(root, BOTH, &id, ONE, "remove that link");
 
         // A note that lost the link to its event in the ledger.
         let (tmp, id) = pending("calendar patch", &stub);
         let root = tmp.path();
         fs::remove_file(root.join(record_path(&id))).unwrap();
         put(root, ONE, TIMED);
-        check(
-            root,
-            &format!("calendarInsert:{ONE}"),
-            "Restore the backref",
-        );
+        let key = format!("calendarInsert:{ONE}");
+        check(root, &[PREVIEW], &key, ONE, "Restore the backref");
+
+        // Another note that links the event of a queued update too.
+        let (tmp, id) = pending("calendar patch", &stub);
+        let root = tmp.path();
+        put(root, TWO, &fs::read_to_string(root.join(ONE)).unwrap());
+        check(root, BOTH, &id, TWO, "is linked at");
+
+        // A note whose calendar field is no single value.
+        let (tmp, id) = pending("calendar delete", &stub);
+        let root = tmp.path();
+        put(root, TWO, "---\ncalendarEventId: [a, b]\n---\n");
+        check(root, BOTH, &id, TWO, "remove the field");
+
+        // Task checks that a live record only reaches after its own recovery:
+        // a delete whose task is still linked, a note that lost its ID, and one
+        // whose ID is no single value.
+        for (op, status, link, advice) in [
+            ("delete", "ready", "googleTaskId: T\n", "Reconcile the task"),
+            ("upsert", "syncing", "", "put the ID back"),
+            ("upsert", "ready", "googleTaskId: [T]\n", "remove the field"),
+        ] {
+            let tmp = pair();
+            let root = tmp.path();
+            let mut record = insert_record(false, "one", ONE);
+            record["op"] = json!(op);
+            record["status"] = json!(status);
+            record["googleTaskId"] = json!("T");
+            save(root, &record_path("one"), &record);
+            put(root, ONE, &format!("---\ntitle: Initial\n{link}---\n"));
+            check(root, &[VIEW], "one", ONE, advice);
+        }
     }
 
     // A moved note must come back, and the interrupted call still has to be

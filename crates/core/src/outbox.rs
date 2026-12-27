@@ -1103,11 +1103,13 @@ impl Holds {
                     && !record.awaits_confirmation(sim)
                     && !sim.has_receipt(id)
                 {
-                    format!(
+                    let lost = anyhow::anyhow!(
                         "saved task ID {} has no live link or receipt. Restore the matching receipt and run google drain. Without one, find the original note and put it back at {path:?} if it moved. If it has no googleTaskId and no other note carries this ID, put the ID back on it and run {}. If it has a different ID, or another note carries this one or is at that path, stop: keep the record held and reconcile both",
                         r["googleTaskId"],
                         record.retry_command()
-                    )
+                    );
+                    let named = ws.claim_first_at(path, Err(lost));
+                    named.unwrap_err().to_string()
                 } else {
                     match record.check_replay(ws, sim, ledger, false) {
                         Err(error) => error.to_string(),
@@ -1275,10 +1277,15 @@ impl Workspace {
             "cannot verify task links in {path:?}. Expand the YAML merge before replay"
         );
         for key in ["googleTaskId", "googleTaskListId"] {
-            ensure!(
-                doc.field(key).is_none_or(|v| v.is_string() || v.is_null()),
-                "invalid {key} in {path:?}. Restore a single ID or remove the field, then run google drain --dry-run again"
-            );
+            if doc
+                .field(key)
+                .is_some_and(|v| !v.is_string() && !v.is_null())
+            {
+                let invalid = Err(anyhow::anyhow!(
+                    "invalid {key} in {path:?}. Restore a single ID or remove the field, then run google drain --dry-run again"
+                ));
+                self.claim_first(&doc, invalid)?;
+            }
         }
         Ok(doc)
     }
@@ -1670,16 +1677,18 @@ impl Workspace {
             }
             let recorded = data["googleTaskListId"].as_str();
             if deleting {
-                ensure!(
-                    distinct_task_lists(recorded, text(&doc, "googleTaskListId").as_deref()),
-                    "task is still linked at {path:?}. Reconcile the task and list links before deleting"
-                );
+                if !distinct_task_lists(recorded, text(&doc, "googleTaskListId").as_deref()) {
+                    let linked = Err(anyhow::anyhow!(
+                        "task is still linked at {path:?}. Reconcile the task and list links before deleting"
+                    ));
+                    self.claim_first(&doc, linked)?;
+                }
             } else if task_list(text(&doc, "googleTaskListId").as_deref()) == task_list(recorded) {
+                self.ensure_unclaimed(&doc)?;
                 ensure!(
                     found.is_none(),
                     "ambiguous task. Reconcile duplicate Google task links before replay"
                 );
-                self.ensure_unclaimed(&doc)?;
                 found = Some(Status::explicit(&doc).context(
                     "missing or invalid transition status. Check the current task before replay",
                 )?);
