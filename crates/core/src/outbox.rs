@@ -843,11 +843,16 @@ pub(crate) fn settlement_failed(record: &Record, error: &anyhow::Error) -> Strin
     )
 }
 
+fn waits_for(id: &str, reason: &str) -> String {
+    format!("insert {id} remains unresolved. {reason}")
+}
+
 #[derive(Default)]
 pub(crate) struct Holds {
     pub reasons: BTreeMap<String, String>,
-    pub calendar_insert: Option<String>,
-    task_insert: Option<String>,
+    /// The ID of the first unfinished insert, and why the others wait for it.
+    pub calendar_insert: Option<(String, String)>,
+    task_insert: Option<(String, String)>,
 }
 
 impl Holds {
@@ -857,8 +862,27 @@ impl Holds {
         } else {
             &mut self.task_insert
         };
-        blocker
-            .get_or_insert_with(|| format!("insert {} remains unresolved. {reason}", record.id()));
+        blocker.get_or_insert_with(|| (record.id().into(), waits_for(record.id(), reason)));
+    }
+
+    // Other inserts repeat the reason of the one they wait for, so it has to be
+    // the reason shown there: behind a web receipt, one without release steps.
+    pub fn share_waits(
+        &mut self,
+        unsettled: &[Unsettled],
+        ws: &Workspace,
+        sim: &Simulation,
+        ledger: &Ledger,
+        records: &[Record],
+    ) {
+        let blockers = [&mut self.calendar_insert, &mut self.task_insert];
+        for (id, why) in blockers.into_iter().flatten() {
+            let held = self.reasons.get(id).map(String::as_str);
+            let record = records.iter().find(|r| r.id() == id).unwrap();
+            if let Some(reason) = Unsettled::blocks(unsettled, ws, sim, ledger, record, held) {
+                *why = waits_for(id, &reason);
+            }
+        }
     }
 
     pub fn reason(&self, record: &Record) -> Option<&str> {
@@ -868,11 +892,12 @@ impl Holds {
         if !record.new_insert() {
             return None;
         }
-        if record.calendar() {
-            self.calendar_insert.as_deref()
+        let blocker = if record.calendar() {
+            &self.calendar_insert
         } else {
-            self.task_insert.as_deref()
-        }
+            &self.task_insert
+        };
+        blocker.as_ref().map(|(_, why)| why.as_str())
     }
 
     pub fn inspect<'a>(
@@ -1681,6 +1706,7 @@ impl Workspace {
         for receipts in [true, false] {
             if !receipts {
                 holds = Holds::inspect(self, &sim, &ledger, &records);
+                holds.share_waits(&unsettled, self, &sim, &ledger, &records);
             }
             for record in &mut records {
                 if record.data["status"] == "synced"

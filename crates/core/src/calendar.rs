@@ -888,6 +888,7 @@ fn plan_sync(
     }
     let left = records.iter().filter(|r| !settled.contains(r.id()));
     let mut holds = Holds::inspect(&view, sim, &after, left);
+    holds.share_waits(&unsettled, &view, sim, &after, records);
     holds.reasons.extend(failed);
     for record in pending.iter().filter(|r| !sim.has_receipt(r.id())) {
         let held = holds.reason(record);

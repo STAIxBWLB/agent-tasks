@@ -7972,6 +7972,21 @@ fn preview_reads_the_links_a_receipt_will_write() {
     ok(root, PUBLISH);
     assert_eq!(snapshot(root), before);
     assert_eq!(ok(root, DRAIN)["synced"], json!(["aa", "bb"]));
+
+    // The link the receipt writes back also holds a deletion of its event,
+    // which the note on disk does not show yet.
+    put(root, ONE, TIMED);
+    fs::remove_file(root.join(LEDGER)).unwrap();
+    save(root, &record_path("aa"), &insert);
+    patch["op"] = json!("calendarDelete");
+    save(root, &record_path("bb"), &patch);
+    let calls = call_count(root);
+    let plan = ok(root, PREVIEW);
+    let why = plan["held"]["bb"].as_str().expect("held in the preview");
+    let report = viewed_drain(root, &[]);
+    assert_eq!(report["synced"], json!(["aa"]), "{report}");
+    assert_eq!(report["held"]["bb"], why);
+    assert_eq!(call_count(root), calls);
 }
 
 const WEB: &str = "8a3c5f0e-7a51-4c0b-9b1e-2f6d0c4b9a17";
@@ -8208,6 +8223,13 @@ fn a_web_record_with_a_receipt_stays_held() {
     }
 }
 
+const RELEASE_STEPS: [&str; 4] = [
+    "clear lastError",
+    "google retry",
+    "google drain",
+    "google confirm",
+];
+
 // The guide keeps both records while a web receipt waits, so the hold names
 // what else is wrong with the later one but no step to release it.
 #[test]
@@ -8241,13 +8263,39 @@ fn a_record_behind_a_web_receipt_gets_no_release_step() {
         let (first, own) = why.split_once(". Also: ").expect(why);
         assert!(first.contains("Leave both records as they are"), "{why}");
         assert!(own.contains("record b has "), "{why}");
-        for step in [
-            "clear lastError",
-            "google retry",
-            "google drain",
-            "google confirm",
-        ] {
+        for step in RELEASE_STEPS {
             assert!(!own.contains(step), "{step}: {why}");
+        }
+    }
+}
+
+// Another insert repeats the reason of the first unfinished one. With the ID
+// of the web record last, that reason is set before the receipt is considered.
+#[test]
+fn an_insert_that_waits_for_one_behind_a_web_receipt_gets_no_release_step() {
+    for calendar in [false, true] {
+        let tmp = pair();
+        let root = tmp.path();
+        let first = insert_record(calendar, "z", ONE);
+        save(root, &record_path("z"), &first);
+        ok(root, DRAIN);
+        save(root, &record_path("z"), &web(first));
+        let mut stuck = insert_record(calendar, "b", ONE);
+        stuck["status"] = json!("authBlocked");
+        stuck["attempts"] = json!(1);
+        save(root, &record_path("c"), &insert_record(calendar, "c", TWO));
+        for error in ["odd", "provider_outcome_unknown: x"] {
+            stuck["lastError"] = json!(error);
+            save(root, &record_path("b"), &stuck);
+            let names = [name_of(root, "b"), name_of(root, "c")];
+            let report = viewed_drain(root, &[&names[0], &names[1]]);
+            let held = |id: &str| report["held"][id].as_str().unwrap();
+            assert!(held("b").contains("record z has a receipt"), "{report}");
+            let waits = format!("insert b remains unresolved. {}", held("b"));
+            assert_eq!(held("c"), waits);
+            for step in RELEASE_STEPS {
+                assert!(!waits.contains(step), "{step}: {waits}");
+            }
         }
     }
 }

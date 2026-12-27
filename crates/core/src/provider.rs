@@ -667,9 +667,13 @@ impl<'de> Visitor<'de> for RepeatedVisitor {
         ];
         let (mut repeated, mut seen) = (false, Vec::new());
         while let Some((key, value)) = map.next_entry::<String, Repeated>()? {
-            repeated |= value.0 || seen.contains(&key);
+            repeated |= value.0;
             if OUTCOME.contains(&key.as_str()) {
-                seen.push(key);
+                if seen.contains(&key) {
+                    repeated = true;
+                } else {
+                    seen.push(key);
+                }
             }
         }
         Ok(Repeated(repeated))
