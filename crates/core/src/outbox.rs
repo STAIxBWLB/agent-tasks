@@ -377,7 +377,7 @@ impl Record {
     fn check_payload(&self) -> Result<()> {
         ensure!(
             self.data["op"] != "upsert" || self.data["payload"]["title"].is_string(),
-            "missing task upsert payload. Repair the outbox before replay"
+            "payload.title of the task upsert is missing or not a string. Restore it in the record file before replay"
         );
         Ok(())
     }
@@ -740,6 +740,28 @@ impl Unsettled {
                 || one_list && self.items.iter().any(|id| other.items.contains(id)))
     }
 
+    // The receipt of a web record that this one waits for, directly or behind
+    // others, if any. Until the desktop settles that, no step for this one helps.
+    fn behind_web<'a>(&'a self, unsettled: &'a [Self]) -> Option<&'a Self> {
+        let mut reached = vec![self];
+        let mut next = 0;
+        while let Some(&this) = reached.get(next) {
+            if this.web {
+                return Some(this);
+            }
+            for u in unsettled {
+                if u.id < this.id
+                    && (u.mismatched || u.shares(this))
+                    && reached.iter().all(|r| r.id != u.id)
+                {
+                    reached.push(u);
+                }
+            }
+            next += 1;
+        }
+        None
+    }
+
     /// Why a record has to wait, if it does: for one of these receipts or for
     /// `held`, the reason it already has. Receipts settle in the order of their
     /// IDs, and calls come after them. A changed record is named first, because
@@ -768,13 +790,14 @@ impl Unsettled {
             .filter(|u| !settles || u.id < this.id)
             .filter(|u| u.mismatched || (held.is_none() || u.web) && u.shares(&this))
             .collect();
-        let behind_web = blocking.iter().any(|u| u.web);
+        let behind_web = blocking.iter().any(|u| u.behind_web(unsettled).is_some());
         let first = blocking
             .into_iter()
             .min_by_key(|u| (!u.mismatched, !u.web, &u.id));
         let Some(first) = first else {
             return held;
         };
+        let first = first.reason(unsettled);
         // Settling the other one does not settle this one's own outcome.
         let own = held.or_else(|| {
             let r = &record.data;
@@ -787,14 +810,26 @@ impl Unsettled {
         Some(match own {
             // No step for this record helps while the desktop holds the other.
             Some(own) if behind_web && record.web_hold(sim).is_none() => {
-                format!("{}. Also: {}", first.reason(), first_sentence(&own))
+                format!("{first}. Also: {}", first_sentence(&own))
             }
-            Some(own) => format!("{}. Also: {own}", first.reason()),
-            None => first.reason(),
+            Some(own) => format!("{first}. Also: {own}"),
+            None => first,
         })
     }
 
-    fn reason(&self) -> String {
+    fn reason(&self, unsettled: &[Self]) -> String {
+        if let Some(web) = self.behind_web(unsettled).filter(|_| !self.web) {
+            return format!(
+                "record {} {}. It waits for record {}, which belongs to a web action of the desktop app (Maru), so atask does not settle either. Leave all of these records as they are. {WEB_RISK}",
+                self.id,
+                if self.mismatched {
+                    "no longer matches its receipt, so what its call changed is unknown and other records wait for it"
+                } else {
+                    "has a receipt for the same note or item and is not settled, so this record waits for it"
+                },
+                web.id
+            );
+        }
         if self.web {
             return format!(
                 "record {} has a receipt and belongs to a web action of the desktop app (Maru), so atask does not settle it, and {} for it. Leave both records as they are. {WEB_RISK}",
@@ -1300,7 +1335,7 @@ impl Workspace {
                 .any(|q| v.starts_with(*q) && v.ends_with(*q));
             !quoted
                 && v.trim() == v
-                && !v.contains(char::is_control)
+                && !v.contains(|c: char| c.is_control() || matches!(c, '\u{2028}' | '\u{2029}'))
                 && v.bytes().any(|b| b.is_ascii_alphanumeric())
         };
         let saved = r["googleTaskId"].as_str().unwrap();

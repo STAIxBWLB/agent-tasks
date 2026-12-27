@@ -3414,6 +3414,8 @@ fn malformed_unrelated_notes_do_not_prevent_completion_or_reopening() {
         let mut record = task_delete(op, "g1");
         record["op"] = json!(op);
         save(root, &record_path(op), &record);
+        // The calendar plan reads every note, so it cannot be made.
+        refusal(root, PREVIEW);
         assert_eq!(viewed_drain(root, &[])["synced"], json!([op]));
         assert_eq!(get(root, STATE)["tasks"]["g1"]["status"], remote);
     }
@@ -7074,7 +7076,14 @@ mod gws_recovery {
     // character in it is never accepted.
     #[test]
     fn a_saved_id_with_a_control_character_is_not_confirmed() {
-        for saved in ["e\u{0}vt", "e\nvt", "e\u{7f}vt", "e\u{9b}vt"] {
+        for saved in [
+            "e\u{0}vt",
+            "e\nvt",
+            "e\u{7f}vt",
+            "e\u{9b}vt",
+            "e\u{2028}vt",
+            "e\u{2029}vt",
+        ] {
             let stub = Stub::new();
             let (tmp, id) = pending("task delete", &stub);
             let root = tmp.path();
@@ -8362,6 +8371,69 @@ fn an_insert_that_waits_for_a_receipt_behind_a_web_receipt_gets_no_release_step(
     }
     // Also when only the one that waits is named.
     assert_eq!(viewed_drain(root, &[&c])["held"]["c"], waits);
+    // Restoring and settling b does not help either once it was changed: the
+    // receipt of a still comes first.
+    let mut changed = insert.clone();
+    changed["payload"]["title"] = json!("changed");
+    save(root, &record_path("b"), &changed);
+    let b = name_of(root, "b");
+    for names in [&[&b, &c][..], &[&c]] {
+        let names: Vec<&str> = names.iter().map(|n| n.as_str()).collect();
+        let report = viewed_drain(root, &names);
+        let why = report["held"]["c"].as_str().unwrap();
+        assert!(
+            why.contains("record b no longer matches its receipt")
+                && why.contains("It waits for record a"),
+            "{why}"
+        );
+        for step in RELEASE_STEPS
+            .into_iter()
+            .chain(["Restore", "--settle-only"])
+        {
+            assert!(!why.contains(step), "{step}: {why}");
+        }
+    }
+}
+
+// The web receipt can also be further up: the last record shares its item with
+// the one before it only.
+#[test]
+fn a_record_behind_another_that_waits_for_a_web_receipt_gets_no_release_step() {
+    let tmp = pair();
+    let root = tmp.path();
+    put(
+        root,
+        TWO,
+        "---
+googleTaskId: g2
+googleTaskListId: list
+---
+",
+    );
+    let mut last = task_upsert("g2");
+    last["id"] = json!("c");
+    last["taskPath"] = json!(TWO);
+    last["googleTaskListId"] = json!("list");
+    save(root, &record_path("a"), &web(task_delete("a", "g1")));
+    save(root, &record_path("b"), &task_delete("b", "g2"));
+    save(root, &record_path("c"), &last);
+    let mut state = get(root, STATE);
+    for (id, item) in [("a", "g1"), ("b", "g2")] {
+        let name = name_of(root, id);
+        let intent = name.split_once('=').unwrap().1;
+        state["receipts"][id] = json!({"intent":intent,"result":item});
+    }
+    save(root, STATE, &state);
+    let c = name_of(root, "c");
+    let report = viewed_drain(root, &[&c]);
+    let why = report["held"]["c"].as_str().unwrap();
+    assert!(
+        why.contains("record b has a receipt") && why.contains("It waits for record a"),
+        "{why}"
+    );
+    for step in RELEASE_STEPS.into_iter().chain(["Repair", "--settle-only"]) {
+        assert!(!why.contains(step), "{step}: {why}");
+    }
 }
 
 // Issue #43. The desktop dropped nothing and nothing was sent, so only the
@@ -9178,7 +9250,7 @@ fn gws_shipped_sends_and_publishes_nothing() {
     damaged = ready.clone();
     damaged["op"] = json!("upsert");
     save(root, &record_path("complete"), &damaged);
-    holds("complete", "missing task upsert payload");
+    holds("complete", "payload.title of the task upsert is missing");
     save(root, &record_path("complete"), &ready);
 
     // A call that failed before is held as it was, and cannot be released.
