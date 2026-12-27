@@ -4241,9 +4241,6 @@ fn confirmed_patch_keeps_its_owner_after_a_known_failure() {
     converged(root, 2, 1);
 }
 
-// Issue #19: the gws provider, exercised only through a stub executable in a
-// temp dir. No test runs the real gws binary or reaches an account.
-#[cfg(unix)]
 fn refusal(root: &Path, args: &[&str]) -> String {
     let out = cli(root, args).output().unwrap();
     assert!(!out.status.success(), "{args:?}");
@@ -4252,6 +4249,8 @@ fn refusal(root: &Path, args: &[&str]) -> String {
     error
 }
 
+// Issue #19: the gws provider, exercised only through a stub executable in a
+// temp dir. No test runs the real gws binary or reaches an account.
 #[cfg(unix)]
 mod gws_stub {
     use super::*;
