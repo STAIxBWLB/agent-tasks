@@ -456,7 +456,8 @@ fn viewed(root: &Path, drain: &[&str], named: &[&str]) -> Value {
     report
 }
 // Every drain is also a check that the preview just before it listed the same
-// holds. Use run where a call in that drain causes the hold.
+// holds. Use run where a call in that drain causes the hold, and viewed_drain
+// where a note no scan can read stops the calendar preview.
 fn ok(root: &Path, args: &[&str]) -> Value {
     if args != DRAIN {
         return run(root, args);
@@ -464,9 +465,11 @@ fn ok(root: &Path, args: &[&str]) -> Value {
     let preview = cli(root, PREVIEW).output().unwrap();
     let queued = snapshot(&root.join(OUTBOX));
     let report = viewed_drain(root, &[]);
-    if !preview.status.success() {
-        return report;
-    }
+    assert!(
+        preview.status.success(),
+        "{}",
+        String::from_utf8_lossy(&preview.stderr)
+    );
     let plan: Value = serde_json::from_slice(&preview.stdout).unwrap();
     for raw in queued.values() {
         let Ok(r) = serde_json::from_slice::<Value>(raw) else {
@@ -496,9 +499,19 @@ fn run(root: &Path, args: &[&str]) -> Value {
     report
 }
 fn held(root: &Path, id: &str, why: &str) -> Value {
+    held_by(root, id, why, |root| ok(root, DRAIN))
+}
+
+// A note that cannot be read stops the calendar preview, but not the drain.
+fn held_unscanned(root: &Path, id: &str, why: &str) -> Value {
+    refusal(root, PREVIEW);
+    held_by(root, id, why, |root| viewed_drain(root, &[]))
+}
+
+fn held_by(root: &Path, id: &str, why: &str, drain: fn(&Path) -> Value) -> Value {
     let record = record_path(id);
     let before = fs::read(root.join(&record)).unwrap();
-    let report = ok(root, DRAIN);
+    let report = drain(root);
     assert!(
         report["held"][id].as_str().is_some_and(|s| s.contains(why)),
         "{report}"
@@ -1923,7 +1936,7 @@ fn merged_ownership_and_times_never_become_insert_or_delete_candidates() {
     save(root, &record_path("obsolete"), &deletion);
     put(root, path, merge);
     let before = snapshot(root);
-    held(root, "obsolete", "YAML merge");
+    held_unscanned(root, "obsolete", "YAML merge");
     assert_eq!(before, snapshot(root));
 }
 
@@ -2039,7 +2052,7 @@ fn malformed_upsert_names_the_repair_target() {
             "taskPath":ONE, "googleTaskId":"separate"
         }),
     );
-    let report = held(root, "patch", "repair YAML frontmatter");
+    let report = held_unscanned(root, "patch", "repair YAML frontmatter");
     assert_eq!(report["synced"], json!(["transition"]));
     assert!(
         report["held"]["patch"]
@@ -2859,7 +2872,7 @@ fn task_upsert_requires_explicit_links_before_using_a_merged_note() {
     put(root, note, merged);
     save(root, &record_path("patch"), &task_upsert(""));
     let before = snapshot(root);
-    held(root, "patch", "YAML merge");
+    held_unscanned(root, "patch", "YAML merge");
     assert_eq!(before, snapshot(root));
     assert_eq!(get(root, STATE)["calls"], json!([]));
     put(
@@ -3401,7 +3414,9 @@ fn malformed_unrelated_notes_do_not_prevent_completion_or_reopening() {
         let mut record = task_delete(op, "g1");
         record["op"] = json!(op);
         save(root, &record_path(op), &record);
-        assert_eq!(ok(root, DRAIN)["synced"], json!([op]));
+        // The calendar plan reads every note, so it cannot be made.
+        refusal(root, PREVIEW);
+        assert_eq!(viewed_drain(root, &[])["synced"], json!([op]));
         assert_eq!(get(root, STATE)["tasks"]["g1"]["status"], remote);
     }
     assert_eq!(get(root, STATE)["calls"].as_array().unwrap().len(), 2);
@@ -3436,7 +3451,7 @@ fn malformed_calendar_note_names_the_repair_and_drain_step() {
     let id = record["id"].as_str().unwrap();
     put(root, ONE, "---\ntitle: [\n---\n");
     let before = snapshot(root);
-    let report = held(root, id, ONE);
+    let report = held_unscanned(root, id, ONE);
     let reason = report["held"][id].as_str().unwrap();
     assert!(reason.contains("frontmatter") && reason.contains("google drain"));
     assert_eq!(snapshot(root), before);
@@ -3544,10 +3559,17 @@ fn missing_transition_names_the_unreadable_note_and_repair() {
         let mut record = task_delete(op, "123");
         record["op"] = json!(op);
         save(root, &record_path(op), &record);
-        for note in ["---\ngoogleTaskId: 123\n---\n", "---\ntitle: [\n---\n"] {
+        for (scanned, note) in [
+            (true, "---\ngoogleTaskId: 123\n---\n"),
+            (false, "---\ntitle: [\n---\n"),
+        ] {
             put(root, TWO, note);
             let before = snapshot(root);
-            let report = held(root, op, "task not found");
+            let report = if scanned {
+                held(root, op, "task not found")
+            } else {
+                held_unscanned(root, op, "task not found")
+            };
             let reason = report["held"][op].as_str().unwrap();
             assert!(reason.contains(TWO), "{reason}");
             assert!(
@@ -4221,9 +4243,6 @@ fn confirmed_patch_keeps_its_owner_after_a_known_failure() {
     converged(root, 2, 1);
 }
 
-// Issue #19: the gws provider, exercised only through a stub executable in a
-// temp dir. No test runs the real gws binary or reaches an account.
-#[cfg(unix)]
 fn refusal(root: &Path, args: &[&str]) -> String {
     let out = cli(root, args).output().unwrap();
     assert!(!out.status.success(), "{args:?}");
@@ -4232,6 +4251,8 @@ fn refusal(root: &Path, args: &[&str]) -> String {
     error
 }
 
+// Issue #19: the gws provider, exercised only through a stub executable in a
+// temp dir. No test runs the real gws binary or reaches an account.
 #[cfg(unix)]
 mod gws_stub {
     use super::*;
@@ -6131,6 +6152,72 @@ mod gws_recovery {
         }
     }
 
+    #[test]
+    fn the_calendar_preview_shares_the_wait_behind_a_web_receipt() {
+        let stub = Stub::new();
+        let tmp = live(&json!({"notes":{(ONE):TIMED,(TWO):TIMED}}), &stub);
+        let root = tmp.path();
+        let first = insert_record(true, "z", ONE);
+        save(root, &record_path("z"), &first);
+        assert_eq!(ok(root, DRAIN)["synced"], json!(["z"]));
+        save(root, &record_path("z"), &web(first));
+        let mut stuck = insert_record(true, "b", ONE);
+        stuck["status"] = json!("authBlocked");
+        stuck["attempts"] = json!(1);
+        save(root, &record_path("c"), &insert_record(true, "c", TWO));
+        for error in ["odd", MARKERS[0], MARKERS[1], MARKERS[2]] {
+            stuck["lastError"] = json!(error);
+            save(root, &record_path("b"), &stuck);
+            let plan = ok(root, PREVIEW);
+            let report = viewed_drain(root, &[]);
+            for id in ["b", "c"] {
+                let why = report["held"][id].as_str().unwrap();
+                assert!(why.contains("record z has a receipt"), "{report}");
+                assert_eq!(plan["held"][id], why, "{error}");
+                super::no_release_step(why);
+            }
+        }
+    }
+
+    // Neither task is listed in the plan, but both decide what it says.
+    #[test]
+    fn the_calendar_preview_gives_no_step_while_a_web_task_receipt_waits() {
+        let stub = Stub::new();
+        let tmp = live(&json!({"notes":{(ONE):TIMED,(TWO):TIMED}}), &stub);
+        let root = tmp.path();
+        let mut receipts = json!({"schema":"atask.gws-receipts.v1","receipts":{}});
+        for id in ["a", "b"] {
+            save(root, &record_path(id), &super::task_delete(id, "task-1"));
+            let name = name_of(root, id);
+            let intent = name.split_once('=').unwrap().1;
+            receipts["receipts"][id] = json!({"intent":intent,"result":"task-1"});
+        }
+        save(root, GWS_RECEIPTS, &receipts);
+        save(root, &record_path("c"), &insert_record(true, "c", TWO));
+        let mut changed = super::task_delete("b", "other");
+        changed["taskPath"] = json!(MOVED);
+        save(root, &record_path("b"), &changed);
+        for is_web in [false, true] {
+            let first = super::task_delete("a", "task-1");
+            let first = if is_web { web(first) } else { first };
+            save(root, &record_path("a"), &first);
+            let plan = ok(root, PREVIEW);
+            assert_eq!(plan["held"].as_object().unwrap().len(), 1, "{plan}");
+            let view = ok(root, VIEW);
+            let rows = view["records"].as_array().unwrap();
+            let row = rows.iter().find(|r| r["id"] == "c").unwrap();
+            let why = row["reason"].as_str().unwrap();
+            assert_eq!(plan["held"]["c"], why);
+            assert!(why.contains("record b no longer matches"), "{why}");
+            assert_eq!(why.contains("--settle-only"), !is_web, "{why}");
+            if is_web {
+                super::no_release_step(why);
+                let report = viewed_drain(root, &[&name_of(root, "c")]);
+                assert_eq!(report["held"]["c"], why);
+            }
+        }
+    }
+
     // A record that was changed after its call no longer says what that was for,
     // whichever field was changed. Until it is restored it holds every call and
     // every later receipt, tasks and calendar events alike.
@@ -6833,6 +6920,7 @@ mod gws_recovery {
     #[test]
     fn an_unbound_event_waiting_for_a_retry_stays_held() {
         const MOVED: &str = "tasks/active/three.md";
+        const TIME: &str = "'2026-07-21T10:00:00Z'";
         let stub = Stub::new();
         let (tmp, id) = pending("calendar unbound", &stub);
         let root = tmp.path();
@@ -6851,14 +6939,17 @@ mod gws_recovery {
         let inactive = own.replacen("---\n", "---\nstatus: cancelled\n", 1);
         let foreign = own.replacen("---\n", "---\ncalendarId: readonly\n", 1);
         let calls = stub.calls().len();
-        for (one, two, ledger, cause) in [
-            (TIMED, None, &ledger, ""),
-            (&own, None, &ledger, ""),
-            (&linked(TIMED, "evt-new"), None, &ledger, ""),
-            (&own, Some(&own), &ledger, "duplicate backref for"),
-            (&inactive, None, &ledger, "is inactive"),
-            (&foreign, None, &ledger, "targets another calendar"),
-            (&own, None, &taken, "already has a ledger event evt-other"),
+        let all_day = linked_to(&event).replace(TIME, "'2026-07-21'");
+        assert_ne!(all_day, own);
+        for (one, two, ledger) in [
+            (TIMED, None, &ledger),
+            (&own, None, &ledger),
+            (&linked(TIMED, "evt-new"), None, &ledger),
+            (&own, Some(&own), &ledger),
+            (&inactive, None, &ledger),
+            (&foreign, None, &ledger),
+            (&all_day, None, &ledger),
+            (&own, None, &taken),
         ] {
             put(root, ONE, one);
             let _ = fs::remove_file(root.join(TWO));
@@ -6879,7 +6970,10 @@ mod gws_recovery {
                 let before = snapshot(root);
                 let report = held(root, &id, "has no ledger entry or verified receipt");
                 let why = report["held"][&id].as_str().unwrap();
-                assert!(why.contains(cause), "{at}: {why}");
+                // No state of the notes changes that it stays held.
+                for cause in ["duplicate backref", "is inactive", "all-day", "local time"] {
+                    assert!(!why.contains(cause), "{at}: {why}");
+                }
                 let settle = viewed(root, SETTLE_ONLY, &[&name_of(root, &id)]);
                 assert_eq!(settle["held"][&id], why, "{at}");
                 let plan = ok(root, PREVIEW);
@@ -6922,6 +7016,130 @@ mod gws_recovery {
             }
         }
         assert_eq!(stub.calls().len(), calls);
+    }
+
+    // A reader that keeps only the last of two equal fields would miss the
+    // first, which may be a server error or another result.
+    #[test]
+    fn a_repeated_outcome_field_settles_nothing() {
+        for printed in [
+            r#"{"error":{"code":500,"code":429}}"#,
+            r#"{"error":{"code":500},"error":{"code":429}}"#,
+            r#"{"error":{"code":500},"error":null,"id":"evt-1"}"#,
+            r#"{"id":"evt-1","id":"evt-2"}"#,
+            r#"{"error":{"code":403,"errors":[{"reason":"x","reason":"rateLimitExceeded"}]}}"#,
+            r#"{"error":{"code":400,"message":"backend error","message":"Invalid argument"}}"#,
+        ] {
+            for exit in ["say", "refuse"] {
+                let stub = Stub::new();
+                let (tmp, id) = pending("calendar insert", &stub);
+                let root = tmp.path();
+                fs::write(stub.dir.path().join("say"), printed).unwrap();
+                fs::write(stub.dir.path().join("tell"), "").unwrap();
+                stub.mode(exit);
+                let report = run(root, DRAIN);
+                let at = format!("{exit} {printed}");
+                let why = report["held"][&id].as_str().unwrap();
+                assert!(why.starts_with("provider_outcome_unknown:"), "{at}: {why}");
+                assert!(why.contains("repeats a field"), "{at}: {why}");
+                assert_eq!(get(root, &record_path(&id))["googleTaskId"], "", "{at}");
+                assert!(!root.join(RECEIPTS).exists(), "{at}");
+            }
+        }
+        // Any other field says nothing about the outcome.
+        let stub = Stub::new();
+        let (tmp, id) = pending("calendar insert", &stub);
+        let printed = r#"{"id":"evt-1","summary":"a","summary":"b"}"#;
+        fs::write(stub.dir.path().join("say"), printed).unwrap();
+        stub.mode("say");
+        assert_eq!(ok(tmp.path(), DRAIN)["synced"], json!([id]));
+    }
+
+    // A note that already carries the ID of a waiting receipt is not adopted by
+    // a new publication: the drain settles it, also after a move.
+    #[test]
+    fn a_moved_note_with_a_waiting_receipt_is_pending() {
+        let stub = Stub::new();
+        let (tmp, id) = pending("calendar insert", &stub);
+        let root = tmp.path();
+        let queued = get(root, &record_path(&id));
+        ok(root, DRAIN);
+        let event = get(root, RECEIPTS)["receipts"][&id]["result"].clone();
+        save(root, &record_path(&id), &queued);
+        fs::remove_file(root.join(LEDGER)).unwrap();
+        fs::rename(root.join(ONE), root.join(TWO)).unwrap();
+        let plan = ok(root, PREVIEW);
+        assert_eq!(plan["counts"]["adopted"], 0, "{plan}");
+        assert_eq!(plan["counts"]["pending"], 1, "{plan}");
+        let calls = stub.calls().len();
+        assert_eq!(ok(root, DRAIN)["synced"], json!([id]));
+        assert_eq!(stub.calls().len(), calls);
+        let ledger = get(root, LEDGER);
+        assert_eq!(ledger["events"][event.as_str().unwrap()]["relPath"], TWO);
+    }
+
+    // A saved ID without a ledger entry cannot be confirmed, so nothing asks
+    // for the note or for a confirmation.
+    #[test]
+    fn a_missing_note_of_an_unbound_update_only_stays_held() {
+        let stub = Stub::new();
+        let (tmp, id) = pending("calendar unbound", &stub);
+        let root = tmp.path();
+        let mut record = get(root, &record_path(&id));
+        record["status"] = json!("syncing");
+        record["attempts"] = json!(1);
+        record["lastError"] = json!(MARKERS[0]);
+        save(root, &record_path(&id), &record);
+        fs::remove_file(root.join(ONE)).unwrap();
+        let report = held(root, &id, "has no accessible note");
+        let why = report["held"][&id].as_str().unwrap();
+        assert!(why.contains(&stays_held(&id)), "{why}");
+        for step in ["Put the note back", "google confirm"] {
+            assert!(!why.contains(step), "{step}: {why}");
+        }
+        let error = confirm(root, &id, &id_of_event(&record)).unwrap_err();
+        assert!(error.contains("has no ledger entry"), "{error}");
+        assert!(!error.contains("Put the note back"), "{error}");
+        // The same record of a web action says that, as google status does.
+        let record = web(record);
+        save(root, &record_path(&id), &record);
+        let report = held(root, &id, LEAVE);
+        let rows = ok(root, STATUS);
+        let row = rows.as_array().unwrap().iter().find(|r| r["id"] == *id);
+        assert_eq!(row.unwrap()["webHold"], report["held"][&id]);
+    }
+
+    // The ID becomes a note's link and part of a call, so an invisible
+    // character in it is never accepted.
+    #[test]
+    fn a_saved_id_with_a_control_character_is_not_confirmed() {
+        for saved in [
+            "e\u{0}vt",
+            "e\nvt",
+            "e\u{7f}vt",
+            "e\u{9b}vt",
+            "e\u{2028}vt",
+            "e\u{2029}vt",
+        ] {
+            let stub = Stub::new();
+            let (tmp, id) = pending("task delete", &stub);
+            let root = tmp.path();
+            let mut record = get(root, &record_path(&id));
+            record["status"] = json!("authBlocked");
+            record["attempts"] = json!(1);
+            record["lastError"] = json!(MARKERS[0]);
+            record["googleTaskId"] = json!(saved);
+            save(root, &record_path(&id), &record);
+            let before = snapshot(root);
+            let intent = intent(root);
+            let args = ["google", "confirm", "--intent", &intent, "--remote-id"];
+            let error = refusal(root, &[&args[..], &["evt", "--", &id]].concat());
+            assert!(
+                error.contains("cannot be a Google ID"),
+                "{saved:?}: {error}"
+            );
+            assert_eq!(snapshot(root), before, "{saved:?}");
+        }
     }
 
     // `--remote-id -- ID` would otherwise save the separator as the ID, even
@@ -7622,7 +7840,7 @@ fn a_held_delete_names_the_note_with_an_invalid_start() {
         MOVED,
         &linked("---\ncalendarStart: [a, b]\n---\n", "evt-x"),
     );
-    held(root, &queued, MOVED);
+    held_unscanned(root, &queued, MOVED);
 }
 
 #[test]
@@ -7829,6 +8047,24 @@ fn preview_reads_the_links_a_receipt_will_write() {
     ok(root, PUBLISH);
     assert_eq!(snapshot(root), before);
     assert_eq!(ok(root, DRAIN)["synced"], json!(["aa", "bb"]));
+
+    // The link the receipt writes back also holds a deletion of its event,
+    // which the note on disk does not show yet.
+    put(root, ONE, TIMED);
+    fs::remove_file(root.join(LEDGER)).unwrap();
+    save(root, &record_path("aa"), &insert);
+    // Under a new ID, because the patch has a receipt of its own.
+    patch["id"] = json!("cc");
+    patch["op"] = json!("calendarDelete");
+    save(root, &record_path("cc"), &patch);
+    let calls = call_count(root);
+    let plan = ok(root, PREVIEW);
+    let why = plan["held"]["cc"].as_str().expect("held in the preview");
+    assert!(why.contains(ONE) && !why.contains("receipt"), "{why}");
+    let report = viewed_drain(root, &[]);
+    assert_eq!(report["synced"], json!(["aa"]), "{report}");
+    assert_eq!(report["held"]["cc"], why);
+    assert_eq!(call_count(root), calls);
 }
 
 const WEB: &str = "8a3c5f0e-7a51-4c0b-9b1e-2f6d0c4b9a17";
@@ -7947,7 +8183,8 @@ fn a_web_record_is_left_to_the_desktop_in_every_state() {
     }
 }
 
-// The app writes null for its own records, and an empty ID names no action.
+// The app leaves the field out of its own records. atask reads null the same
+// way, and an empty ID names no action.
 // Any other value may name one.
 #[test]
 fn only_a_web_action_id_holds_a_record() {
@@ -8062,6 +8299,311 @@ fn a_web_record_with_a_receipt_stays_held() {
         assert!(why.contains("record a has a receipt"), "{why}");
         assert_eq!(why.contains("no longer matches"), changed, "{why}");
     }
+}
+
+const RELEASE_STEPS: [&str; 4] = [
+    "clear lastError",
+    "google retry",
+    "google drain",
+    "google confirm",
+];
+
+// The dry run only shows what is held, so it releases nothing.
+fn no_release_step(why: &str) {
+    let rest = why.replace("google drain --dry-run", "");
+    let more = ["Repair", "Restore", "--settle-only"];
+    for step in RELEASE_STEPS.into_iter().chain(more) {
+        assert!(!rest.contains(step), "{step}: {why}");
+    }
+}
+
+// The guide keeps both records while a web receipt waits, so the hold names
+// what else is wrong with the later one but no step to release it.
+#[test]
+fn a_record_behind_a_web_receipt_gets_no_release_step() {
+    let tmp = fixture(&json!({"notes":{(ONE):"---\ntitle: T\n---\n"}}));
+    let root = tmp.path();
+    let first = insert_record(false, "a", ONE);
+    save(root, &record_path("a"), &first);
+    ok(root, DRAIN);
+    let remote = get(root, STATE)["receipts"]["a"]["result"].clone();
+    let mut later = task_upsert(remote.as_str().unwrap());
+    later["id"] = json!("b");
+    later["taskPath"] = json!(ONE);
+    later["status"] = json!("authBlocked");
+    later["attempts"] = json!(1);
+    save(root, &record_path("a"), &web(first));
+    // An insert already has a reason of its own when the receipt is considered.
+    for (error, saved) in [
+        ("odd", &remote),
+        ("provider_outcome_unknown: x", &remote),
+        ("odd", &json!("")),
+        ("provider_outcome_unknown: x", &json!("")),
+    ] {
+        later["lastError"] = json!(error);
+        later["googleTaskId"] = saved.clone();
+        save(root, &record_path("b"), &later);
+        // Only a drain with names waits for the receipt, as a live one does.
+        let names = [name_of(root, "a"), name_of(root, "b")];
+        let report = viewed_drain(root, &[&names[0], &names[1]]);
+        let why = report["held"]["b"].as_str().unwrap();
+        let (first, own) = why.split_once(". Also: ").expect(why);
+        assert!(first.contains("Leave both records as they are"), "{why}");
+        assert!(own.contains("record b has "), "{why}");
+        no_release_step(own);
+    }
+}
+
+// Another insert repeats the reason of the first unfinished one. With the ID
+// of the web record last, that reason is set before the receipt is considered.
+#[test]
+fn an_insert_that_waits_for_one_behind_a_web_receipt_gets_no_release_step() {
+    for calendar in [false, true] {
+        let tmp = pair();
+        let root = tmp.path();
+        let first = insert_record(calendar, "z", ONE);
+        save(root, &record_path("z"), &first);
+        ok(root, DRAIN);
+        save(root, &record_path("z"), &web(first));
+        let mut stuck = insert_record(calendar, "b", ONE);
+        stuck["status"] = json!("authBlocked");
+        stuck["attempts"] = json!(1);
+        save(root, &record_path("c"), &insert_record(calendar, "c", TWO));
+        for error in ["odd", "provider_outcome_unknown: x"] {
+            stuck["lastError"] = json!(error);
+            save(root, &record_path("b"), &stuck);
+            let names = [name_of(root, "b"), name_of(root, "c")];
+            let report = viewed_drain(root, &[&names[0], &names[1]]);
+            let held = |id: &str| report["held"][id].as_str().unwrap();
+            assert!(held("b").contains("record z has a receipt"), "{report}");
+            let waits = format!("insert b remains unresolved. {}", held("b"));
+            assert_eq!(held("c"), waits);
+            no_release_step(&waits);
+        }
+    }
+}
+
+// One with a receipt of its own is held before the inserts are considered.
+#[test]
+fn an_insert_that_waits_for_a_receipt_behind_a_web_receipt_gets_no_release_step() {
+    let tmp = fixture(
+        &json!({"notes":{(ONE):"---\ntitle: T\nstatus: active\n---\n",(TWO):"---\ntitle: U\n---\n"}}),
+    );
+    let root = tmp.path();
+    let insert = insert_record(false, "b", ONE);
+    save(root, &record_path("b"), &insert);
+    ok(root, DRAIN);
+    let done = json!({
+        "id":"a", "op":"reopen", "status":"ready", "taskPath":ONE,
+        "googleTaskId":get(root, STATE)["receipts"]["b"]["result"], "googleTaskListId":"resolved",
+    });
+    save(root, &record_path("a"), &done);
+    assert_eq!(ok(root, DRAIN)["synced"], json!(["a"]));
+    save(root, &record_path("a"), &web(done));
+    save(root, &record_path("b"), &insert);
+    save(root, &record_path("c"), &insert_record(false, "c", TWO));
+    let (b, c) = (name_of(root, "b"), name_of(root, "c"));
+    let both = viewed_drain(root, &[&b, &c]);
+    let why = both["held"]["b"].as_str().unwrap();
+    assert!(why.contains("record a has a receipt"), "{both}");
+    let waits = format!("insert b remains unresolved. {why}");
+    assert_eq!(both["held"]["c"], waits);
+    no_release_step(&waits);
+    // Also when only the one that waits is named.
+    assert_eq!(viewed_drain(root, &[&c])["held"]["c"], waits);
+    // Restoring and settling b does not help either once it was changed: the
+    // receipt of a still comes first. A changed path no longer shows that.
+    for (field, value) in [
+        ("payload", json!({"title":"changed"})),
+        ("taskPath", json!(TWO)),
+        ("googleTaskListId", json!("other")),
+    ] {
+        let mut changed = insert.clone();
+        changed[field] = value;
+        save(root, &record_path("b"), &changed);
+        let b = name_of(root, "b");
+        for names in [&[&b, &c][..], &[&c]] {
+            let names: Vec<&str> = names.iter().map(|n| n.as_str()).collect();
+            let report = viewed_drain(root, &names);
+            let why = report["held"]["c"].as_str().unwrap();
+            assert!(
+                why.contains("record b no longer matches its receipt"),
+                "{why}"
+            );
+            assert!(why.contains("Record a belongs to a web action"), "{why}");
+            no_release_step(why);
+        }
+    }
+}
+
+// The web receipt can also be further up: the last record shares its item with
+// the one before it only.
+#[test]
+fn a_record_behind_another_that_waits_for_a_web_receipt_gets_no_release_step() {
+    let tmp = pair();
+    let root = tmp.path();
+    put(
+        root,
+        TWO,
+        "---
+googleTaskId: g2
+googleTaskListId: list
+---
+",
+    );
+    let mut last = task_upsert("g2");
+    last["id"] = json!("c");
+    last["taskPath"] = json!(TWO);
+    last["googleTaskListId"] = json!("list");
+    save(root, &record_path("a"), &web(task_delete("a", "g1")));
+    save(root, &record_path("b"), &task_delete("b", "g2"));
+    save(root, &record_path("c"), &last);
+    let mut state = get(root, STATE);
+    for (id, item) in [("a", "g1"), ("b", "g2")] {
+        let name = name_of(root, id);
+        let intent = name.split_once('=').unwrap().1;
+        state["receipts"][id] = json!({"intent":intent,"result":item});
+    }
+    save(root, STATE, &state);
+    let c = name_of(root, "c");
+    let report = viewed_drain(root, &[&c]);
+    let why = report["held"]["c"].as_str().unwrap();
+    assert!(
+        why.contains("record b has or would get a receipt")
+            && why.contains("Record a belongs to a web action"),
+        "{why}"
+    );
+    no_release_step(why);
+}
+
+// An unfinished insert has a reason of its own before any receipt is considered.
+// It waits for b only, and b waits for the web record.
+#[test]
+fn an_unfinished_insert_behind_another_receipt_gets_no_release_step() {
+    let tmp = pair();
+    let root = tmp.path();
+    let task = |id: &str, op: &str, path: &str| {
+        json!({
+            "id":id, "op":op, "status":"ready", "taskPath":path,
+            "googleTaskId":"g", "googleTaskListId":"resolved",
+        })
+    };
+    save(root, &record_path("a"), &web(task("a", "complete", ONE)));
+    save(root, &record_path("b"), &task("b", "reopen", TWO));
+    let mut state = get(root, STATE);
+    for id in ["a", "b"] {
+        let name = name_of(root, id);
+        let intent = name.split_once('=').unwrap().1;
+        state["receipts"][id] = json!({"intent":intent,"result":"g"});
+    }
+    save(root, STATE, &state);
+    let mut insert = insert_record(false, "c", TWO);
+    insert["status"] = json!("authBlocked");
+    insert["attempts"] = json!(1);
+    for error in ["odd", "provider_outcome_unknown: x"] {
+        insert["lastError"] = json!(error);
+        save(root, &record_path("c"), &insert);
+        let report = viewed_drain(root, &[&name_of(root, "c")]);
+        let why = report["held"]["c"].as_str().unwrap();
+        assert!(why.contains("record b has or would get a receipt"), "{why}");
+        assert!(why.contains("Also: "), "{why}");
+        no_release_step(why);
+    }
+    // One that waits for no receipt keeps its own steps.
+    insert["taskPath"] = json!("tasks/active/other.md");
+    insert["lastError"] = json!("odd");
+    save(root, &record_path("c"), &insert);
+    let report = viewed_drain(root, &[&name_of(root, "c")]);
+    let why = report["held"]["c"].as_str().unwrap();
+    assert!(!why.contains("web action"), "{why}");
+    assert!(why.contains("clear lastError"), "{why}");
+}
+
+// Issue #43. The desktop dropped nothing and nothing was sent, so only the
+// web record itself waits for its note.
+#[test]
+fn a_prepared_web_insert_without_its_note_does_not_hold_others() {
+    let tmp = pair();
+    let root = tmp.path();
+    let mut record = web(insert_record(true, "a", ONE));
+    record["status"] = json!("prepared");
+    save(root, &record_path("a"), &record);
+    save(root, &record_path("b"), &insert_record(true, "b", TWO));
+    fs::remove_file(root.join(ONE)).unwrap();
+    let before = fs::read(root.join(record_path("a"))).unwrap();
+    let report = ok(root, DRAIN);
+    assert!(report["held"]["a"].as_str().unwrap().contains(LEAVE));
+    assert_eq!(report["synced"], json!(["b"]), "{report}");
+    assert_eq!(fs::read(root.join(record_path("a"))).unwrap(), before);
+    assert_eq!(call_count(root), 1);
+}
+
+// `held` in a calendar plan speaks for calendar records only. A task record is
+// judged by the drain view, whatever a receipt settles before it.
+#[test]
+fn a_calendar_preview_lists_no_task_records() {
+    let tmp = pair();
+    let root = tmp.path();
+    let mut stale = task_upsert("x");
+    stale["id"] = json!("task");
+    stale["op"] = json!("complete");
+    save(root, &record_path("task"), &stale);
+    let mut event = insert_record(true, "event", ONE);
+    event["status"] = json!("authBlocked");
+    event["attempts"] = json!(1);
+    save(root, &record_path("event"), &event);
+    // Its reason comes from the shared scan of unfinished inserts.
+    let mut insert = insert_record(false, "insert", TWO);
+    insert["status"] = json!("authBlocked");
+    insert["attempts"] = json!(1);
+    insert["lastError"] = json!("odd");
+    save(root, &record_path("insert"), &insert);
+    let plan = ok(root, PREVIEW);
+    let listed: Vec<_> = plan["held"].as_object().unwrap().keys().collect();
+    assert_eq!(listed, ["event"], "{plan}");
+    let report = viewed_drain(root, &[]);
+    for id in ["task", "insert"] {
+        assert!(report["held"][id].is_string(), "{report}");
+    }
+}
+
+// A date alone is not a broken time, so the hold says what the note became.
+#[test]
+fn a_queued_patch_of_an_all_day_note_says_so() {
+    let tmp = fixture(&json!({"notes":{(ONE):TIMED}}));
+    let root = tmp.path();
+    ok(root, PUBLISH);
+    ok(root, DRAIN);
+    let note = fs::read_to_string(root.join(ONE)).unwrap();
+    put(root, ONE, &note.replace("Initial", "Edited"));
+    ok(root, PUBLISH);
+    let id = pending_for(root, ONE)["id"].as_str().unwrap().to_owned();
+    let event = get(root, &record_path(&id))["googleTaskId"].clone();
+    put(root, ONE, &linked(ALL_DAY, event.as_str().unwrap()));
+    let report = held(root, &id, "is now an all-day note");
+    let why = report["held"][&id].as_str().unwrap();
+    assert!(why.contains(ONE) && !why.contains("local time"), "{why}");
+
+    // A saved ID without a ledger entry finds the note by its link, so the
+    // note may also have moved. The hold names where it is now.
+    let all_day = linked(ALL_DAY, event.as_str().unwrap());
+    let calls = call_count(root);
+    let mut record = get(root, &record_path(&id));
+    record["status"] = json!("retryNeeded");
+    record["attempts"] = json!(1);
+    record["nextRetryAt"] = json!("2020-01-01T00:00:00Z");
+    save(root, &record_path(&id), &record);
+    let mut ledger = get(root, LEDGER);
+    ledger["events"] = json!({});
+    save(root, LEDGER, &ledger);
+    fs::remove_file(root.join(ONE)).unwrap();
+    put(root, MOVED, &all_day);
+    let report = held(root, &id, "is now an all-day note");
+    let why = report["held"][&id].as_str().unwrap();
+    for part in [MOVED, "Restore a time in calendarStart"] {
+        assert!(why.contains(part), "{part}: {why}");
+    }
+    assert_eq!(call_count(root), calls);
 }
 
 // A second insert for one note is held for both. The web one keeps its reason.
@@ -8781,6 +9323,18 @@ fn gws_shipped_sends_and_publishes_nothing() {
         fs::write(root.join(path), note).unwrap();
         holds(id, BLOCKED);
     }
+
+    // Damage is named, not only the block that would hold the record anyway.
+    let ready = get(root, &record_path("complete"));
+    let mut damaged = ready.clone();
+    damaged["googleTaskListId"] = json!(" ");
+    save(root, &record_path("complete"), &damaged);
+    holds("complete", "invalid ready task list");
+    damaged = ready.clone();
+    damaged["op"] = json!("upsert");
+    save(root, &record_path("complete"), &damaged);
+    holds("complete", "payload.title of the task upsert is missing");
+    save(root, &record_path("complete"), &ready);
 
     // A call that failed before is held as it was, and cannot be released.
     for (error, why) in [

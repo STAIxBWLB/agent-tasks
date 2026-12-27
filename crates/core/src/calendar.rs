@@ -137,12 +137,6 @@ impl Ledger {
         let dest = Self::destination(sim, r)?;
         let id = r["googleTaskId"].as_str().unwrap();
         let owner = live_owner(ws, sim, id, dest, false)?;
-        // Live, the hold leaves the links alone, so name only the cause.
-        if sim.live()
-            && let Some(event) = self.other_event(&owner, dest, Some(id))
-        {
-            anyhow::bail!("calendar note {owner:?} already has a ledger event {event}");
-        }
         self.check_insert_path(&owner, dest, Some(id))?;
         ws.ensure_unclaimed(&read_replay_note(ws, &owner)?)?;
         Ok(owner)
@@ -717,7 +711,6 @@ fn live_owner(
     dest: &str,
     settling: bool,
 ) -> Result<String> {
-    let step = |step: &'static str| if settling || !sim.live() { step } else { "" };
     let mut owner = None;
     for path in all_note_paths(ws)? {
         let doc = read_replay_note(ws, &path)?;
@@ -726,19 +719,21 @@ fn live_owner(
         }
         ensure!(
             owner.is_none(),
-            "duplicate backref for {id} at {path:?}{}",
-            step(". Reconcile both event links before replay")
+            "duplicate backref for {id} at {path:?}. Reconcile both event links before replay"
         );
         ensure!(
             calendar(&doc).is_none_or(|c| sim.matches_calendar(&c, dest)),
-            "event {id} at {path:?} targets another calendar{}",
-            step(". Check the destination before replay")
+            "event {id} at {path:?} targets another calendar. Check the destination before replay"
+        );
+        // A receipt still settles on it, because that sends no time.
+        ensure!(
+            settling || cancelled(&doc) || !all_day(&doc, &path)?,
+            "event {id} is linked at {path:?}, which is now an all-day note. Restore a time in calendarStart before replay"
         );
         ensure!(
             !cancelled(&doc)
                 && ((settling && all_day(&doc, &path)?) || payload(&doc, &path, sim)?.is_some()),
-            "event {id} at {path:?} is inactive{}",
-            step(". Reconcile the timed note before replay")
+            "event {id} at {path:?} is inactive. Reconcile the timed note before replay"
         );
         owner = Some(path);
     }
@@ -819,6 +814,8 @@ fn check_other_backrefs(
 }
 
 // What drain does with a receipt, on the preview's copies.
+// ponytail: checks the links again for each receipt, as drain does. Pass the
+// index of plan_sync if a preview ever has many receipts waiting.
 fn project_receipt(
     view: &mut Workspace,
     sim: &Simulation,
@@ -866,8 +863,9 @@ fn plan_sync(
             continue;
         }
         if !record.calendar() {
-            // Its own hold is not listed here, but it can hold calendar records.
-            if sim.live() && sim.receipt(&record.data).is_err() {
+            // Its own hold is not listed here, but a changed one holds calendar
+            // records, and one of a web action leaves them without a step.
+            if sim.live() && (record.web_action() || sim.receipt(&record.data).is_err()) {
                 unsettled.extend(Unsettled::new(&view, sim, record));
             }
             continue;
@@ -891,6 +889,7 @@ fn plan_sync(
     }
     let left = records.iter().filter(|r| !settled.contains(r.id()));
     let mut holds = Holds::inspect(&view, sim, &after, left);
+    holds.share_waits(&unsettled, &view, sim, &after, records);
     holds.reasons.extend(failed);
     for record in pending.iter().filter(|r| !sim.has_receipt(r.id())) {
         let held = holds.reason(record);
@@ -971,6 +970,8 @@ fn plan_sync(
     let mut unreadable = None;
     let mut notes = Vec::new();
     let mut links = Links::new();
+    // The same index once the receipts have settled.
+    let mut links_after = Links::new();
     for path in paths {
         let ignored = ignore.matches(&path);
         let doc = match read_note(ws, &path) {
@@ -991,6 +992,13 @@ fn plan_sync(
                 .any(|key| doc.field(key).is_some())
         {
             notes.push((path.clone(), ignored, doc));
+        }
+        let after = match view.projected(&path) {
+            Some(_) => readable_link(&view, &path),
+            None => id.clone(),
+        };
+        if let Some(id) = after {
+            links_after.entry(id).or_default().push(path.clone());
         }
         if let Some(id) = id {
             links.entry(id).or_default().push(path);
@@ -1161,8 +1169,8 @@ fn plan_sync(
             continue;
         }
         let r = &record.data;
-        // Reread the notes if the scan missed a link or a receipt changes one.
-        let links = (unreadable.is_none() && view.nothing_projected()).then_some(&links);
+        // Reread the notes if the scan missed a link.
+        let links = unreadable.is_none().then_some(&links_after);
         let checked = after
             .authorize(sim, r, None)
             .and_then(|()| after.validate_note(&view, sim, r, None, links));
@@ -1234,6 +1242,11 @@ fn plan_sync(
         }
         true
     });
+    // Only calendar records are planned here. `google drain --dry-run` judges
+    // the rest, and a task shown here could look settled or held when it is not.
+    for record in records.iter().filter(|r| !r.calendar()) {
+        holds.reasons.remove(record.id());
+    }
     let count = |kind: &str| actions.iter().filter(|a| a.action == kind).count();
     let counts = json!({
         "scanned": scanned, "unchanged": unchanged, "pending": count("pending"),

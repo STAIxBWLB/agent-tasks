@@ -193,6 +193,11 @@ impl Record {
             && !sim.has_receipt(self.id())
     }
 
+    // Neither a note nor an ID settles this one, so no text may ask for them.
+    fn unconfirmable(&self, sim: &Simulation, ledger: &Ledger) -> bool {
+        self.awaits_confirmation(sim) && ledger.unbound(&self.data)
+    }
+
     // A saved ID without a binding remains unfinished in every unsynced
     // state. Only an empty-ID insert needs evidence of an attempted call.
     fn unfinished_insert(&self, ws: &Workspace, sim: &Simulation, ledger: &Ledger) -> bool {
@@ -210,14 +215,24 @@ impl Record {
             || (r["op"] == "upsert" && !ws.task_linked(r["googleTaskId"].as_str().unwrap()))
     }
 
-    fn missing_calendar_note(&self, ws: &Workspace, sim: &Simulation) -> Option<String> {
+    fn missing_calendar_note(
+        &self,
+        ws: &Workspace,
+        sim: &Simulation,
+        ledger: &Ledger,
+    ) -> Option<String> {
         let path = self.data["taskPath"].as_str().unwrap();
         if self.data["op"] != "calendarUpsert" || ws.fixture_note(path).is_ok_and(|p| p.is_file()) {
             return None;
         }
         // A drain cannot finish a record that waits for a person, and could
         // send others. A confirmation needs the note until it settles.
-        let next = if self.awaits_confirmation(sim) {
+        let next = if self.unconfirmable(sim, ledger) {
+            format!(
+                "Its saved event ID has no ledger entry, so it cannot be confirmed either. {}",
+                self.not_yet()
+            )
+        } else if self.awaits_confirmation(sim) {
             "Put the note back at that path and leave it there until this record is confirmed and shows synced, then move it. Do not run a drain before the confirmation".to_owned()
         } else if sim.has_receipt(self.id()) {
             format!(
@@ -357,6 +372,14 @@ impl Record {
         } else {
             ""
         }
+    }
+
+    fn check_payload(&self) -> Result<()> {
+        ensure!(
+            self.data["op"] != "upsert" || self.data["payload"]["title"].is_string(),
+            "payload.title of the task upsert is missing or not a string. Restore it in the record file before replay"
+        );
+        Ok(())
     }
 
     // The desktop sends a blank list ID as is. Never redirect it to the
@@ -560,6 +583,20 @@ impl Record {
     }
 }
 
+/// What is wrong, without the steps after it. A quoted path can hold a period.
+fn first_sentence(reason: &str) -> &str {
+    let (mut quoted, mut last) = (false, ' ');
+    for (at, c) in reason.char_indices() {
+        match c {
+            '"' if last != '\\' => quoted = !quoted,
+            ' ' if last == '.' && !quoted => return &reason[..at - 1],
+            _ => {}
+        }
+        last = c;
+    }
+    reason
+}
+
 /// POSIX single quoting for a value printed inside a command to paste.
 fn quoted(value: &str) -> String {
     format!("'{}'", value.replace('\'', "'\\''"))
@@ -724,14 +761,22 @@ impl Unsettled {
         }
         let settles = sim.has_receipt(record.id());
         let this = Self::of(ws, sim, record);
-        let first = unsettled
-            .iter()
-            .filter(|u| !settles || u.id < this.id)
-            .filter(|u| u.mismatched || held.is_none() && u.shares(&this))
-            .min_by_key(|u| (!u.mismatched, &u.id));
+        // Receipts settle in the order of their IDs, so a later one is no matter.
+        let before = || unsettled.iter().filter(|u| !settles || u.id < this.id);
+        // atask cannot settle a web record. While one has a receipt, whatever
+        // waits for any receipt gets no step, because the web record can hold
+        // that one up as well. Which records it holds up is not worked out:
+        // a changed record no longer shows that.
+        let web = before().find(|u| u.web);
+        // A record with a reason of its own names the receipt only when that
+        // makes the steps in its reason useless.
+        let first = before()
+            .filter(|u| u.mismatched || (held.is_none() || web.is_some()) && u.shares(&this))
+            .min_by_key(|u| (!u.mismatched, !u.web, &u.id));
         let Some(first) = first else {
             return held;
         };
+        let first = first.reason(web);
         // Settling the other one does not settle this one's own outcome.
         let own = held.or_else(|| {
             let r = &record.data;
@@ -742,12 +787,29 @@ impl Unsettled {
             Some(format!("{:#}", own?.err()?))
         });
         Some(match own {
-            Some(own) => format!("{}. Also: {own}", first.reason()),
-            None => first.reason(),
+            Some(own) if web.is_some() && record.web_hold(sim).is_none() => {
+                format!("{first}. Also: {}", first_sentence(&own))
+            }
+            Some(own) => format!("{first}. Also: {own}"),
+            None => first,
         })
     }
 
-    fn reason(&self) -> String {
+    // `web` is a web record whose receipt atask cannot settle, if there is one.
+    fn reason(&self, web: Option<&Self>) -> String {
+        if let Some(web) = web.filter(|_| !self.web) {
+            return format!(
+                "record {} {}. Record {} belongs to a web action of the desktop app (Maru) and has a receipt too, which atask does not settle and others can wait for. So no step is given here. Run google drain --dry-run and go by what it shows for record {}. {WEB_RISK}",
+                self.id,
+                if self.mismatched {
+                    "no longer matches its receipt, so what its call changed is unknown and other records wait for it"
+                } else {
+                    "has or would get a receipt for the same note or item that is not settled, so this record waits for it"
+                },
+                web.id,
+                self.id
+            );
+        }
         if self.web {
             return format!(
                 "record {} has a receipt and belongs to a web action of the desktop app (Maru), so atask does not settle it, and {} for it. Leave both records as they are. {WEB_RISK}",
@@ -796,11 +858,16 @@ pub(crate) fn settlement_failed(record: &Record, error: &anyhow::Error) -> Strin
     )
 }
 
+fn waits_for(id: &str, reason: &str) -> String {
+    format!("insert {id} remains unresolved. {reason}")
+}
+
 #[derive(Default)]
 pub(crate) struct Holds {
     pub reasons: BTreeMap<String, String>,
-    pub calendar_insert: Option<String>,
-    task_insert: Option<String>,
+    /// The ID of the first unfinished insert, and why the others wait for it.
+    pub calendar_insert: Option<(String, String)>,
+    task_insert: Option<(String, String)>,
 }
 
 impl Holds {
@@ -810,8 +877,29 @@ impl Holds {
         } else {
             &mut self.task_insert
         };
-        blocker
-            .get_or_insert_with(|| format!("insert {} remains unresolved. {reason}", record.id()));
+        blocker.get_or_insert_with(|| (record.id().into(), waits_for(record.id(), reason)));
+    }
+
+    // Other inserts repeat the reason of the one they wait for, so it has to be
+    // the reason shown there: behind a web receipt, one without release steps.
+    pub fn share_waits(
+        &mut self,
+        unsettled: &[Unsettled],
+        ws: &Workspace,
+        sim: &Simulation,
+        ledger: &Ledger,
+        records: &[Record],
+    ) {
+        let blockers = [&mut self.calendar_insert, &mut self.task_insert];
+        for (id, why) in blockers.into_iter().flatten() {
+            // One with a receipt got its reason before these holds were made.
+            let held = self.reasons.get(id).filter(|_| !sim.has_receipt(id));
+            let record = records.iter().find(|r| r.id() == id).unwrap();
+            let held = held.map(String::as_str);
+            if let Some(reason) = Unsettled::blocks(unsettled, ws, sim, ledger, record, held) {
+                *why = waits_for(id, &reason);
+            }
+        }
     }
 
     pub fn reason(&self, record: &Record) -> Option<&str> {
@@ -821,11 +909,12 @@ impl Holds {
         if !record.new_insert() {
             return None;
         }
-        if record.calendar() {
-            self.calendar_insert.as_deref()
+        let blocker = if record.calendar() {
+            &self.calendar_insert
         } else {
-            self.task_insert.as_deref()
-        }
+            &self.task_insert
+        };
+        blocker.as_ref().map(|(_, why)| why.as_str())
     }
 
     pub fn inspect<'a>(
@@ -858,8 +947,15 @@ impl Holds {
                 holds.block_kind(record, &reason);
                 continue;
             }
-            let mut missing = record.missing_calendar_note(ws, sim);
+            let mut missing = record.missing_calendar_note(ws, sim, ledger);
             if missing.is_some() && r["status"] == "prepared" {
+                // Nothing was sent for it, so only the record itself waits.
+                if web.is_some()
+                    && record.preparation_conflicts(sim).is_empty()
+                    && ws.prepared_landed(record).is_ok_and(|landed| !landed)
+                {
+                    continue;
+                }
                 // A missing path must not hide a contradictory preparation.
                 match ws.preflight(sim, ledger, record) {
                     Ok(Replay::Discard) => continue,
@@ -868,7 +964,13 @@ impl Holds {
                 }
             }
             // Restoring the note is not enough when a live call may have landed.
-            missing = missing.map(|reason| record.with_live_recovery(sim, reason));
+            missing = missing.map(|reason| {
+                if web.is_none() && record.unconfirmable(sim, ledger) {
+                    reason
+                } else {
+                    record.with_live_recovery(sim, reason)
+                }
+            });
             if let Some(reason) = &missing {
                 holds.reasons.insert(id.into(), reason.clone());
             }
@@ -1211,7 +1313,10 @@ impl Workspace {
             let quoted = ['"', '\'']
                 .iter()
                 .any(|q| v.starts_with(*q) && v.ends_with(*q));
-            !quoted && v.trim() == v && v.bytes().any(|b| b.is_ascii_alphanumeric())
+            !quoted
+                && v.trim() == v
+                && !v.contains(|c: char| c.is_control() || matches!(c, '\u{2028}' | '\u{2029}'))
+                && v.bytes().any(|b| b.is_ascii_alphanumeric())
         };
         let saved = r["googleTaskId"].as_str().unwrap();
         ensure!(
@@ -1234,7 +1339,7 @@ impl Workspace {
         );
         // A receipt settles these without the checks a new call gets, so they
         // are made here. One already on disk may still follow a moved note.
-        if let Some(reason) = record.missing_calendar_note(self, &sim) {
+        if let Some(reason) = record.missing_calendar_note(self, &sim, &ledger) {
             bail!("{reason}");
         }
         record.check_task_list()?;
@@ -1283,7 +1388,7 @@ impl Workspace {
         // An explicit retry can release an empty-ID interruption, but
         // cannot erase the evidence of a saved ID awaiting its binding.
         if record.new_insert() && record.data["status"] == "syncing" {
-            if let Some(reason) = record.missing_calendar_note(self, &sim) {
+            if let Some(reason) = record.missing_calendar_note(self, &sim, &ledger) {
                 anyhow::bail!("{reason}");
             }
         } else if let Some(reason) = holds.reasons.get(id) {
@@ -1453,12 +1558,12 @@ impl Workspace {
                     record.link_retry_guidance(sim.live())
                 )
             };
+            // The queued fields may be older than the event, and nothing has
+            // compared them (issue #52). No state of its notes changes that.
+            ensure!(!sim.live(), reason());
             let owner = ledger
                 .confirmed_owner(self, sim, data)
                 .with_context(reason)?;
-            // The queued fields may be older than the event, and nothing has
-            // compared them (issue #52).
-            ensure!(!sim.live(), reason());
             ensure!(
                 data["nextRetryAt"].is_null()
                     || data["nextRetryAt"]
@@ -1474,17 +1579,16 @@ impl Workspace {
         // once: it can change, and two answers could miss both exits.
         let landed = data["status"] != "prepared" || self.prepared_landed(record)?;
         if receipt.is_none() && landed {
+            // Damage is named before the block, which hides everything else.
+            record.check_payload()?;
+            record.check_task_list()?;
             record.check_send(sim)?;
         }
         self.fixture_note(note)?;
         if record.calendar() {
             ledger.authorize(sim, data, receipt.as_deref())?;
-        } else if data["op"] == "upsert" {
-            ensure!(
-                data["payload"]["title"].is_string(),
-                "missing task upsert payload. Repair the outbox before replay"
-            );
         }
+        record.check_payload()?;
         if receipt.is_none() {
             record.check_task_list()?;
         }
@@ -1493,7 +1597,7 @@ impl Workspace {
         }
         if record.calendar() {
             if receipt.is_none()
-                && let Some(reason) = record.missing_calendar_note(self, sim)
+                && let Some(reason) = record.missing_calendar_note(self, sim, ledger)
             {
                 bail!("{reason}");
             }
@@ -1619,6 +1723,7 @@ impl Workspace {
         for receipts in [true, false] {
             if !receipts {
                 holds = Holds::inspect(self, &sim, &ledger, &records);
+                holds.share_waits(&unsettled, self, &sim, &ledger, &records);
             }
             for record in &mut records {
                 if record.data["status"] == "synced"
