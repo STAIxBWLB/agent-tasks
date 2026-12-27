@@ -814,6 +814,8 @@ fn check_other_backrefs(
 }
 
 // What drain does with a receipt, on the preview's copies.
+// ponytail: checks the links again for each receipt, as drain does. Pass the
+// index of plan_sync if a preview ever has many receipts waiting.
 fn project_receipt(
     view: &mut Workspace,
     sim: &Simulation,

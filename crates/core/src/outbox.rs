@@ -761,11 +761,17 @@ impl Unsettled {
         }
         let settles = sim.has_receipt(record.id());
         let this = Self::of(ws, sim, record);
-        let first = unsettled
+        // Only the desktop can settle a web record, so its receipt is named even
+        // when this record already has a reason, whose steps would not help.
+        let blocking: Vec<_> = unsettled
             .iter()
             .filter(|u| !settles || u.id < this.id)
-            .filter(|u| u.mismatched || held.is_none() && u.shares(&this))
-            .min_by_key(|u| (!u.mismatched, &u.id));
+            .filter(|u| u.mismatched || (held.is_none() || u.web) && u.shares(&this))
+            .collect();
+        let behind_web = blocking.iter().any(|u| u.web);
+        let first = blocking
+            .into_iter()
+            .min_by_key(|u| (!u.mismatched, !u.web, &u.id));
         let Some(first) = first else {
             return held;
         };
@@ -779,8 +785,8 @@ impl Unsettled {
             Some(format!("{:#}", own?.err()?))
         });
         Some(match own {
-            // No step for this record helps while the desktop holds the first.
-            Some(own) if first.web && record.web_hold(sim).is_none() => {
+            // No step for this record helps while the desktop holds the other.
+            Some(own) if behind_web && record.web_hold(sim).is_none() => {
                 format!("{}. Also: {}", first.reason(), first_sentence(&own))
             }
             Some(own) => format!("{}. Also: {own}", first.reason()),
@@ -917,7 +923,7 @@ impl Holds {
             }
             // Restoring the note is not enough when a live call may have landed.
             missing = missing.map(|reason| {
-                if record.unconfirmable(sim, ledger) {
+                if web.is_none() && record.unconfirmable(sim, ledger) {
                     reason
                 } else {
                     record.with_live_recovery(sim, reason)

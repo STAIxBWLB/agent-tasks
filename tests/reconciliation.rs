@@ -6960,6 +6960,7 @@ mod gws_recovery {
             r#"{"error":{"code":500},"error":null,"id":"evt-1"}"#,
             r#"{"id":"evt-1","id":"evt-2"}"#,
             r#"{"error":{"code":403,"errors":[{"reason":"x","reason":"rateLimitExceeded"}]}}"#,
+            r#"{"error":{"code":400,"message":"backend error","message":"Invalid argument"}}"#,
         ] {
             for exit in ["say", "refuse"] {
                 let stub = Stub::new();
@@ -6977,6 +6978,13 @@ mod gws_recovery {
                 assert!(!root.join(RECEIPTS).exists(), "{at}");
             }
         }
+        // Any other field says nothing about the outcome.
+        let stub = Stub::new();
+        let (tmp, id) = pending("calendar insert", &stub);
+        let printed = r#"{"id":"evt-1","summary":"a","summary":"b"}"#;
+        fs::write(stub.dir.path().join("say"), printed).unwrap();
+        stub.mode("say");
+        assert_eq!(ok(tmp.path(), DRAIN)["synced"], json!([id]));
     }
 
     // A note that already carries the ID of a waiting receipt is not adopted by
@@ -7024,6 +7032,13 @@ mod gws_recovery {
         let error = confirm(root, &id, &id_of_event(&record)).unwrap_err();
         assert!(error.contains("has no ledger entry"), "{error}");
         assert!(!error.contains("Put the note back"), "{error}");
+        // The same record of a web action says that, as google status does.
+        let record = web(record);
+        save(root, &record_path(&id), &record);
+        let report = held(root, &id, LEAVE);
+        let rows = ok(root, STATUS);
+        let row = rows.as_array().unwrap().iter().find(|r| r["id"] == *id);
+        assert_eq!(row.unwrap()["webHold"], report["held"][&id]);
     }
 
     // The ID becomes a note's link and part of a call, so an invisible
@@ -8209,8 +8224,15 @@ fn a_record_behind_a_web_receipt_gets_no_release_step() {
     later["status"] = json!("authBlocked");
     later["attempts"] = json!(1);
     save(root, &record_path("a"), &web(first));
-    for error in ["odd", "provider_outcome_unknown: x"] {
+    // An insert already has a reason of its own when the receipt is considered.
+    for (error, saved) in [
+        ("odd", &remote),
+        ("provider_outcome_unknown: x", &remote),
+        ("odd", &json!("")),
+        ("provider_outcome_unknown: x", &json!("")),
+    ] {
         later["lastError"] = json!(error);
+        later["googleTaskId"] = saved.clone();
         save(root, &record_path("b"), &later);
         // Only a drain with names waits for the receipt, as a live one does.
         let names = [name_of(root, "a"), name_of(root, "b")];
@@ -8263,10 +8285,19 @@ fn a_calendar_preview_lists_no_task_records() {
     event["status"] = json!("authBlocked");
     event["attempts"] = json!(1);
     save(root, &record_path("event"), &event);
+    // Its reason comes from the shared scan of unfinished inserts.
+    let mut insert = insert_record(false, "insert", TWO);
+    insert["status"] = json!("authBlocked");
+    insert["attempts"] = json!(1);
+    insert["lastError"] = json!("odd");
+    save(root, &record_path("insert"), &insert);
     let plan = ok(root, PREVIEW);
-    assert!(plan["held"]["event"].is_string(), "{plan}");
-    assert!(plan["held"]["task"].is_null(), "{plan}");
-    assert!(viewed_drain(root, &[])["held"]["task"].is_string());
+    let listed: Vec<_> = plan["held"].as_object().unwrap().keys().collect();
+    assert_eq!(listed, ["event"], "{plan}");
+    let report = viewed_drain(root, &[]);
+    for id in ["task", "insert"] {
+        assert!(report["held"][id].is_string(), "{report}");
+    }
 }
 
 // A date alone is not a broken time, so the hold says what the note became.
@@ -8285,6 +8316,27 @@ fn a_queued_patch_of_an_all_day_note_says_so() {
     let report = held(root, &id, "is now an all-day note");
     let why = report["held"][&id].as_str().unwrap();
     assert!(why.contains(ONE) && !why.contains("local time"), "{why}");
+
+    // A saved ID without a ledger entry finds the note by its link, so the
+    // note may also have moved. The hold names where it is now.
+    let all_day = linked(ALL_DAY, event.as_str().unwrap());
+    let calls = call_count(root);
+    let mut record = get(root, &record_path(&id));
+    record["status"] = json!("retryNeeded");
+    record["attempts"] = json!(1);
+    record["nextRetryAt"] = json!("2020-01-01T00:00:00Z");
+    save(root, &record_path(&id), &record);
+    let mut ledger = get(root, LEDGER);
+    ledger["events"] = json!({});
+    save(root, LEDGER, &ledger);
+    fs::remove_file(root.join(ONE)).unwrap();
+    put(root, MOVED, &all_day);
+    let report = held(root, &id, "is now an all-day note");
+    let why = report["held"][&id].as_str().unwrap();
+    for part in [MOVED, "Restore a time in calendarStart"] {
+        assert!(why.contains(part), "{part}: {why}");
+    }
+    assert_eq!(call_count(root), calls);
 }
 
 // A second insert for one note is held for both. The web one keeps its reason.

@@ -662,7 +662,9 @@ impl<'de> Visitor<'de> for RepeatedVisitor {
     }
 
     fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Repeated, A::Error> {
-        const OUTCOME: &[&str] = &["error", "code", "reason", "errors", "details", "id"];
+        const OUTCOME: &[&str] = &[
+            "error", "code", "reason", "errors", "details", "message", "id",
+        ];
         let (mut repeated, mut seen) = (false, Vec::new());
         while let Some((key, value)) = map.next_entry::<String, Repeated>()? {
             repeated |= value.0 || seen.contains(&key);
