@@ -6150,6 +6150,35 @@ mod gws_recovery {
         }
     }
 
+    #[test]
+    fn the_calendar_preview_shares_the_wait_behind_a_web_receipt() {
+        let stub = Stub::new();
+        let tmp = live(&json!({"notes":{(ONE):TIMED,(TWO):TIMED}}), &stub);
+        let root = tmp.path();
+        let first = insert_record(true, "z", ONE);
+        save(root, &record_path("z"), &first);
+        assert_eq!(ok(root, DRAIN)["synced"], json!(["z"]));
+        save(root, &record_path("z"), &web(first));
+        let mut stuck = insert_record(true, "b", ONE);
+        stuck["status"] = json!("authBlocked");
+        stuck["attempts"] = json!(1);
+        save(root, &record_path("c"), &insert_record(true, "c", TWO));
+        for error in ["odd", MARKERS[0], MARKERS[1], MARKERS[2]] {
+            stuck["lastError"] = json!(error);
+            save(root, &record_path("b"), &stuck);
+            let plan = ok(root, PREVIEW);
+            let report = viewed_drain(root, &[]);
+            for id in ["b", "c"] {
+                let why = report["held"][id].as_str().unwrap();
+                assert!(why.contains("record z has a receipt"), "{report}");
+                assert_eq!(plan["held"][id], why, "{error}");
+                for step in RELEASE_STEPS {
+                    assert!(!why.contains(step), "{step}: {why}");
+                }
+            }
+        }
+    }
+
     // A record that was changed after its call no longer says what that was for,
     // whichever field was changed. Until it is restored it holds every call and
     // every later receipt, tasks and calendar events alike.
@@ -7978,14 +8007,17 @@ fn preview_reads_the_links_a_receipt_will_write() {
     put(root, ONE, TIMED);
     fs::remove_file(root.join(LEDGER)).unwrap();
     save(root, &record_path("aa"), &insert);
+    // Under a new ID, because the patch has a receipt of its own.
+    patch["id"] = json!("cc");
     patch["op"] = json!("calendarDelete");
-    save(root, &record_path("bb"), &patch);
+    save(root, &record_path("cc"), &patch);
     let calls = call_count(root);
     let plan = ok(root, PREVIEW);
-    let why = plan["held"]["bb"].as_str().expect("held in the preview");
+    let why = plan["held"]["cc"].as_str().expect("held in the preview");
+    assert!(why.contains(ONE) && !why.contains("receipt"), "{why}");
     let report = viewed_drain(root, &[]);
     assert_eq!(report["synced"], json!(["aa"]), "{report}");
-    assert_eq!(report["held"]["bb"], why);
+    assert_eq!(report["held"]["cc"], why);
     assert_eq!(call_count(root), calls);
 }
 
@@ -8298,6 +8330,38 @@ fn an_insert_that_waits_for_one_behind_a_web_receipt_gets_no_release_step() {
             }
         }
     }
+}
+
+// One with a receipt of its own is held before the inserts are considered.
+#[test]
+fn an_insert_that_waits_for_a_receipt_behind_a_web_receipt_gets_no_release_step() {
+    let tmp = fixture(
+        &json!({"notes":{(ONE):"---\ntitle: T\nstatus: active\n---\n",(TWO):"---\ntitle: U\n---\n"}}),
+    );
+    let root = tmp.path();
+    let insert = insert_record(false, "b", ONE);
+    save(root, &record_path("b"), &insert);
+    ok(root, DRAIN);
+    let done = json!({
+        "id":"a", "op":"reopen", "status":"ready", "taskPath":ONE,
+        "googleTaskId":get(root, STATE)["receipts"]["b"]["result"], "googleTaskListId":"resolved",
+    });
+    save(root, &record_path("a"), &done);
+    assert_eq!(ok(root, DRAIN)["synced"], json!(["a"]));
+    save(root, &record_path("a"), &web(done));
+    save(root, &record_path("b"), &insert);
+    save(root, &record_path("c"), &insert_record(false, "c", TWO));
+    let (b, c) = (name_of(root, "b"), name_of(root, "c"));
+    let both = viewed_drain(root, &[&b, &c]);
+    let why = both["held"]["b"].as_str().unwrap();
+    assert!(why.contains("record a has a receipt"), "{both}");
+    let waits = format!("insert b remains unresolved. {why}");
+    assert_eq!(both["held"]["c"], waits);
+    for step in RELEASE_STEPS {
+        assert!(!waits.contains(step), "{step}: {waits}");
+    }
+    // Also when only the one that waits is named.
+    assert_eq!(viewed_drain(root, &[&c])["held"]["c"], waits);
 }
 
 // Issue #43. The desktop dropped nothing and nothing was sent, so only the

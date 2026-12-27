@@ -877,8 +877,10 @@ impl Holds {
     ) {
         let blockers = [&mut self.calendar_insert, &mut self.task_insert];
         for (id, why) in blockers.into_iter().flatten() {
-            let held = self.reasons.get(id).map(String::as_str);
+            // One with a receipt got its reason before these holds were made.
+            let held = self.reasons.get(id).filter(|_| !sim.has_receipt(id));
             let record = records.iter().find(|r| r.id() == id).unwrap();
+            let held = held.map(String::as_str);
             if let Some(reason) = Unsettled::blocks(unsettled, ws, sim, ledger, record, held) {
                 *why = waits_for(id, &reason);
             }
