@@ -542,7 +542,11 @@ impl Record {
                 conflicts.is_empty(),
                 "prepared record {id} has conflicting evidence ({}). {}",
                 conflicts.join(", "),
-                self.remedy(sim, || "Reconcile the original note with the outbox. Reset attempts to 0 and clear any error, retry time or receipt only after verifying the change was never sent. Then run google drain again".into())
+                if sim.live() && sim.has_receipt(id) {
+                    "Leave the record as it is: no command settles or ends a prepared record that has a receipt".to_owned()
+                } else {
+                    self.remedy(sim, || "Reconcile the original note with the outbox. Reset attempts to 0 and clear any error, retry time or receipt only after verifying the change was never sent. Then run google drain again".into())
+                }
             );
         }
         ensure!(
@@ -606,11 +610,6 @@ impl Record {
                     let done = match ws.check_confirmation(sim, self, None) {
                         Ok(_) => format!(
                             "set REMOTE_ID to that googleTaskId and run `{confirm}`, {SETTLE_AFTER} {id}{note}"
-                        ),
-                        // A live note vetoes the delete of an event.
-                        Err(refusal) if self.calendar() => format!(
-                            "{}. If a note links the event again, remove that link (calendarEventId or calendar_event_id) from it",
-                            Self::refused(&refusal)
                         ),
                         Err(refusal) => Self::refused(&refusal),
                     };
@@ -886,8 +885,11 @@ impl Unsettled {
             let r = &record.data;
             let conflict =
                 r["status"] == "prepared" && !record.preparation_conflicts(sim).is_empty();
-            let own = (conflict || record.web_action() || record.uncertain(sim))
-                .then(|| record.check_replay(ws, sim, ledger, false));
+            let own = (conflict
+                || record.web_action()
+                || record.uncertain(sim)
+                || record.awaits_confirmation(sim))
+            .then(|| record.check_replay(ws, sim, ledger, false));
             Some(format!("{:#}", own?.err()?))
         });
         Some(match own {
@@ -1539,12 +1541,13 @@ impl Workspace {
             && matches!(record.data["status"].as_str(), Some("ready" | "prepared"))
             && record.preparation_conflicts(&sim).is_empty();
         if !not_applied && !never_called {
-            let confirm = if (record.awaits_confirmation(&sim) || record.nothing_to_delete())
-                && self.check_confirmation(&sim, &record, None).is_ok()
-            {
-                " If you find that the change was applied, or that only the item of a delete is gone, confirm the record instead, as its hold in google drain --dry-run says."
+            let confirm = if record.awaits_confirmation(&sim) || record.nothing_to_delete() {
+                match self.check_confirmation(&sim, &record, None) {
+                    Ok(_) => " If you find that the change was applied, or that only the item of a delete is gone, confirm the record instead, as its hold in google drain --dry-run says.".to_owned(),
+                    Err(refusal) => format!(" {}.", Record::refused(&refusal)),
+                }
             } else {
-                ""
+                String::new()
             };
             bail!(
                 "record {id} is not an insert that was never called, so ending it could leave an item or a change that nobody knows. Nothing was changed.{confirm} \"Ending a record\" in docs/live-run.md says what to check first and how to end it then"

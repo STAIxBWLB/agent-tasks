@@ -672,18 +672,15 @@ fn calendar_note(ws: &Workspace, path: &str, next_step: &str) -> Result<Document
 
 // `queued` is a delete that waits to be sent. Live, once the link is gone it
 // could be, so its hold leaves the link alone (issue #52).
+const UNLINK: &str = "Reconcile its calendar link and run calendar sync --dry-run before deleting";
+
 fn check_inactive(
     doc: &Document,
     path: &str,
     sim: &Simulation,
     id: &str,
-    queued: bool,
+    next: &str,
 ) -> Result<()> {
-    let next = if queued && sim.live() {
-        "Leave the note and its calendar link as they are and keep the queued delete held: docs/live-run.md does not allow sending it before issue #52"
-    } else {
-        "Reconcile its calendar link and run calendar sync --dry-run before deleting"
-    };
     ensure!(
         cancelled(doc)
             || (!all_day(doc, path)?
@@ -706,6 +703,15 @@ fn delete_targets(
     links: Option<&Links>,
 ) -> Result<Vec<String>> {
     let (_, dest) = sim.destination(None)?;
+    let next = match (sending, sim.live()) {
+        (true, true) => {
+            "Leave the note and its calendar link as they are and keep the queued delete held: docs/live-run.md does not allow sending it before issue #52"
+        }
+        (false, true) => {
+            "If the event is gone, remove that link (calendarEventId or calendar_event_id) from the note first"
+        }
+        _ => UNLINK,
+    };
     let mut targets = Vec::new();
     let paths = match links {
         Some(links) => links.get(id).cloned().unwrap_or_default(),
@@ -718,7 +724,7 @@ fn delete_targets(
         {
             continue;
         }
-        check_inactive(&doc, &path, sim, id, sending)?;
+        check_inactive(&doc, &path, sim, id, next)?;
         ws.ensure_unclaimed(&doc)?;
         targets.push(path);
     }
@@ -1067,7 +1073,7 @@ fn plan_sync(
         if ignored {
             if !other
                 && let Some(id) = id
-                && let Err(error) = check_inactive(&doc, &path, sim, &id, false)
+                && let Err(error) = check_inactive(&doc, &path, sim, &id, UNLINK)
             {
                 if ledger.0["events"][&id]["calendarId"] == destination
                     && must_hold(&id, all_day(&doc, &path).unwrap_or(false), true)

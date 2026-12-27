@@ -7044,10 +7044,13 @@ mod gws_recovery {
         for op in ["calendar delete", "calendar patch"] {
             let (template, id) = pending(op, &stub);
             for (status, error) in [
-                ("syncing", ""),
-                ("authBlocked", MARKERS[0]),
-                ("authBlocked", GONE),
-                ("ready", ""),
+                ("syncing", None),
+                ("authBlocked", Some(MARKERS[0])),
+                ("authBlocked", Some(GONE)),
+                ("ready", None),
+                // An empty text says nothing about the call.
+                ("ready", Some("")),
+                ("authBlocked", Some("")),
             ] {
                 for bound in [
                     "here",
@@ -7056,13 +7059,13 @@ mod gws_recovery {
                     "nowhere",
                     "without a calendar",
                 ] {
-                    let at = format!("{op}, {status}, {error}, {bound}");
+                    let at = format!("{op}, {status}, {error:?}, {bound}");
                     let (_outer, root) = copy(template.path());
                     let root = root.as_path();
                     let mut record = get(root, &record_path(&id));
                     record["status"] = json!(status);
                     record["attempts"] = json!(usize::from(status != "ready"));
-                    if !error.is_empty() {
+                    if let Some(error) = error {
                         record["lastError"] = json!(error);
                     }
                     let mut ledger = get(root, LEDGER);
@@ -7087,19 +7090,58 @@ mod gws_recovery {
                     let accepted = confirm(&copied, &id, ODD);
                     let known = matches!(bound, "here" | "by key");
                     let open = status == "syncing"
-                        || error == MARKERS[0]
-                        || (error == GONE && op == "calendar delete");
+                        || matches!(error, Some(e) if e.is_empty() || e == MARKERS[0])
+                        || (error == Some(GONE) && op == "calendar delete");
                     assert_eq!(accepted.is_ok(), known && open, "{at}: {accepted:?}");
                     assert_eq!(offers, [accepted.is_ok(); 5], "{at}");
                     assert_eq!(snapshot(root), before, "{at}");
                     // What cannot be confirmed can be given up.
                     if !known {
                         end_refused(root, &id, false, NEEDS);
+                        if open {
+                            // The refusal says why no confirmation is offered.
+                            let why = match bound {
+                                "without a calendar" => "missing calendarId",
+                                _ => "has no ledger entry on its calendar",
+                            };
+                            end_refused(root, &id, false, why);
+                        }
                         ends(root, &id, true);
                     }
                 }
             }
         }
+    }
+
+    // The damaged receipt of another record does not hide that this one's own
+    // call can be confirmed. A receipt on a prepared record leaves no command.
+    #[test]
+    fn a_receipt_does_not_hide_or_invent_a_way_out() {
+        let stub = Stub::new();
+        let (tmp, id) = pending("task complete", &stub);
+        let root = tmp.path();
+        let mut record = get(root, &record_path(&id));
+        record["status"] = json!("syncing");
+        record["attempts"] = json!(1);
+        save(root, &record_path(&id), &record);
+        put(root, TWO, "---\ntitle: Other\nstatus: active\n---\n");
+        save(root, &record_path("a"), &insert_record(false, "a", TWO));
+        let receipts =
+            json!({"schema":"atask.gws-receipts.v1","receipts":{"a":{"intent":"0","result":"x"}}});
+        save(root, RECEIPTS, &receipts);
+        let report = held(root, &id, "record a no longer matches its receipt");
+        let why = report["held"][&id].as_str().unwrap();
+        assert!(why.contains("google confirm --intent"), "{why}");
+        confirm(root, &id, ODD).unwrap();
+
+        let mut other = get(root, &record_path("a"));
+        other["status"] = json!("prepared");
+        save(root, &record_path("a"), &other);
+        let report = held(root, "a", "a receipt exists");
+        let why = report["held"]["a"].as_str().unwrap();
+        assert!(why.contains("no command settles or ends"), "{why}");
+        assert!(!why.contains("Ending a record"), "{why}");
+        end_refused(root, "a", true, "a receipt exists");
     }
 
     // A note that links the event again vetoes its delete, so the hold says to
