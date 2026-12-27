@@ -1470,8 +1470,10 @@ impl Workspace {
             return Ok(Replay::LinkedPatch(owner));
         }
         let receipt = record.check_replay(sim, ledger, false)?;
-        // Dropping a preparation that never landed is not a call.
-        if receipt.is_none() && (data["status"] != "prepared" || self.prepared_landed(record)?) {
+        // Dropping a preparation that never landed is not a call. Read the note
+        // once: it can change, and two answers could miss both exits.
+        let landed = data["status"] != "prepared" || self.prepared_landed(record)?;
+        if receipt.is_none() && landed {
             record.check_send(sim)?;
         }
         self.fixture_note(note)?;
@@ -1486,7 +1488,7 @@ impl Workspace {
         if receipt.is_none() {
             record.check_task_list()?;
         }
-        if data["status"] == "prepared" && !self.prepared_landed(record)? {
+        if !landed {
             return Ok(Replay::Discard);
         }
         if record.calendar() {
@@ -1634,7 +1636,17 @@ impl Workspace {
                     unsettled.extend(left(self, &sim, record));
                     continue;
                 }
-                let (receipt, targets) = match self.preflight(&sim, &ledger, record) {
+                // The last gate before the client, whatever preflight saw.
+                let replay = self.preflight(&sim, &ledger, record).and_then(|replay| {
+                    if matches!(
+                        replay,
+                        Replay::LinkedPatch(_) | Replay::Apply { receipt: None, .. }
+                    ) {
+                        record.check_send(&sim)?;
+                    }
+                    Ok(replay)
+                });
+                let (receipt, targets) = match replay {
                     Ok(Replay::Discard) => {
                         record.discard_unsent(self)?;
                         report.discarded.push(id);
