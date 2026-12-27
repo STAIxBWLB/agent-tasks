@@ -181,6 +181,8 @@ enum GoogleCommand {
         ///
         /// Not applied, not needed, or a note or the ledger still names it.
         ///
+        /// Or it is a delete whose calendar or list can no longer be reached.
+        ///
         /// Never for the delete of a gone event that the ledger still names.
         #[arg(long)]
         not_applied: bool,

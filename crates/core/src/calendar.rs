@@ -445,7 +445,8 @@ fn all_day_hold(id: &str, path: &str, live: bool, queued: bool, delete: Option<&
         format!("event {id} is synced")
     };
     let next = match (live, queued) {
-        (true, true) => delete.unwrap_or(LINKS_STAY),
+        (true, _) if delete.is_some() => delete.unwrap_or_default(),
+        (true, true) => LINKS_STAY,
         (true, false) => {
             "Restore a time in calendarStart. To delete the event instead, set status: cancelled and keep the note at this path. Then publish that delete from a reviewed plan as docs/live-run.md describes"
         }
@@ -649,6 +650,19 @@ pub(crate) fn all_note_paths(ws: &Workspace) -> Result<Vec<String>> {
     Ok(paths)
 }
 
+// What a scan can see when all_note_paths refuses the whole of it: a link or an
+// unreadable folder elsewhere does not hide the other notes.
+pub(crate) fn seen_note_paths(ws: &Workspace) -> Vec<String> {
+    let walk = |name| Some(WalkDir::new(ws.checked(name).ok()?).follow_links(false));
+    let files = ["tasks", "calendar"].into_iter().filter_map(walk).flatten();
+    let path = |entry: walkdir::DirEntry| {
+        let path = entry.path().strip_prefix(&ws.root).ok()?.to_str()?;
+        (entry.file_type().is_file() && path.to_ascii_lowercase().ends_with(".md"))
+            .then(|| path.replace(std::path::MAIN_SEPARATOR, "/"))
+    };
+    files.flatten().filter_map(path).collect()
+}
+
 fn read_note(ws: &Workspace, path: &str) -> Result<Document> {
     calendar_note(ws, path, "retry the scan")
 }
@@ -801,7 +815,7 @@ pub(crate) fn notes_naming(ws: &Workspace, events: &[String]) -> Vec<String> {
     if events.is_empty() {
         return Vec::new();
     }
-    let mut paths = all_note_paths(ws).unwrap_or_default();
+    let mut paths = seen_note_paths(ws);
     paths.retain(|path| readable_link(ws, path).is_some_and(|id| events.contains(&id)));
     paths
 }
@@ -1046,11 +1060,11 @@ fn plan_sync(
             !sim.has_receipt(r.id())
                 && (r.data["googleTaskId"] == id || paths.iter().any(|p| r.data["taskPath"] == *p))
         });
-        // The confirmation of a delete needs the link gone, so only the hold of
-        // that delete knows the step.
+        // A delete that is confirmed, or only needs to be, wants the link gone.
+        // Only its own hold knows the step.
         let delete = pending.iter().find(|r| {
-            (r.awaits_confirmation(sim) || sim.live() && r.nothing_to_delete())
-                && !sim.has_receipt(r.id())
+            (r.awaits_confirmation(sim)
+                || sim.live() && (r.nothing_to_delete() || sim.has_receipt(r.id())))
                 && r.data["op"] == "calendarDelete"
                 && r.data["googleTaskId"] == id
         });

@@ -1044,7 +1044,7 @@ impl Claims {
                 path,
             })
         };
-        let paths = all_note_paths(ws).unwrap_or_default();
+        let paths = crate::calendar::seen_note_paths(ws);
         Self(paths.into_iter().filter_map(claim).collect())
     }
 

@@ -7439,15 +7439,14 @@ mod gws_recovery {
             let key = format!("calendarEvent:{ODD}");
             let report = ok(root, PREVIEW);
             let why = held_reason(&report, &key).unwrap();
-            if !confirmed {
-                assert!(
-                    why.contains(&format!("waits as record {id}")),
-                    "{at}: {why}"
-                );
-                assert!(!why.contains(LINKS_STAY), "{at}: {why}");
-                let own = held_reason(&report, &id).unwrap();
-                assert!(own.contains("remove that link"), "{at}: {own}");
-            }
+            assert!(
+                why.contains(&format!("waits as record {id}")),
+                "{at}: {why}"
+            );
+            assert!(!why.contains(LINKS_STAY), "{at}: {why}");
+            let own = held_reason(&report, &id).unwrap();
+            let step = if confirmed { ONE } else { "remove that link" };
+            assert!(own.contains(step), "{at}: {own}");
             claims_come_first(root, &id, ODD, false, &at);
             // As the hold of the record says.
             put(root, ONE, TIMED);
@@ -7457,6 +7456,27 @@ mod gws_recovery {
             }
             assert_eq!(ok(root, DRAIN)["synced"], json!([id]), "{at}");
         }
+    }
+
+    // A path that no scan accepts does not hide the claim of another note.
+    #[test]
+    fn a_claim_is_found_when_the_scan_fails_elsewhere() {
+        let stub = Stub::new();
+        let (tmp, id) = pending("calendar patch", &stub);
+        let root = tmp.path();
+        let mut record = get(root, &record_path(&id));
+        record["status"] = json!("syncing");
+        record["attempts"] = json!(1);
+        record["calendar"].as_object_mut().unwrap().remove("start");
+        save(root, &record_path(&id), &record);
+        put(root, "tasks/a:b.md", "");
+        assert!(!confirm(root, &id, ODD).unwrap_err().contains("claim"));
+        let note = fs::read_to_string(root.join(ONE)).unwrap();
+        put(root, ONE, &note.replacen("---\n", "---\ntaskId: t1\n", 1));
+        let claim = json!({"taskId":"t1","taskPath":ONE,"lifecycle":"active"});
+        save(root, ".maru/task-execution/t1.json", &claim);
+        let error = confirm(root, &id, ODD).unwrap_err();
+        assert!(error.contains("execution claim"), "{error}");
     }
 
     // An impossible ID is named where it is: in the note, or in the ledger.
