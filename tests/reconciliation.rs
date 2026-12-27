@@ -8869,3 +8869,53 @@ fn gws_shipped_sends_and_publishes_nothing() {
     assert_eq!(report["discarded"], json!(["prepared"]), "{report}");
     assert!(stub.calls().is_empty());
 }
+
+// Another editor can complete a note while a drain looks at its preparation.
+// Whatever the drain sees, it drops the record or holds it, and never calls.
+#[cfg(unix)]
+#[test]
+fn gws_note_that_lands_during_a_drain_is_not_sent() {
+    use gws_stub::*;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let stub = Stub::new();
+    let path = "tasks/active/task.md";
+    let note = |status: &str| {
+        format!("---\ntitle: T\nstatus: {status}\ngoogleTaskId: x\ngoogleTaskListId: list\n---\n")
+    };
+    let tmp = live(&json!({"notes":{(path):note("active")}}), &stub);
+    let root = tmp.path();
+    let mut prepared = task_delete("prepared", "x");
+    prepared["op"] = json!("complete");
+    prepared["status"] = json!("prepared");
+    prepared["taskPath"] = json!(path);
+    let stop = AtomicBool::new(false);
+    std::thread::scope(|scope| {
+        scope.spawn(|| {
+            // Outside the note folders, so no scan sees the half-written file.
+            let next = root.join("next.md");
+            while !stop.load(Ordering::Relaxed) {
+                for status in ["done", "active"] {
+                    fs::write(&next, note(status)).unwrap();
+                    fs::rename(&next, root.join(path)).unwrap();
+                }
+            }
+        });
+        let runs = std::panic::catch_unwind(|| {
+            for _ in 0..200 {
+                save(root, &record_path("prepared"), &prepared);
+                let name = name_of(root, "prepared");
+                let report = shipped(root, &[DRAIN, &["--", &name]].concat());
+                assert!(stub.calls().is_empty(), "{report}");
+                if report["discarded"] != json!(["prepared"]) {
+                    let reason = report["held"]["prepared"].as_str().unwrap();
+                    assert!(reason.contains(BLOCKED), "{report}");
+                    assert_eq!(get(root, &record_path("prepared")), prepared);
+                }
+            }
+        });
+        stop.store(true, Ordering::Relaxed);
+        if let Err(panic) = runs {
+            std::panic::resume_unwind(panic);
+        }
+    });
+}
