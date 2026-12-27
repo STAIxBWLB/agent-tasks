@@ -6190,6 +6190,7 @@ mod gws_recovery {
     }
 
     #[test]
+    #[cfg_attr(not(debug_assertions), ignore = "needs the test switch")]
     fn the_calendar_preview_shares_the_wait_behind_a_web_receipt() {
         let stub = Stub::new();
         let tmp = live(&json!({"notes":{(ONE):TIMED,(TWO):TIMED}}), &stub);
