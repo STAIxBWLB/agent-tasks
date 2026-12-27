@@ -33,6 +33,18 @@ cmp release/manifest.json dist/manifest.json
 Expect four `OK` lines. If a check fails, discard that download and check
 the run and version before using the files.
 
+The tests send through a switch that a release build must not contain
+([live-run.md](live-run.md)). Look for its name in each binary.
+
+```sh
+for archive in dist/*.tar.gz; do
+  echo "$(tar -xOzf "$archive" atask | grep -ac ATASK_TEST_LIVE_SEND) $archive"
+done
+```
+
+Expect four lines that start with `0` and no error from `tar`, which would
+also end in a `0`. Do not tag a commit whose build shows another number.
+
 ## Linux container rehearsal
 
 Manual runs of `release.yml` also produce an `atask-v<version>-oci` workflow
@@ -203,3 +215,8 @@ for archive in published/*.tar.gz; do
     --source-ref "refs/tags/$tag"
 done
 ```
+
+Every attestation has to verify. The tag run builds the archives again, so
+repeat the search for the test switch from the rehearsal with
+`published/*.tar.gz` in place of `dist/*.tar.gz`. It has to print the same
+four zeros.
