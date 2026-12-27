@@ -1033,10 +1033,10 @@ impl std::error::Error for Claimed {}
 
 impl Claim {
     /// Whether the note links this event of this calendar. The same ID in
-    /// another calendar is another event.
+    /// another calendar, or in one that is not known, is another event.
     fn links(&self, sim: &Simulation, event: &str, calendar: Option<&str>) -> bool {
-        let other = |key: &String| calendar.is_some_and(|dest| !sim.matches_calendar(key, dest));
-        self.event.as_deref() == Some(event) && !self.calendar.as_ref().is_some_and(other)
+        self.event.as_deref() == Some(event)
+            && calendar.is_some_and(|c| sim.same_calendar(self.calendar.as_deref(), c))
     }
 }
 
@@ -1097,8 +1097,7 @@ impl Claims {
         let note = record.data["taskPath"].as_str().map(|p| ws.identity(p));
         let list = record.data["googleTaskListId"].as_str();
         let items = record.items(sim);
-        let calendar = sim.destination(record.data["calendarId"].as_str());
-        let calendar = calendar.ok().map(|(_, dest)| dest);
+        let calendar = record.data["calendarId"].as_str();
         self.first(reason, |c| {
             if confirmable {
                 return false;

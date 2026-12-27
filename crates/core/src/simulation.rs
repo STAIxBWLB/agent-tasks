@@ -215,7 +215,7 @@ impl Simulation {
     }
 
     pub fn destination(&self, requested: Option<&str>) -> Result<(&str, &str)> {
-        const MISSING: &str = "calendar_destination_unresolved: configure task_management.google.calendar.default_calendar in the fixture";
+        const MISSING: &str = "calendar_destination_unresolved: configure task_management.google.calendar.default_calendar in workspace.config.yaml";
         let config = self
             .settings
             .google
@@ -234,7 +234,7 @@ impl Simulation {
                     .read_only
                     .iter()
                     .any(|(name, c)| name == value || c.id.trim() == value.trim()),
-                "calendar_destination_read_only: choose a writable default in the fixture"
+                "calendar_destination_read_only: choose a writable default_calendar in workspace.config.yaml"
             );
         }
         let id = target
@@ -242,7 +242,7 @@ impl Simulation {
             .context(MISSING)?;
         ensure!(
             requested.is_none_or(|v| v == id || v == key),
-            "calendar_destination_not_default: check the fixture destination and reconcile the outbox with the configured default"
+            "calendar_destination_not_default: this change names another calendar than default_calendar in workspace.config.yaml. Find out which of the two is right before you change either"
         );
         Ok((key, id))
     }
@@ -267,6 +267,21 @@ impl Simulation {
                     .calendars
                     .get(note)
                     .is_some_and(|c| c.id.trim() == dest))
+    }
+
+    /// Whether a note and a record name one calendar, by key or by ID. A note
+    /// that names none is on the default. An event ID says nothing without its
+    /// calendar, so compare both. This does not ask whether a drain could send
+    /// there: `destination` does.
+    pub fn same_calendar(&self, note: Option<&str>, other: &str) -> bool {
+        let config = (self.settings.google.as_ref()).and_then(|g| g.calendar.as_ref());
+        let id = |name: &str| {
+            let known = config.and_then(|c| c.read_only.get(name).or(c.calendars.get(name)));
+            known.map_or(name, |c| c.id.as_str()).trim().to_owned()
+        };
+        let default = || config.and_then(|c| c.default_calendar.as_deref());
+        note.or_else(default)
+            .is_some_and(|note| id(note) == id(other))
     }
 
     pub fn has_receipt(&self, id: &str) -> bool {
