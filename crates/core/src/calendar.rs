@@ -1079,7 +1079,8 @@ fn plan_sync(
     let mut unreadable = None;
     let mut notes = Vec::new();
     let mut links = Links::new();
-    // Notes for another calendar. The same event ID is another event there.
+    // Notes that may be for another calendar. The same event ID is another
+    // event there.
     let mut elsewhere = BTreeSet::new();
     // The same index once the receipts have settled.
     let mut links_after = Links::new();
@@ -1089,6 +1090,10 @@ fn plan_sync(
             Err(error) if ignored => {
                 unreadable.get_or_insert_with(|| format!("{error:#}"));
                 if let Some(id) = readable_link(ws, &path) {
+                    let link = note_link(ws, &path);
+                    if !link.is_some_and(|(_, c)| sim.same_calendar(c.as_deref(), destination)) {
+                        elsewhere.insert(path.clone());
+                    }
                     links.entry(id).or_default().push(path);
                 }
                 continue;
@@ -1152,7 +1157,7 @@ fn plan_sync(
             Some(delete) => delete,
             None if queued && sim.live() => LINKS_STAY,
             None if paths.iter().any(|p| elsewhere.contains(p)) => {
-                "The notes name different calendars, so the ID does not mean the same event on each. Leave their links as they are until the person has decided which event belongs to each note"
+                "The notes may name different calendars, so the ID may not mean the same event on each. Leave their links as they are until the person has decided which event belongs to each note"
             }
             None => "Keep its calendarEventId on one note, then run calendar sync --dry-run again",
         };

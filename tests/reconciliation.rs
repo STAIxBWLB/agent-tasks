@@ -7591,6 +7591,7 @@ mod gws_recovery {
     fn a_claim_on_a_foreign_event_does_not_hide_the_reason() {
         const OTHER: &str = "other@calendar.example.invalid";
         const SHARED: &str = "shared@calendar.example.invalid";
+        const MISSING: &str = "missing";
         let stub = Stub::new();
         let (tmp, id) = pending("calendar delete", &stub);
         let root = tmp.path();
@@ -7615,6 +7616,8 @@ mod gws_recovery {
             ("other", OTHER, "calendar_destination_not_default"),
             (SHARED, SHARED, "calendar_destination_read_only"),
             ("shared", SHARED, "calendar_destination_read_only"),
+            // A record without a calendar names no event for certain.
+            (MISSING, MISSING, "missing calendarId"),
         ];
         for (saved, target, cause) in records {
             let mut record = get(root, &record_path(&id));
@@ -7622,6 +7625,9 @@ mod gws_recovery {
             record["attempts"] = json!(1);
             record["lastError"] = json!(GONE);
             record["calendarId"] = json!(saved);
+            if saved == MISSING {
+                record.as_object_mut().unwrap().remove("calendarId");
+            }
             save(root, &record_path(&id), &record);
             for (field, calendar) in notes {
                 let at = format!("{saved}, {field:?}");
@@ -7664,6 +7670,7 @@ mod gws_recovery {
             (DEFAULT, "", "waits as record", decide),
             ("team", "calendarId: other\n", "waits as record", decide),
             ("other", "", LINKS_STAY, "waits as record"),
+            ("missing", "", LINKS_STAY, "waits as record"),
             ("", "", "on one note", "waits as record"),
             ("", "calendarId: other\n", decide, "on one note"),
         ] {
@@ -7671,6 +7678,9 @@ mod gws_recovery {
                 fs::remove_file(root.join(record_path(&id))).unwrap_or_default();
             } else {
                 record["calendarId"] = json!(saved);
+                if saved == "missing" {
+                    record.as_object_mut().unwrap().remove("calendarId");
+                }
                 save(root, &record_path(&id), &record);
             }
             put(root, TWO, &linked(calendar));
@@ -7679,6 +7689,14 @@ mod gws_recovery {
             assert!(why.contains(says), "{saved}, {calendar:?}: {why}");
             assert!(!why.contains(never), "{saved}, {calendar:?}: {why}");
         }
+        // An ignored note does not have to be valid, so its calendar may be unclear.
+        put(root, ".maruignore", TWO);
+        put(root, TWO, &linked("calendarId: team\ncalendar_id: other\n"));
+        let why = held_reason(&run(root, PREVIEW), &format!("calendarEvent:{ODD}")).unwrap();
+        assert!(
+            why.contains(decide) && !why.contains("on one note"),
+            "{why}"
+        );
     }
 
     // An impossible ID is named where it is: in the note, or in the ledger.
