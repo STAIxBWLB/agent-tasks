@@ -167,6 +167,23 @@ enum GoogleCommand {
         #[arg(long, value_name = "ITEM", num_args = 0..=1, default_missing_value = "")]
         remote_id: String,
     },
+    /// Allow one gws call for a record, as a person's decision.
+    ///
+    /// Makes no call itself: a drain that names the record within an hour does.
+    /// "Sending one record" in docs/live-run.md says what to check first.
+    #[command(verbatim_doc_comment)]
+    Approve {
+        id: String,
+        /// The record's intent exactly as google status shows it.
+        #[arg(long, value_name = "HASH")]
+        intent: String,
+        /// States that you checked: an earlier call left nothing at the provider
+        #[arg(long)]
+        not_applied: bool,
+        /// Create a new task, because the saved one is gone for good
+        #[arg(long)]
+        new_item: bool,
+    },
     /// Give up a change that is neither sent nor confirmed.
     ///
     /// Moves its record out of the outbox to .maru/today/outbox-ended/, without
@@ -265,6 +282,15 @@ fn run(cli: Cli) -> Result<()> {
                 } => {
                     workspace.confirm_applied(&id, &intent, &remote_id)?;
                     serde_json::json!({"confirmed":id,"remoteId":remote_id})
+                }
+                GoogleCommand::Approve {
+                    id,
+                    intent,
+                    not_applied,
+                    new_item,
+                } => {
+                    let name = workspace.approve(&id, &intent, not_applied, new_item)?;
+                    serde_json::json!({"approved":id,"name":name})
                 }
                 GoogleCommand::End {
                     id,

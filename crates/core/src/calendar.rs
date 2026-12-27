@@ -288,7 +288,7 @@ impl Ledger {
             // existing link does not.
             let complete = linked.is_none() || receipt.is_some() || r["status"] == "prepared";
             let next = if receipt.is_none() && sim.live() {
-                LINKS_STAY
+                MOVED_LIVE
             } else {
                 "Reconcile the moved or duplicate note with the queued path before replay"
             };
@@ -445,11 +445,19 @@ fn all_day(doc: &Document, path: &str) -> Result<bool> {
         .is_some_and(|s| NaiveDate::parse_from_str(&s, "%Y-%m-%d").is_ok()))
 }
 
-// Live, a queued change that its notes no longer fit is not sent before #52.
-const LINKS_STAY: &str = "Leave the notes and their links as they are and keep the queued change held: docs/live-run.md does not allow sending it before issue #52";
+// Live, a queued change that its notes no longer fit waits for a person, who
+// repairs the notes and approves the call or gives the change up.
+macro_rules! then_send {
+    ($repair:literal) => {
+        concat!(
+            $repair,
+            ", then follow \"Sending one record\" in docs/live-run.md to have the queued change sent. To give it up instead, follow \"Ending a record\" there"
+        )
+    };
+}
+const MOVED_LIVE: &str = then_send!("Reconcile the moved or duplicate note with the queued path");
 
-// `queued`: a change of the event waits for a call. With gws it stays held
-// (issue #52), so no step here says that it would be sent.
+// `queued`: a change of the event waits for a call.
 fn all_day_hold(id: &str, path: &str, live: bool, queued: bool, delete: Option<&str>) -> String {
     let what = if id.is_empty() {
         "an event is queued".to_owned()
@@ -458,7 +466,9 @@ fn all_day_hold(id: &str, path: &str, live: bool, queued: bool, delete: Option<&
     };
     let next = match (live, queued) {
         (true, _) if delete.is_some() => delete.unwrap_or_default(),
-        (true, true) => LINKS_STAY,
+        (true, true) => then_send!(
+            "Restore a time in calendarStart, or for a queued delete take the calendar link out of the note"
+        ),
         (true, false) => {
             "Restore a time in calendarStart. To delete the event instead, set status: cancelled and keep the note at this path. Then publish that delete from a reviewed plan as docs/live-run.md describes"
         }
@@ -696,8 +706,6 @@ fn calendar_note(ws: &Workspace, path: &str, next_step: &str) -> Result<Document
     Ok(doc)
 }
 
-// `queued` is a delete that waits to be sent. Live, once the link is gone it
-// could be, so its hold leaves the link alone (issue #52).
 const UNLINK: &str = "Reconcile its calendar link and run calendar sync --dry-run before deleting";
 
 fn check_inactive(
@@ -731,7 +739,9 @@ fn delete_targets(
     let (_, dest) = sim.destination(None)?;
     let next = match (sending, sim.live()) {
         (true, true) => {
-            "Leave the note and its calendar link as they are and keep the queued delete held: docs/live-run.md does not allow sending it before issue #52"
+            then_send!(
+                "If the event should still be deleted, take its calendar link out of that note"
+            )
         }
         (false, true) => {
             "If the event is gone, remove that link (calendarEventId or calendar_event_id) from the note first"
@@ -760,8 +770,6 @@ fn delete_targets(
 // Both a linked retry and a moved receipt need a unique, live backref.
 // Ignored files participate in this check too.
 // Settling a receipt changes only local files, so an all-day note may own it.
-// A live retry stays held whatever the links say, so its hold names the cause
-// without a step that repairs them (issue #52).
 fn live_owner(
     ws: &Workspace,
     sim: &Simulation,
@@ -798,8 +806,8 @@ fn live_owner(
     owner.with_context(|| {
         format!(
             "no live backref for {id}{}",
-            // For a receipt the caller names the way out itself, and the note may
-            // have moved to a path of another event.
+            // For a receipt, and with gws, the caller names the way out itself. The
+            // note may have moved to a path of another event.
             if settling || sim.live() {
                 ""
             } else {
@@ -974,7 +982,7 @@ fn plan_sync(
         .collect();
     let mut replays = Vec::new();
     for record in &pending {
-        if record.link_retry(sim, &after) {
+        if record.link_patch(sim, &after) {
             // Holds::inspect already projected the linked retry and reserved
             // the original path and event ID through pending.
             continue;
@@ -1113,10 +1121,10 @@ fn plan_sync(
         }
         let next = match &delete {
             Some(delete) => delete,
-            None if queued && sim.live() => LINKS_STAY,
             None if paths.iter().any(|p| elsewhere.contains(p)) => {
                 "The notes may name different calendars, so the ID may not mean the same event on each. Leave their links as they are until the person has decided which event belongs to each note"
             }
+            None if queued && sim.live() => MOVED_LIVE,
             None => "Keep its calendarEventId on one note, then run calendar sync --dry-run again",
         };
         format!(

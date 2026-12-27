@@ -146,6 +146,18 @@ fn discovery_and_manifest_agree_without_task_directories() {
     let list = server.request("tools/list", json!({}));
     let tools = list["result"]["tools"].as_array().unwrap();
     assert_eq!(tools.len(), 13);
+    // Approving, confirming and ending a record are for a person at a terminal
+    // (issue #52), so no agent gets a tool for them.
+    let google = tools.iter().filter_map(|t| t["name"].as_str());
+    let google: Vec<_> = google.filter(|n| n.contains("google")).collect();
+    assert_eq!(
+        google,
+        [
+            "atask_google_status",
+            "atask_google_retry",
+            "atask_google_drain"
+        ]
+    );
     let advertised: Vec<_> = tools
         .iter()
         .map(|tool| {
