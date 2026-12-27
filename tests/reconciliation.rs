@@ -5653,6 +5653,16 @@ mod gws_recovery {
                 let expected = format!(
                     "uncertain or interrupted record {id} has no matching receipt, so the gws call may or may not have been applied. First follow steps 1 to 4 of \"Recovering an uncertain live call\" in docs/live-run.md: keep the desktop app closed, make sure no gws or node process from that call is still running and check the original note. If the effect was applied, set REMOTE_ID to the ID of the item it changed and run `{command}`, then google drain --dry-run --settle-only and google drain --settle-only with the name it shows for {id}. Otherwise keep the record held and follow step 5 there"
                 );
+                // An event without a ledger entry cannot be confirmed, so its
+                // text does not offer that.
+                let expected = if op == "calendar unbound" {
+                    assert!(!text.contains("google confirm"), "{at}: {text}");
+                    format!(
+                        "uncertain or interrupted record {id} has no matching receipt, so the gws call may or may not have been applied. First follow steps 1 to 3 of \"Recovering an uncertain live call\" in docs/live-run.md: keep the desktop app closed, make sure no gws or node process from that call is still running. Its saved event ID has no ledger entry, so it cannot be confirmed. Keep it held, or give it up as \"Ending a record\" there says"
+                    )
+                } else {
+                    expected
+                };
                 assert!(text.contains(&expected), "{at}: {text}");
 
                 // Q1: a failed write-back whose event one live note links.
@@ -5827,18 +5837,42 @@ mod gws_recovery {
                 // This also compares a calendar hold with the sync preview.
                 let report = ok(root, DRAIN);
                 let why = report["held"][&id].as_str().unwrap();
-                let step = if status == "syncing" {
-                    "google confirm --intent".to_owned()
-                } else {
-                    stays_held(&id)
+                let step = match (status, op) {
+                    ("syncing", "calendar unbound") => "so it cannot be confirmed".to_owned(),
+                    ("syncing", _) => "google confirm --intent".to_owned(),
+                    _ => stays_held(&id),
                 };
                 assert!(why.contains(&step), "{op}, {status}: {why}");
+                assert_eq!(
+                    why.contains("google confirm"),
+                    step.starts_with("google confirm"),
+                    "{op}, {status}: {why}"
+                );
                 if op != "task complete" {
                     assert_eq!(ok(root, PREVIEW)["held"][&id], why, "{op}, {status}");
                 }
                 assert_eq!(stub.calls().len(), calls, "{op}, {status}");
             }
         }
+    }
+
+    // A task whose saved ID no note carries can be confirmed, so its hold says
+    // how, also when the call was interrupted without an error.
+    #[test]
+    fn an_interrupted_saved_task_names_the_confirmation() {
+        let stub = Stub::new();
+        let tmp = live(&json!({"notes":{(ONE):TIMED}}), &stub);
+        let root = tmp.path();
+        let mut record = insert_record(false, "one", ONE);
+        record["googleTaskId"] = json!("x");
+        record["status"] = json!("syncing");
+        record["attempts"] = json!(1);
+        save(root, &record_path("one"), &record);
+        let report = held(root, "one", "google confirm --intent");
+        let why = report["held"]["one"].as_str().unwrap();
+        assert!(!why.contains("google drain. Without one"), "{why}");
+        confirm(root, "one", "x").unwrap();
+        assert!(stub.calls().is_empty());
     }
 
     // A target that was not found is checked by what the record does. The
@@ -5893,6 +5927,13 @@ mod gws_recovery {
             // its own item, and nothing queues it again.
             let before = snapshot(root);
             if op.ends_with("delete") {
+                // An end would only bring the delete of an event back.
+                let (_outer, copied) = copy(root);
+                end_refused(&copied, &id, false, "confirm the record instead");
+                ends(&copied, &id, true);
+                if op == "calendar delete" {
+                    assert_eq!(ok(&copied, PREVIEW)["counts"]["deletes"], 1);
+                }
                 let (_outer, copied) = copy(root);
                 confirm(&copied, &id, "another").expect_err(op);
                 assert_eq!(get(&copied, &file), get(root, &file), "{op}");
@@ -7030,15 +7071,32 @@ mod gws_recovery {
                         ) && text.contains(&stays_held(&id)),
                         "{at}: {text}"
                     );
-                    // A failed write-back also names the live check.
+                    // A failed write-back also names the live check, but not a
+                    // confirmation, which refuses an event without an entry.
                     assert!(
                         error.is_null()
                             || text
                                 .contains("no gws or node process from that call is still running")
-                                && text.contains("google confirm --intent"),
+                                && text.contains("so it cannot be confirmed"),
                         "{at}: {text}"
                     );
+                    assert!(!text.contains("google confirm"), "{at}: {text}");
                 }
+                // It ends without a statement only if the plan after it shows
+                // the event as an adopt.
+                let (_outer, copied) = copy(root);
+                let name = name_of(&copied, &id);
+                let args = end_args(&id, name.split_once('=').unwrap().1, false);
+                let ended = shipped_cli(&copied, &args).output().unwrap();
+                if !ended.status.success() {
+                    end_refused(&copied, &id, false, "does not adopt from a note");
+                    ends(&copied, &id, true);
+                }
+                let plan = ok(&copied, PREVIEW);
+                let adopts = |a: &Value| a["action"] == "adopt" && a["eventId"] == event;
+                let adopted = plan["actions"].as_array().unwrap().iter().any(adopts);
+                assert_eq!(ended.status.success(), adopted, "{at}: {plan}");
+                assert_eq!(adopted, one == own && two.is_none(), "{at}: {plan}");
                 if let Some(text) = shared {
                     assert!(text.contains(LINKS_STAY), "{at}: {text}");
                 }
@@ -9673,11 +9731,17 @@ fn end_refused_settled(root: &Path, id: &str) {
 fn ending_a_record_needs_a_statement_for_what_it_may_have_left() {
     use gws_stub::*;
     const UNKNOWN: &str = "provider_outcome_unknown: test";
-    const UNLINKED: &str = "of an item that no note links";
+    const UNPLANNED: &str = "does not adopt from a note";
+    const UNLINKED: &str = "of a task that no note links on list";
     const APPLIED: &str = "may have been applied";
     const DENIED: &str = "simulated auth failure";
     const UNRECOGNIZED: &str = "something nobody recognizes";
-    let task = |id: &str| format!("---\ntitle: T\nstatus: active\ngoogleTaskId: {id}\n---\n");
+    let task_on = |list: &str, id: &str| {
+        format!(
+            "---\ntitle: T\nstatus: active\ngoogleTaskId: {id}\ngoogleTaskListId: {list}\n---\n"
+        )
+    };
+    let task = |id: &str| task_on("resolved", id);
     let plain = "---\ntitle: T\nstatus: active\n---\n".to_owned();
     let event = |id: &str| linked(TIMED, id);
     let calendar = |saved: &str| {
@@ -9726,16 +9790,25 @@ fn ending_a_record_needs_a_statement_for_what_it_may_have_left() {
                 APPLIED,
             ),
             // An item that only this record knows, whatever its state.
-            (calendar("x"), "ready", "", TIMED.to_owned(), UNLINKED),
+            (calendar("x"), "ready", "", TIMED.to_owned(), UNPLANNED),
             (
                 calendar("x"),
                 "authBlocked",
                 UNKNOWN,
                 event("other"),
-                UNLINKED,
+                UNPLANNED,
             ),
             (upsert("x"), "ready", "", plain.clone(), UNLINKED),
             (upsert("x"), "authBlocked", DENIED, task("other"), UNLINKED),
+            // The same ID on another list is another task.
+            (upsert("x"), "ready", "", task_on("other", "x"), UNLINKED),
+            (
+                upsert("x"),
+                "ready",
+                "",
+                task_on("'@default'", "x"),
+                UNLINKED,
+            ),
             // A linked event is planned as an adopt, which a person compares.
             (calendar("x"), "authBlocked", UNKNOWN, event("x"), ""),
         ]
@@ -9770,6 +9843,36 @@ fn ending_a_record_needs_a_statement_for_what_it_may_have_left() {
         }
         assert!(stub.calls().is_empty(), "{provider}");
     }
+
+    // A failed call that printed nothing leaves an empty error.
+    let tmp = fixture(&json!({"notes":{(ONE):TIMED}}));
+    let mut record = calendar("");
+    record["status"] = json!("authBlocked");
+    record["attempts"] = json!(1);
+    record["lastError"] = json!("");
+    save(tmp.path(), &record_path("one"), &record);
+    end_refused(tmp.path(), "one", false, APPLIED);
+
+    // A failed move leaves nothing behind, not even the folder for it.
+    let set = |mode| {
+        use std::os::unix::fs::PermissionsExt;
+        let outbox = tmp.path().join(".maru/today/outbox");
+        fs::set_permissions(outbox, fs::Permissions::from_mode(mode)).unwrap();
+    };
+    set(0o555);
+    let writable = fs::write(tmp.path().join(record_path("probe")), "").is_ok();
+    // The permissions do not bind root.
+    if !writable {
+        let before = snapshot(tmp.path());
+        end_refused(
+            tmp.path(),
+            "one",
+            true,
+            "Check permissions on .maru/today/outbox and",
+        );
+        assert_eq!(snapshot(tmp.path()), before);
+    }
+    set(0o755);
 
     // A note that cannot be read may link the event, so it has to be repaired.
     let tmp = fixture(&json!({"notes":{(ONE):event("other")}}));

@@ -699,15 +699,20 @@ fn delete_targets(
     Ok(targets)
 }
 
-/// Whether a note links this event. One that cannot be read may, so it is an
-/// error.
-pub(crate) fn event_linked(ws: &Workspace, id: &str) -> Result<bool> {
-    for path in all_note_paths(ws)? {
-        if backref(&read_replay_note(ws, &path)?).as_deref() == Some(id) {
-            return Ok(true);
-        }
-    }
-    Ok(false)
+/// Whether the plan of these records adopts the event on this calendar. It asks
+/// the planner itself, because a link alone does not say so: its note may be on
+/// another calendar, cancelled, all-day, ignored or one of two.
+pub(crate) fn plan_adopts(
+    ws: &Workspace,
+    sim: &Simulation,
+    ledger: &Ledger,
+    records: &[Record],
+    calendar: Option<&str>,
+    event: &str,
+) -> Result<bool> {
+    let (_, dest) = sim.destination(calendar)?;
+    let plan = plan_sync(ws, sim, &mut ledger.clone(), records, dest)?;
+    Ok((plan.actions.iter()).any(|a| a.action == "adopt" && a.event_id.as_deref() == Some(event)))
 }
 
 // Both a linked retry and a moved receipt need a unique, live backref.
