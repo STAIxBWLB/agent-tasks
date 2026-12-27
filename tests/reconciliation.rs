@@ -5415,6 +5415,7 @@ mod gws_recovery {
         "write_back_failed: test",
     ];
     const UNRECOGNIZED: &str = "something nobody recognizes";
+    const GONE: &str = "provider_rejected_not_found: Google reported that the item or its calendar or list does not exist. Nothing was applied. Inspect it with google status and reconcile the note";
     const STATES: [&str; 4] = ["ready", "syncing", "retryNeeded", "authBlocked"];
 
     // A workspace with one pending record for `op`, and that record's ID.
@@ -5658,7 +5659,7 @@ mod gws_recovery {
                 let expected = if op == "calendar unbound" {
                     assert!(!text.contains("google confirm"), "{at}: {text}");
                     format!(
-                        "uncertain or interrupted record {id} has no matching receipt, so the gws call may or may not have been applied. First follow steps 1 to 3 of \"Recovering an uncertain live call\" in docs/live-run.md: keep the desktop app closed, make sure no gws or node process from that call is still running. Its saved event ID has no ledger entry, so it cannot be confirmed. Keep it held, or give it up as \"Ending a record\" there says"
+                        "uncertain or interrupted record {id} has no matching receipt, so the gws call may or may not have been applied. First follow steps 1 to 3 of \"Recovering an uncertain live call\" in docs/live-run.md: keep the desktop app closed, make sure no gws or node process from that call is still running. Its saved event ID has no ledger entry on its calendar, so it cannot be confirmed. Keep it held, or give it up as \"Ending a record\" there says"
                     )
                 } else {
                     expected
@@ -5912,7 +5913,16 @@ mod gws_recovery {
                 let (insert, delete) = (op.ends_with("insert"), op.ends_with("delete"));
                 assert_eq!(text.contains(NO_ITEM), !insert, "{op}: {text}");
                 assert_eq!(text.contains(NOTE_ID), !insert && !delete, "{op}: {text}");
-                assert_eq!(text.contains("The note needs no check"), delete, "{op}");
+                assert_eq!(
+                    text.contains("The note needs no check"),
+                    op == "task delete",
+                    "{op}"
+                );
+                assert_eq!(
+                    text.contains("first remove its calendarEventId"),
+                    op == "calendar delete",
+                    "{op}"
+                );
                 assert_eq!(text.contains("reconcile the note by hand"), !delete, "{op}");
                 // The check comes before the command, because a wrong calendar
                 // or login looks like a gone item.
@@ -6889,6 +6899,133 @@ mod gws_recovery {
         confirm(root, &id, ODD).unwrap();
         assert_eq!(ok(root, DRAIN)["synced"], json!([id]));
         assert_eq!(stub.calls().len(), calls);
+        assert_eq!(get(root, LEDGER)["events"], json!({}));
+    }
+
+    // A text offers the command only for a record that the command accepts.
+    #[test]
+    fn a_confirmation_is_offered_only_where_it_is_accepted() {
+        let stub = Stub::new();
+        for op in ["calendar delete", "calendar patch"] {
+            let (template, id) = pending(op, &stub);
+            for (status, error) in [
+                ("syncing", ""),
+                ("authBlocked", MARKERS[0]),
+                ("authBlocked", GONE),
+                ("ready", ""),
+            ] {
+                for bound in [
+                    "here",
+                    "by key",
+                    "elsewhere",
+                    "nowhere",
+                    "without a calendar",
+                ] {
+                    let at = format!("{op}, {status}, {error}, {bound}");
+                    let (_outer, root) = copy(template.path());
+                    let root = root.as_path();
+                    let mut record = get(root, &record_path(&id));
+                    record["status"] = json!(status);
+                    record["attempts"] = json!(usize::from(status != "ready"));
+                    if !error.is_empty() {
+                        record["lastError"] = json!(error);
+                    }
+                    let mut ledger = get(root, LEDGER);
+                    match bound {
+                        "by key" => record["calendarId"] = json!("team"),
+                        "elsewhere" => {
+                            ledger["events"][ODD]["calendarId"] =
+                                json!("other@calendar.example.invalid");
+                        }
+                        "nowhere" => ledger["events"] = json!({}),
+                        "without a calendar" => {
+                            record.as_object_mut().unwrap().remove("calendarId");
+                        }
+                        _ => {}
+                    }
+                    save(root, LEDGER, &ledger);
+                    save(root, &record_path(&id), &record);
+
+                    let name = intent(root);
+                    let before = snapshot(root);
+                    let commands: [&[&str]; 5] = [
+                        VIEW,
+                        PREVIEW,
+                        &["google", "retry", "--", &id],
+                        &end_args(&id, &name, false),
+                        DRAIN,
+                    ];
+                    let mut offers = vec![];
+                    for args in commands {
+                        let (_outer, copied) = copy(root);
+                        let out = shipped_cli(&copied, args).output().unwrap();
+                        let text = [out.stdout, out.stderr].concat();
+                        let text = String::from_utf8(text).unwrap();
+                        offers.push(
+                            text.contains("google confirm")
+                                || text.contains("confirm the record instead"),
+                        );
+                    }
+                    let (_outer, copied) = copy(root);
+                    let accepted = confirm(&copied, &id, ODD);
+                    let known = matches!(bound, "here" | "by key");
+                    let open = status == "syncing"
+                        || error == MARKERS[0]
+                        || (error == GONE && op == "calendar delete");
+                    assert_eq!(accepted.is_ok(), known && open, "{at}: {accepted:?}");
+                    let gone = error == GONE && op == "calendar delete";
+                    let offered = accepted.is_ok();
+                    assert_eq!(
+                        offers,
+                        [offered, offered, offered, offered && gone, offered],
+                        "{at}"
+                    );
+                    assert_eq!(snapshot(root), before, "{at}");
+                    // What cannot be confirmed can be given up. The next plan
+                    // adopts the event of an update from its note.
+                    if !known {
+                        let adopted = op == "calendar patch" && bound == "nowhere";
+                        if !adopted {
+                            end_refused(root, &id, false, "Ending a record");
+                        }
+                        ends(root, &id, !adopted);
+                    }
+                }
+            }
+        }
+    }
+
+    // A note that links the event again vetoes its delete, so the hold says to
+    // remove the link before the confirmation.
+    #[test]
+    fn a_relinked_delete_is_confirmed_without_the_link() {
+        let stub = Stub::new();
+        let (tmp, id) = pending("calendar delete", &stub);
+        let root = tmp.path();
+        let mut record = get(root, &record_path(&id));
+        record["status"] = json!("authBlocked");
+        record["attempts"] = json!(1);
+        record["lastError"] = json!(GONE);
+        save(root, &record_path(&id), &record);
+        let before = fs::read_to_string(root.join(ONE)).unwrap();
+        let active = before.replace("status: cancelled\n", "");
+        assert_ne!(active, before);
+        put(root, ONE, &active);
+        let error = confirm(root, &id, ODD).unwrap_err();
+        assert!(error.contains("has a live note"), "{error}");
+        // The end leaves the link, and the next plan adopts the gone event.
+        let (_outer, copied) = copy(root);
+        save(&copied, LEDGER, &json!({"schema":1,"events":{}}));
+        end_refused(&copied, &id, false, "cannot be confirmed");
+        ends(&copied, &id, true);
+        assert_eq!(ok(&copied, PREVIEW)["counts"]["adopted"], 1);
+        put(&copied, ONE, TIMED);
+        assert_eq!(ok(&copied, PREVIEW)["counts"]["adopted"], 0);
+        assert_eq!(ok(&copied, PREVIEW)["counts"]["inserts"], 1);
+
+        put(root, ONE, TIMED);
+        confirm(root, &id, ODD).unwrap();
+        assert_eq!(ok(root, DRAIN)["synced"], json!([id]));
         assert_eq!(get(root, LEDGER)["events"], json!({}));
     }
 
@@ -9749,6 +9886,12 @@ fn ending_a_record_needs_a_statement_for_what_it_may_have_left() {
         record["googleTaskId"] = json!(saved);
         record
     };
+    let nowhere = |saved: &str| {
+        let mut record = calendar(saved);
+        record.as_object_mut().unwrap().remove("calendarId");
+        record
+    };
+    let removal = || json!({"id":"one","op":"calendarDelete","taskPath":ONE,"googleTaskId":"x","calendarId":DEFAULT});
     let upsert = |saved: &str| {
         let mut record = insert_record(false, "one", ONE);
         record["googleTaskId"] = json!(saved);
@@ -9809,6 +9952,19 @@ fn ending_a_record_needs_a_statement_for_what_it_may_have_left() {
                 task_on("'@default'", "x"),
                 UNLINKED,
             ),
+            // The ledger has it on another calendar, so no plan adopts it.
+            (
+                calendar("x"),
+                "ready",
+                "",
+                event("x") + "elsewhere",
+                UNPLANNED,
+            ),
+            // Without a calendar the record does not say which event it means.
+            (nowhere("x"), "ready", "", event("x"), UNPLANNED),
+            // A delete whose ledger entry is gone.
+            (removal(), "ready", "", plain.clone(), UNPLANNED),
+            (removal(), "syncing", "", event("x"), APPLIED),
             // A linked event is planned as an adopt, which a person compares.
             (calendar("x"), "authBlocked", UNKNOWN, event("x"), ""),
         ]
@@ -9828,13 +9984,18 @@ fn ending_a_record_needs_a_statement_for_what_it_may_have_left() {
                 record["lastError"] = json!(error);
             }
             save(root, &record_path("one"), &record);
+            let elsewhere = note.ends_with("elsewhere");
+            if elsewhere {
+                let entry = json!({"calendarId":"other@calendar.example.invalid","relPath":ONE,"payload":record["calendar"]});
+                save(root, LEDGER, &json!({"schema":1,"events":{"x":entry}}));
+            }
             if !why.is_empty() {
                 end_refused(root, "one", false, why);
             }
             ends(root, "one", !why.is_empty());
             assert!(names(root).is_empty(), "{at}");
             let plan = shipped(root, PREVIEW);
-            let adopts = note.contains("calendarEventId");
+            let adopts = note.contains("calendarEventId") && !elsewhere;
             assert_eq!(
                 plan["counts"]["adopted"],
                 usize::from(adopts),

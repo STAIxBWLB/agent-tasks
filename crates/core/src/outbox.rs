@@ -251,9 +251,25 @@ impl Record {
         sim.live() && self.may_have_been_applied(sim) && !sim.has_receipt(self.id())
     }
 
-    // Neither a note nor an ID settles this one, so no text may ask for them.
-    fn unconfirmable(&self, sim: &Simulation, ledger: &Ledger) -> bool {
-        self.awaits_confirmation(sim) && ledger.unbound(&self.data)
+    /// The ledger does not have the saved event of this record, an update or a
+    /// delete, on the record's own calendar.
+    fn untracked(&self, sim: &Simulation, ledger: &Ledger) -> bool {
+        self.calendar() && !self.new_insert() && !ledger.tracks(sim, &self.data)
+    }
+
+    /// Why `google confirm` refuses this record whatever is found at the
+    /// provider. Every text that offers the command asks here first.
+    fn unconfirmable(&self, sim: &Simulation, ledger: &Ledger) -> Option<String> {
+        if !self.calendar() {
+            return None;
+        }
+        match Ledger::destination(sim, &self.data) {
+            Err(error) => Some(format!("It cannot be confirmed as it is: {error:#}")),
+            Ok(_) => self.untracked(sim, ledger).then(|| {
+                "Its saved event ID has no ledger entry on its calendar, so it cannot be confirmed"
+                    .into()
+            }),
+        }
     }
 
     // A saved ID without a binding remains unfinished in every unsynced
@@ -286,11 +302,9 @@ impl Record {
         }
         // A drain cannot finish a record that waits for a person, and could
         // send others. A confirmation needs the note until it settles.
-        let next = if self.unconfirmable(sim, ledger) {
-            format!(
-                "Its saved event ID has no ledger entry, so it cannot be confirmed either. {}",
-                self.not_yet()
-            )
+        let refusal = self.unconfirmable(sim, ledger);
+        let next = if let Some(refusal) = refusal.filter(|_| self.awaits_confirmation(sim)) {
+            format!("{refusal}. {}", self.not_yet())
         } else if self.awaits_confirmation(sim) {
             "Put the note back at that path and leave it there until this record is confirmed and shows synced, then move it. Do not run a drain before the confirmation".to_owned()
         } else if sim.has_receipt(self.id()) {
@@ -361,16 +375,16 @@ impl Record {
     // The command runs as printed in a POSIX shell once REMOTE_ID is set, and
     // `google confirm` refuses, changing nothing, when it does not apply.
     // What to check and how to release a record is in docs/live-run.md.
-    fn live_recovery(&self, ledger: &Ledger) -> String {
+    fn live_recovery(&self, sim: &Simulation, ledger: &Ledger) -> String {
         let id = self.id();
         let first = format!(
             "uncertain or interrupted record {id} has no matching receipt, so the gws call may or may not have been applied. First follow"
         );
         const STEPS: &str = "of \"Recovering an uncertain live call\" in docs/live-run.md: keep the desktop app closed, make sure no gws or node process from that call is still running";
         // No note and no ID settles this one, so nothing asks for them.
-        if ledger.unbound(&self.data) {
+        if let Some(refusal) = self.unconfirmable(sim, ledger) {
             return format!(
-                "{first} steps 1 to 3 {STEPS}. Its saved event ID has no ledger entry, so it cannot be confirmed. Keep it held, or give it up as \"Ending a record\" there says"
+                "{first} steps 1 to 3 {STEPS}. {refusal}. Keep it held, or give it up as \"Ending a record\" there says"
             );
         }
         let (confirm, note) = self.confirm_command();
@@ -399,7 +413,7 @@ impl Record {
         if let Some(reason) = self.web_hold(sim) {
             reason
         } else if self.awaits_confirmation(sim) {
-            format!("{reason}. {}", self.live_recovery(ledger))
+            format!("{reason}. {}", self.live_recovery(sim, ledger))
         } else {
             reason
         }
@@ -569,7 +583,7 @@ impl Record {
             bail!("{}", self.with_live_recovery(sim, ledger, reason));
         }
         if self.awaits_confirmation(sim) {
-            bail!("{}", self.live_recovery(ledger));
+            bail!("{}", self.live_recovery(sim, ledger));
         }
         if self.uncertain(sim) {
             if self.effect_unrecorded() {
@@ -606,13 +620,29 @@ impl Record {
                 let place = if self.calendar() { "calendar" } else { "list" };
                 let (confirm, note) = self.confirm_command();
                 let (target, check, gone) = if self.nothing_to_delete() {
+                    let done = if let Some(refusal) = self.unconfirmable(sim, ledger) {
+                        format!("nothing is left to delete. {refusal}")
+                    } else {
+                        // confirm_applied refuses a delete that a live note vetoes.
+                        let (first, last) = if self.calendar() {
+                            (
+                                "If a note that is timed or all-day and not cancelled links the event again, first remove its calendarEventId. Then ",
+                                ". Do not end it in that case: the next plan would queue the delete again",
+                            )
+                        } else {
+                            ("The note needs no check: ", "")
+                        };
+                        format!(
+                            "nothing is left to delete. {first}set REMOTE_ID to that googleTaskId and run `{confirm}`, {SETTLE_AFTER} {id}{note}{last}"
+                        )
+                    };
                     (
                         format!("the item or its {place}"),
                         format!(
-                            "the {place} and the googleTaskId, and that the gws login can open the {place}. The note needs no check"
+                            "the {place} and the googleTaskId, and that the gws login can open the {place}"
                         ),
                         format!(
-                            "If all of that is right and only the item is gone, nothing is left to delete: set REMOTE_ID to that googleTaskId and run `{confirm}`, {SETTLE_AFTER} {id}{note}. Do not end it in that case: after the end of a calendar delete the next plan queues it again. Otherwise restore what is missing"
+                            "If all of that is right and only the item is gone, {done}. Otherwise restore what is missing"
                         ),
                     )
                 } else if self.new_insert() {
@@ -1061,7 +1091,10 @@ impl Holds {
             }
             // Restoring the note is not enough when a live call may have landed.
             missing = missing.map(|reason| {
-                if web.is_none() && record.unconfirmable(sim, ledger) {
+                if web.is_none()
+                    && record.awaits_confirmation(sim)
+                    && record.unconfirmable(sim, ledger).is_some()
+                {
                     reason
                 } else {
                     record.with_live_recovery(sim, ledger, reason)
@@ -1418,11 +1451,9 @@ impl Workspace {
             "remote ID for {id} must be the ID of the item this record created, or exactly its saved googleTaskId"
         );
         // Before any advice to move the note: nothing settles this one yet.
-        ensure!(
-            record.new_insert() || !record.calendar() || ledger.owns(saved),
-            "saved event ID on {id} has no ledger entry, so this change cannot be confirmed. {}",
-            record.not_yet()
-        );
+        if let Some(refusal) = record.unconfirmable(&sim, &ledger) {
+            bail!("record {id}: {refusal}. {}", record.not_yet());
+        }
         // A receipt settles these without the checks a new call gets, so they
         // are made here. One already on disk may still follow a moved note.
         if let Some(reason) = record.missing_calendar_note(self, &sim, &ledger) {
@@ -1481,25 +1512,35 @@ impl Workspace {
             const FIRST: &str = "Nothing was changed. \"Ending a record\" in docs/live-run.md says what to check first and how to end it then";
             let r = &record.data;
             let saved = r["googleTaskId"].as_str().unwrap();
-            ensure!(
-                !record.nothing_to_delete(),
-                "the provider did not find what record {id} deletes. If only the item is gone, confirm the record instead, as its hold in google drain --dry-run says. After the end of a calendar delete the next plan queues it again. {FIRST}"
-            );
-            // The next plan adopts the event of an unfinished insert if a note
-            // links it, and the review of that plan compares the two.
-            let unbound = ledger.unbound(r);
-            if unbound {
-                let adopts = crate::calendar::plan_adopts(
-                    self,
-                    &sim,
-                    &ledger,
-                    &records,
-                    r["calendarId"].as_str(),
-                    saved,
-                )
-                .with_context(|| {
-                    format!("cannot tell whether the next calendar plan adopts event {saved:?} of record {id}. {FIRST}. The cause")
-                })?;
+            let untracked = record.untracked(&sim, &ledger);
+            if record.nothing_to_delete() {
+                let next = if let Some(refusal) = record.unconfirmable(&sim, &ledger) {
+                    refusal
+                } else {
+                    let again = if record.calendar() {
+                        ". After its end the next plan would queue the delete again"
+                    } else {
+                        ""
+                    };
+                    format!(
+                        "If only the item is gone, confirm the record instead, as its hold in google drain --dry-run says{again}"
+                    )
+                };
+                bail!("the provider did not find what record {id} deletes. {next}. {FIRST}");
+            }
+            // The next plan adopts an event that the ledger does not have if a
+            // note links it, and the review of that plan compares the two.
+            if untracked {
+                let adopts = match r["calendarId"].as_str() {
+                    Some(calendar) => {
+                        crate::calendar::plan_adopts(self, &sim, &ledger, &records, calendar, saved)
+                            .with_context(|| {
+                                format!("cannot tell whether the next calendar plan adopts event {saved:?} of record {id}. {FIRST}. The cause")
+                            })?
+                    }
+                    // A record without a calendar does not say which event it means.
+                    None => false,
+                };
                 ensure!(
                     adopts,
                     "record {id} holds the ID {saved:?} of an event that the next calendar plan does not adopt from a note, so ending it would leave an event nobody knows. {FIRST}"
@@ -1513,7 +1554,8 @@ impl Workspace {
                 "record {id} holds the ID {saved:?} of a task that no note links on list {list:?}, so ending it would leave a task nobody knows. {FIRST}"
             );
             ensure!(
-                unbound || !record.may_have_been_applied(&sim),
+                // An event that a delete removed is nothing to adopt.
+                (untracked && r["op"] == "calendarUpsert") || !record.may_have_been_applied(&sim),
                 "the change of record {id} may have been applied, so ending it could leave a change nobody knows. {FIRST}"
             );
         }
@@ -1522,6 +1564,14 @@ impl Workspace {
         ensure!(
             !target.try_exists()?,
             "{ended} already exists, so record {id} was not moved. Check why two records have this id, then move the earlier file away"
+        );
+        // The desktop app does not take the lock of atask. This narrows the time
+        // in which it can replace the file unseen, but does not close it.
+        let now: Option<Value> =
+            (fs::read(&record.path).ok()).and_then(|text| serde_json::from_slice(&text).ok());
+        ensure!(
+            now.as_ref() == Some(&record.data),
+            "record {id} changed while it was checked, so it was not moved. Make sure the desktop app is closed, then run google status again"
         );
         let folder = target.parent().unwrap();
         let created = !folder.try_exists()?;
@@ -2134,9 +2184,17 @@ fn a_command_never_names_another_workspace() {
     };
     let empty = tempfile::tempdir().unwrap();
     fs::create_dir(empty.path().join(".maru")).unwrap();
-    fs::write(empty.path().join("atask-fixture.json"), "{}").unwrap();
-    let ledger = Ledger::load(&Workspace::open_fixture(empty.path()).unwrap()).unwrap();
-    let reason = record.live_recovery(&ledger);
+    for (file, text) in [
+        ("atask-fixture.json", r#"{"schema":"atask.fake.v1"}"#),
+        ("workspace.config.yaml", "task_management: {}"),
+        (".maru/atask.lock", ""),
+    ] {
+        fs::write(empty.path().join(file), text).unwrap();
+    }
+    let ws = Workspace::open_fixture(empty.path()).unwrap();
+    let ledger = Ledger::load(&ws).unwrap();
+    let sim = Simulation::open(&ws, false).unwrap();
+    let reason = record.live_recovery(&sim, &ledger);
     assert!(!reason.contains(char::REPLACEMENT_CHARACTER), "{reason}");
     assert!(reason.contains("atask --workspace \"$WORKSPACE\" google confirm"));
     assert!(reason.contains("set WORKSPACE to the path you gave"));

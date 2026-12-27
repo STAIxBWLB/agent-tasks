@@ -95,6 +95,15 @@ impl Ledger {
         self.0["events"].get(id).is_some()
     }
 
+    /// Whether the ledger has the event of this record on the record's own
+    /// calendar. The same ID on another calendar is another event.
+    pub fn tracks(&self, sim: &Simulation, r: &Value) -> bool {
+        let id = r["googleTaskId"].as_str().unwrap_or_default();
+        let entry = &self.0["events"][id]["calendarId"];
+        (r["calendarId"].as_str().zip(entry.as_str()))
+            .is_some_and(|(own, dest)| own == dest || sim.matches_calendar(own, dest))
+    }
+
     // Another event the ledger already has for this note.
     fn other_event(&self, path: &str, dest: &str, receipt: Option<&str>) -> Option<&str> {
         let mut events = self.0["events"].as_object().unwrap().iter();
@@ -116,7 +125,7 @@ impl Ledger {
         Ok(())
     }
 
-    fn destination<'a>(sim: &'a Simulation, r: &Value) -> Result<&'a str> {
+    pub fn destination<'a>(sim: &'a Simulation, r: &Value) -> Result<&'a str> {
         let target = r["calendarId"]
             .as_str()
             .context("missing calendarId. Restore the outbox destination")?;
@@ -707,10 +716,10 @@ pub(crate) fn plan_adopts(
     sim: &Simulation,
     ledger: &Ledger,
     records: &[Record],
-    calendar: Option<&str>,
+    calendar: &str,
     event: &str,
 ) -> Result<bool> {
-    let (_, dest) = sim.destination(calendar)?;
+    let (_, dest) = sim.destination(Some(calendar))?;
     let plan = plan_sync(ws, sim, &mut ledger.clone(), records, dest)?;
     Ok((plan.actions.iter()).any(|a| a.action == "adopt" && a.event_id.as_deref() == Some(event)))
 }
