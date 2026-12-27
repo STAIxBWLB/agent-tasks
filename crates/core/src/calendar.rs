@@ -699,6 +699,17 @@ fn delete_targets(
     Ok(targets)
 }
 
+/// Whether a note links this event. One that cannot be read may, so it is an
+/// error.
+pub(crate) fn event_linked(ws: &Workspace, id: &str) -> Result<bool> {
+    for path in all_note_paths(ws)? {
+        if backref(&read_replay_note(ws, &path)?).as_deref() == Some(id) {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
 // Both a linked retry and a moved receipt need a unique, live backref.
 // Ignored files participate in this check too.
 // Settling a receipt changes only local files, so an all-day note may own it.

@@ -19,6 +19,8 @@ use std::{
 };
 
 const OUTBOX: &str = ".maru/today/outbox";
+/// Neither atask nor the desktop app reads it.
+const ENDED: &str = ".maru/today/outbox-ended";
 pub(crate) const FAILED: &str = "simulated failure. Run google retry with this id";
 const RELEASED_DELETE: &str = "previous outcome not recorded. Check the fixture before replay";
 
@@ -59,6 +61,14 @@ pub(crate) enum Replay {
 /// What atask 0.2.0 saved for a failure of any kind. In the offline fixture
 /// nothing was applied, but a live call may have been.
 const OLD_FAILURE: &str = "previous attempt failed";
+
+/// After `google confirm`, with the ID of the record.
+const SETTLE_AFTER: &str = "then google drain --dry-run --settle-only and google drain --settle-only with the name it shows for";
+
+/// How a hold without a next step ends. It must not name the statement the
+/// command takes, which the person has to check first.
+const GIVE_UP: &str =
+    "To give this change up instead, follow \"Ending a record\" in docs/live-run.md";
 
 /// Said with every hold of a web record. It must not call the app safe: the app
 /// also sends what atask cannot see (issue #50).
@@ -126,6 +136,30 @@ impl Record {
             .context("cannot save outbox status. Check permissions and inspect google status before retrying")
     }
 
+    /// Refuses a record whose change is recorded as applied, also one that no
+    /// longer matches its receipt.
+    fn check_unsettled(&self, sim: &Simulation, ledger: &Ledger) -> Result<()> {
+        if self.data["status"] == "synced" || sim.has_receipt(self.id()) {
+            self.check_replay(sim, ledger, false)?;
+            bail!(
+                "record {} already has a receipt. {}",
+                self.id(),
+                self.settle_step()
+            );
+        }
+        Ok(())
+    }
+
+    /// A person's statement holds for the version of the record they saw.
+    fn check_intent(&self, expected: &str) -> Result<()> {
+        ensure!(
+            crate::simulation::intent(&self.data) == expected,
+            "record {} changed since its intent was shown. Run google status again and check the provider before you repeat this command",
+            self.id()
+        );
+        Ok(())
+    }
+
     /// Selects this version of the record for a drain.
     fn name(&self) -> String {
         format!("{}={}", self.id(), crate::simulation::intent(&self.data))
@@ -174,10 +208,32 @@ impl Record {
         }
     }
 
-    // The provider call may have been, or was, applied, but no receipt says
-    // so. The recovery text and `google confirm` share this one test, so a
-    // confirmation the text offers is never refused for its marker.
-    fn effect_unrecorded(&self, sim: &Simulation) -> bool {
+    /// Whether the provider may have applied this change, going by the record
+    /// alone. The text of a hold, `google confirm` and `google end` share this
+    /// one test, so none of them refuses what another one offers.
+    fn may_have_been_applied(&self, sim: &Simulation) -> bool {
+        let error = self.data["lastError"].as_str().unwrap_or_default();
+        match self.data["status"].as_str().unwrap() {
+            // A preparation was never sent, whatever its lastError claims.
+            "prepared" => false,
+            "syncing" => true,
+            _ => {
+                self.uncertain(sim)
+                    && error != crate::provider::NOT_FOUND
+                    && !crate::provider::permission_denied(error)
+            }
+        }
+    }
+
+    // A delete that found no item has nothing left to do.
+    fn nothing_to_delete(&self) -> bool {
+        matches!(self.data["op"].as_str(), Some("delete" | "calendarDelete"))
+            && self.data["status"] != "prepared"
+            && self.data["lastError"] == crate::provider::NOT_FOUND
+    }
+
+    // On the fixture only a restored receipt settles these.
+    fn effect_unrecorded(&self) -> bool {
         self.data["lastError"].as_str().is_some_and(|e| {
             [
                 "provider_outcome_unknown:",
@@ -186,16 +242,12 @@ impl Record {
             ]
             .iter()
             .any(|marker| e.starts_with(marker))
-                || sim.live() && e == OLD_FAILURE
         })
     }
 
     // The live call of this record may have landed, and only a person can say.
     fn awaits_confirmation(&self, sim: &Simulation) -> bool {
-        sim.live()
-            && self.data["status"] != "prepared"
-            && self.effect_unrecorded(sim)
-            && !sim.has_receipt(self.id())
+        sim.live() && self.may_have_been_applied(sim) && !sim.has_receipt(self.id())
     }
 
     // Neither a note nor an ID settles this one, so no text may ask for them.
@@ -309,14 +361,24 @@ impl Record {
     // What to check and how to release a record is in docs/live-run.md.
     fn live_recovery(&self) -> String {
         let id = self.id();
+        let (confirm, note) = self.confirm_command();
+        format!(
+            "uncertain or interrupted record {id} has no matching receipt, so the gws call may or may not have been applied. First follow steps 1 to 4 of \"Recovering an uncertain live call\" in docs/live-run.md: keep the desktop app closed, make sure no gws or node process from that call is still running and check the original note. If the effect was applied, set REMOTE_ID to the ID of the item it changed and run `{confirm}`, {SETTLE_AFTER} {id}. Otherwise keep the record held and follow step 5 there{note}"
+        )
+    }
+
+    /// The command that records an applied effect once REMOTE_ID is set, and
+    /// what it leaves to the person.
+    fn confirm_command(&self) -> (String, &'static str) {
         // .maru/today/outbox/<id>.json -> workspace root
         let root = self.path.ancestors().nth(4).unwrap_or(Path::new("."));
-        format!(
-            "uncertain or interrupted record {id} has no matching receipt, so the gws call may or may not have been applied. First follow steps 1 to 4 of \"Recovering an uncertain live call\" in docs/live-run.md: keep the desktop app closed, make sure no gws or node process from that call is still running and check the original note. If the effect was applied, set REMOTE_ID to the ID of the item it changed and run `{atask} google confirm --intent {intent} --remote-id=\"$REMOTE_ID\" -- {id}`, then google drain --dry-run --settle-only and google drain --settle-only with the name it shows for {id}. Otherwise keep the record held and follow step 5 there{note}",
-            atask = command(root),
-            note = command_note(root),
-            intent = crate::simulation::intent(&self.data)
-        )
+        let confirm = format!(
+            "{} google confirm --intent {} --remote-id=\"$REMOTE_ID\" -- {}",
+            command(root),
+            crate::simulation::intent(&self.data),
+            self.id()
+        );
+        (confirm, command_note(root))
     }
 
     // A hold for another reason still says how to settle a live call that may
@@ -363,14 +425,14 @@ impl Record {
             return Ok(());
         };
         bail!(
-            "record {} needs a provider call, and atask makes none with provider: gws without a current approval, so it was not sent or changed. {why}. Leave the record, its notes and their links as they are: before issue #52 only calendar sync gives an approval, to the records it queues from a reviewed plan",
+            "record {} needs a provider call, and atask makes none with provider: gws without a current approval, so it was not sent or changed. {why}. Leave the record, its notes and their links as they are: before issue #52 only calendar sync gives an approval, to the records it queues from a reviewed plan. {GIVE_UP}",
             self.id()
         )
     }
 
     fn not_yet(&self) -> String {
         format!(
-            "Keep record {} held: docs/live-run.md does not allow sending it before issue #52",
+            "Keep record {} held: docs/live-run.md does not allow sending it before issue #52. {GIVE_UP}",
             self.id()
         )
     }
@@ -494,11 +556,11 @@ impl Record {
             );
             bail!("{}", self.with_live_recovery(sim, reason));
         }
+        if self.awaits_confirmation(sim) {
+            bail!("{}", self.live_recovery());
+        }
         if self.uncertain(sim) {
-            if self.effect_unrecorded(sim) {
-                if sim.live() {
-                    bail!("{}", self.live_recovery());
-                }
+            if self.effect_unrecorded() {
                 bail!(
                     "uncertain or interrupted record {id} has no matching receipt. Reconcile the original fixture and restore its receipt before running google drain"
                 );
@@ -530,20 +592,22 @@ impl Record {
                 // An insert has no item yet, and the note of a delete may be
                 // gone or linked to something else by now.
                 let place = if self.calendar() { "calendar" } else { "list" };
-                let delete = matches!(r["op"].as_str(), Some("delete" | "calendarDelete"));
-                let (target, check, gone) = if delete {
+                let (confirm, note) = self.confirm_command();
+                let (target, check, gone) = if self.nothing_to_delete() {
                     (
                         format!("the item or its {place}"),
                         format!(
                             "the {place} and the googleTaskId, and that the gws login can open the {place}. The note needs no check"
                         ),
-                        "If the item is already gone, nothing is left to delete, but no command settles the record yet",
+                        format!(
+                            "If all of that is right and only the item is gone, nothing is left to delete: set REMOTE_ID to that googleTaskId and run `{confirm}`, {SETTLE_AFTER} {id}{note}. Otherwise restore what is missing"
+                        ),
                     )
                 } else if self.new_insert() {
                     (
                         format!("the {place}"),
                         format!("the {place} and that the gws login can open it"),
-                        "If it is gone for good, reconcile the note by hand",
+                        "If it is gone for good, reconcile the note by hand".to_owned(),
                     )
                 } else {
                     (
@@ -551,7 +615,7 @@ impl Record {
                         format!(
                             "the {place} and the googleTaskId, that the gws login can open them, and that the note still carries that ID"
                         ),
-                        "If it is gone for good, reconcile the note by hand",
+                        "If it is gone for good, reconcile the note by hand".to_owned(),
                     )
                 };
                 bail!(
@@ -1284,11 +1348,10 @@ impl Workspace {
         Ok(None)
     }
 
-    /// Record a live effect a person found applied after an unknown outcome.
-    /// The record must have been attempted and be held without a receipt under
-    /// a `provider_outcome_unknown:`, `provider_succeeded_local_commit_failed:`
-    /// or `write_back_failed:` marker, or with the `previous attempt failed` of
-    /// atask 0.2.0. `expected_intent` must be the intent `google status`
+    /// Record a live effect a person found applied after an unknown outcome, or
+    /// that a delete has nothing left to do. The record must have no receipt
+    /// and either be one that may have been applied, or a delete whose item
+    /// the provider did not find. `expected_intent` must be the intent `google status`
     /// showed, so the confirmation binds to that exact record version. A saved
     /// ID must match `remote_id` exactly and already belong to the record's
     /// note. The receipt uses the existing schema and is saved only after every
@@ -1307,15 +1370,8 @@ impl Workspace {
         let ledger = Ledger::load(self)?;
         let record = record.context("unknown outbox id. Run google status")?;
         let r = &record.data;
-        if r["status"] == "synced" || sim.has_receipt(id) {
-            record.check_replay(&sim, &ledger, false)?;
-            bail!(
-                "record {id} already has a receipt. {}",
-                record.settle_step()
-            );
-        }
-        // A preparation was never sent, whatever its lastError claims.
-        if !record.effect_unrecorded(&sim) || r["status"] == "prepared" {
+        record.check_unsettled(&sim, &ledger)?;
+        if !record.may_have_been_applied(&sim) && !record.nothing_to_delete() {
             let next = match record.check_replay(&sim, &ledger, false) {
                 Err(reason) => format!("{reason:#}"),
                 Ok(_) => "Check its original note, then run google drain --dry-run, which shows what a drain does with every record. \"Choosing what a live drain settles\" in docs/live-run.md says which of them a drain may name".into(),
@@ -1324,10 +1380,7 @@ impl Workspace {
                 "record {id} is not held with an unrecorded provider outcome, so it cannot be confirmed. {next}"
             );
         }
-        ensure!(
-            crate::simulation::intent(r) == expected_intent,
-            "record {id} changed since its intent was shown. Run google status again and check the provider before confirming"
-        );
+        record.check_intent(expected_intent)?;
         // A record that already holds a quoted ID is malformed.
         let plausible = |v: &str| {
             let quoted = ['"', '\'']
@@ -1393,6 +1446,56 @@ impl Workspace {
             } => sim.save(),
             _ => bail!("record {id} cannot settle from a confirmation. Reconcile it by hand"),
         }
+    }
+
+    /// Give up a change on a person's decision: move its record out of the
+    /// outbox as it is, without a receipt. `not_applied` is the statement of
+    /// the person that the provider was checked. Without it a record is
+    /// refused that may have left something there no note knows. Returns the
+    /// new path of the record.
+    pub fn end(&self, id: &str, expected_intent: &str, not_applied: bool) -> Result<String> {
+        let sim = Simulation::open(self, true)?;
+        let ledger = Ledger::load(self)?;
+        let record = self.records()?.into_iter().find(|r| r.id() == id);
+        let record = record.context("unknown outbox id. Run google status")?;
+        if let Some(reason) = record.web_hold(&sim) {
+            bail!("{reason}");
+        }
+        record.check_unsettled(&sim, &ledger)?;
+        record.check_intent(expected_intent)?;
+        if !not_applied {
+            const FIRST: &str = "Nothing was changed. \"Ending a record\" in docs/live-run.md says what to check first and how to end it then";
+            let r = &record.data;
+            let saved = r["googleTaskId"].as_str().unwrap();
+            // A note that links the event of an unfinished insert is enough:
+            // the next plan adopts the event, and its review compares it.
+            let unbound = ledger.unbound(r);
+            let known = if unbound {
+                crate::calendar::event_linked(self, saved)?
+            } else {
+                r["op"] != "upsert" || record.new_insert() || self.task_linked(saved)
+            };
+            ensure!(
+                known,
+                "record {id} holds the ID {saved:?} of an item that no note links, so ending it would leave an item nobody knows. {FIRST}"
+            );
+            ensure!(
+                unbound || !record.may_have_been_applied(&sim),
+                "the change of record {id} may have been applied, so ending it could leave a change nobody knows. {FIRST}"
+            );
+        }
+        let ended = format!("{ENDED}/{id}.json");
+        let target = self.checked(&ended)?;
+        ensure!(
+            !target.try_exists()?,
+            "{ended} already exists, so record {id} was not moved. Check why two records have this id, then move the earlier file away"
+        );
+        fs::create_dir_all(target.parent().unwrap())
+            .and_then(|()| fs::rename(&record.path, &target))
+            .with_context(|| {
+                format!("cannot move record {id} to {ended}, so it stays in the outbox. Check permissions on .maru/today")
+            })?;
+        Ok(ended)
     }
 
     pub fn retry(&self, id: &str) -> Result<()> {

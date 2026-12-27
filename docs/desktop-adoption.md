@@ -167,8 +167,8 @@ concluding what changed.
 desktop.** A row with any `webActionId`, UUID or not, is held until it is
 `synced`. atask does not send, settle, discard or change it, whatever its
 status. The rest of the queue is drained as usual. `held`, the view and
-`webHold` of `google status` give the reason, and `google retry` and
-`google confirm` refuse the row with the same one. What to leave alone, and the
+`webHold` of `google status` give the reason, and `google retry`,
+`google confirm` and `google end` refuse the row with the same one. What to leave alone, and the
 risks of opening the desktop, are under "Records of web actions" in
 [outbox-recovery.md](outbox-recovery.md).
 

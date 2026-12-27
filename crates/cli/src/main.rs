@@ -149,19 +149,39 @@ enum GoogleCommand {
     },
     /// Release one record for the next drain (refused with gws).
     Retry { id: String },
-    /// Record a gws effect found applied after an unknown outcome.
+    /// Record that a gws change was applied, or its item already deleted.
+    ///
+    /// For what you found at the provider after an unknown outcome, or after a
+    /// delete that did not find its item.
+    #[command(verbatim_doc_comment)]
     Confirm {
         id: String,
         /// The record's intent exactly as google status shows it.
         #[arg(long, value_name = "HASH")]
         intent: String,
-        /// The ID of the item the record created or changed
+        /// The ID of the item the record created, changed or was to delete
         ///
         /// Write --remote-id=ITEM for one that starts with a hyphen.
         // No value is an empty ID, which confirm refuses, so a --help in its
         // place is still the help flag.
         #[arg(long, value_name = "ITEM", num_args = 0..=1, default_missing_value = "")]
         remote_id: String,
+    },
+    /// Give up a change that is neither sent nor confirmed.
+    ///
+    /// Moves its record out of the outbox to .maru/today/outbox-ended/, without
+    /// a receipt. "Ending a record" in docs/live-run.md says what to check first.
+    #[command(verbatim_doc_comment)]
+    End {
+        id: String,
+        /// The record's intent exactly as google status shows it.
+        #[arg(long, value_name = "HASH")]
+        intent: String,
+        /// States that you checked: the change left nothing unknown
+        ///
+        /// It was not applied, or nobody needs what it left.
+        #[arg(long)]
+        not_applied: bool,
     },
 }
 
@@ -241,6 +261,14 @@ fn run(cli: Cli) -> Result<()> {
                 } => {
                     workspace.confirm_applied(&id, &intent, &remote_id)?;
                     serde_json::json!({"confirmed":id,"remoteId":remote_id})
+                }
+                GoogleCommand::End {
+                    id,
+                    intent,
+                    not_applied,
+                } => {
+                    let file = workspace.end(&id, &intent, not_applied)?;
+                    serde_json::json!({"ended":id,"recordFile":file})
                 }
             };
             println!("{response}");
