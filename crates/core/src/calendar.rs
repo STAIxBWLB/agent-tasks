@@ -1,7 +1,7 @@
 //! Plan from a complete synthetic note scan. Only simulation enqueues work.
 use crate::{
     Workspace,
-    outbox::{Holds, Record, Replay, Unsettled, settlement_failed},
+    outbox::{Holds, Record, Replay, SEND_APPROVAL, Unsettled, settlement_failed},
     simulation::Simulation,
     storage::atomic,
     text,
@@ -407,11 +407,11 @@ fn all_day(doc: &Document, path: &str) -> Result<bool> {
         .is_some_and(|s| NaiveDate::parse_from_str(&s, "%Y-%m-%d").is_ok()))
 }
 
-// Live, a queued change is not sent before issue #52, whatever its notes say.
+// Live, a queued change that its notes no longer fit is not sent before #52.
 const LINKS_STAY: &str = "Leave the notes and their links as they are and keep the queued change held: docs/live-run.md does not allow sending it before issue #52";
 
-// `queued`: a change of the event waits for a call. With gws nothing is sent
-// or published before issue #52, so no step here says that it would be.
+// `queued`: a change of the event waits for a call. With gws it stays held
+// (issue #52), so no step here says that it would be sent.
 fn all_day_hold(id: &str, path: &str, live: bool, queued: bool) -> String {
     let what = if id.is_empty() {
         "an event is queued".to_owned()
@@ -421,7 +421,7 @@ fn all_day_hold(id: &str, path: &str, live: bool, queued: bool) -> String {
     let next = match (live, queued) {
         (true, true) => LINKS_STAY,
         (true, false) => {
-            "Restore a time in calendarStart. To delete the event instead, set status: cancelled and keep the note at this path. atask does not publish that delete with provider: gws before issue #52"
+            "Restore a time in calendarStart. To delete the event instead, set status: cancelled and keep the note at this path. Then publish that delete from a reviewed plan as docs/live-run.md describes"
         }
         (false, _) if id.is_empty() => "Restore a time in calendarStart",
         (false, _) => {
@@ -1282,10 +1282,6 @@ impl Workspace {
             "a preview does not check a plan. Leave plan out to preview, or pass it with simulate to publish what you reviewed"
         );
         let sim = Simulation::open(self, simulate)?;
-        ensure!(
-            !simulate || sim.sends(),
-            "atask does not publish to the real calendar (provider: gws) before issue #52, so nothing was queued or changed. calendar sync --dry-run still shows the plan"
-        );
         let (_, dest) = sim.destination(requested)?;
         let mut ledger = Ledger::load(self)?;
         let records = self.records()?;
@@ -1345,6 +1341,14 @@ impl Workspace {
             }
             ledger.authorize(&sim, &record, None)?;
             ledger.validate_note(self, &sim, &record, None, Some(&plan.links))?;
+            if sim.live() {
+                // The person approved exactly this plan, so also its records.
+                record[SEND_APPROVAL] = json!({
+                    "intent": crate::simulation::intent(&record),
+                    "approvedAt": now,
+                    "plan": plan.fingerprint,
+                });
+            }
             queue.push(record);
         }
         // The scan and every draft were validated under the same workspace lock.

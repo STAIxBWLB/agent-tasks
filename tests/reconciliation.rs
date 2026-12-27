@@ -81,9 +81,10 @@ fn snapshot(root: &Path) -> BTreeMap<PathBuf, Vec<u8>> {
     files
 }
 // Lifts the block on live sends in a build with debug assertions (issue #52).
+// A release build does not have it, so tests that need it are ignored there.
 const LIVE_SEND: &str = "ATASK_TEST_LIVE_SEND";
 // The part of the block's text that no other hold has.
-const BLOCKED: &str = "atask makes none with provider: gws before issue #52";
+const BLOCKED: &str = "atask makes none with provider: gws without a current approval";
 fn cli(root: &Path, args: &[&str]) -> Command {
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_atask"));
     // Each test owns the temporary root and drops it after the child exits.
@@ -167,6 +168,8 @@ fn no_live_sends(root: &Path, report: &Value) {
         no_live_send(root, text);
     }
 }
+#[cfg(unix)]
+const NO_RETRY: &str = "no command releases a record for sending with provider: gws";
 // The end of every text for a live record whose way out would send it.
 #[cfg(unix)]
 fn stays_held(id: &str) -> String {
@@ -205,13 +208,36 @@ fn shipped(root: &Path, args: &[&str]) -> Value {
     no_live_sends(root, &report);
     report
 }
-// The same drain on a copy, as people run it. `view` is what it would do if it
-// could send: what that view sends is held here, and nothing else differs.
+#[cfg(unix)]
+fn shipped_refused(root: &Path, args: &[&str], why: &str) {
+    let before = snapshot(root);
+    let out = shipped_cli(root, args).output().unwrap();
+    let error = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        !out.status.success() && error.contains(why),
+        "{args:?}: {error}"
+    );
+    no_live_send(root, &error);
+    assert_eq!(before, snapshot(root));
+}
+// The same drain on a copy, as people run it when nobody approved a record.
+// `view` is what it would do if it could send: what that view sends is held
+// here, and nothing else differs.
 fn shipped_drain(root: &Path, drain: &[&str], named: &[&str], view: &Value) {
     let tmp = tempfile::tempdir().unwrap();
     let copy = tmp.path().join("copy");
     let copied = Command::new("cp").arg("-a").args([root, &copy]).status();
     assert!(copied.unwrap().success());
+    // The copy uses the same stub client, so an approval would call it.
+    for id in names(root) {
+        let path = record_path(id.split_once('=').unwrap().0);
+        let mut record = get(&copy, &path);
+        let approval = record.as_object_mut().unwrap().remove("sendApproval");
+        if approval.is_some() {
+            save(&copy, &path, &record);
+        }
+    }
+    let before = snapshot(&copy);
     let calls = call_count(root);
     let all = names(root);
     let named = if named.is_empty() {
@@ -238,9 +264,9 @@ fn shipped_drain(root: &Path, drain: &[&str], named: &[&str], view: &Value) {
         );
     }
     for id in report["held"].as_object().unwrap().keys() {
-        let path = record_path(id);
-        let bytes = |root: &Path| fs::read(root.join(&path)).unwrap();
-        assert!(bytes(&copy) == bytes(root), "{id} was held but changed");
+        let path = copy.join(record_path(id));
+        let same = fs::read(&path).unwrap() == before[&path];
+        assert!(same, "{id} was held but changed");
     }
     assert_eq!(report["failed"], json!([]));
     assert_eq!(call_count(root), calls, "a drain without the switch called");
@@ -687,6 +713,8 @@ fn concurrent_publish_and_drain_restart_retry_and_replay() {
     let key = insert["id"].as_str().unwrap();
     let path = record_path(key);
     let original = get(root, &path);
+    // Only a live publication needs an approval.
+    assert!(original["sendApproval"].is_null(), "{original}");
     state["failOnce"] = json!([key]);
     save(root, STATE, &state);
     race(root, DRAIN);
@@ -4419,6 +4447,7 @@ fn gws_publish_and_drain_converge_without_duplicates() {
 
 #[cfg(unix)]
 #[test]
+#[cfg_attr(not(debug_assertions), ignore = "needs the test switch")]
 fn gws_failures_map_to_recognized_states_without_leaking_output() {
     use gws_stub::*;
     for (mode, status, error, failed) in [
@@ -4675,6 +4704,7 @@ fn gws_unknown_insert_holds_later_inserts_in_the_same_drain() {
 // path is not exercised here.
 #[cfg(unix)]
 #[test]
+#[cfg_attr(not(debug_assertions), ignore = "needs the test switch")]
 fn gws_timeout_kills_the_whole_process_tree() {
     use gws_stub::*;
     let stub = Stub::new();
@@ -5033,6 +5063,7 @@ fn gws_interrupted_call_stays_held_and_names_the_running_client() {
             && error.contains("a client may still be running"),
         "{error}"
     );
+    assert!(record["sendApproval"].is_null(), "{record}");
     let report = ok(root, DRAIN);
     let held = report["held"][&id].as_str().unwrap();
     assert!(
@@ -5825,6 +5856,7 @@ mod gws_recovery {
     // A target that was not found is checked by what the record does. The
     // steps printed for each kind release it once the target is back.
     #[test]
+    #[cfg_attr(not(debug_assertions), ignore = "needs the test switch")]
     fn a_target_not_found_prints_the_checks_of_its_operation() {
         const NOTE_ID: &str = "the note still carries that ID";
         const NO_ITEM: &str = "the googleTaskId";
@@ -5888,6 +5920,7 @@ mod gws_recovery {
     // v0.2.0 saved this text for loose output too, even beside the ID of an
     // insert that landed, so it proves nothing about the effect.
     #[test]
+    #[cfg_attr(not(debug_assertions), ignore = "needs the test switch")]
     fn a_not_found_saved_by_an_older_version_is_verified_first() {
         for op in [
             "calendar insert",
@@ -5941,6 +5974,7 @@ mod gws_recovery {
     // for loose text become an unknown outcome, which waits in whatever status
     // it had until a person confirms the effect or releases the record.
     #[test]
+    #[cfg_attr(not(debug_assertions), ignore = "needs the test switch")]
     fn a_record_left_by_an_older_version_is_confirmed_or_released() {
         for op in [
             "calendar insert",
@@ -6002,6 +6036,7 @@ mod gws_recovery {
     // can still be confirmed or released. An unrecognized lastError can only be
     // released.
     #[test]
+    #[cfg_attr(not(debug_assertions), ignore = "needs the test switch")]
     fn a_held_record_waits_and_can_still_be_settled() {
         let odd = "something nobody recognizes";
         for op in [
@@ -6057,6 +6092,7 @@ mod gws_recovery {
     // Waiting for an older receipt does not answer whether this record's own
     // call landed, so the hold says how to settle that as well.
     #[test]
+    #[cfg_attr(not(debug_assertions), ignore = "needs the test switch")]
     fn a_wait_for_a_receipt_still_says_how_to_recover_the_record() {
         let unknown = "a value from another version";
         for (marker, changed) in [
@@ -6113,6 +6149,7 @@ mod gws_recovery {
     }
 
     #[test]
+    #[cfg_attr(not(debug_assertions), ignore = "needs the test switch")]
     fn the_calendar_preview_holds_what_waits_for_an_older_receipt() {
         let stub = Stub::new();
         let (tmp, id) = pending("calendar patch", &stub);
@@ -6222,6 +6259,7 @@ mod gws_recovery {
     // whichever field was changed. Until it is restored it holds every call and
     // every later receipt, tasks and calendar events alike.
     #[test]
+    #[cfg_attr(not(debug_assertions), ignore = "needs the test switch")]
     fn a_changed_record_holds_all_that_comes_after_its_receipt() {
         let edits = [
             (false, "op", json!("delete")),
@@ -6323,6 +6361,7 @@ mod gws_recovery {
     // A call whose note cannot take the result leaves a matching receipt. Only
     // records for the same note or item wait for it.
     #[test]
+    #[cfg_attr(not(debug_assertions), ignore = "needs the test switch")]
     fn an_unsettled_call_is_not_a_changed_record() {
         let stub = Stub::new();
         let note = "---\ngoogleTaskId: &blank ''\ntitle: One\n---\n";
@@ -6350,6 +6389,7 @@ mod gws_recovery {
     // waits for it, so the test saves a second insert itself to show that the drain
     // alone keeps that one from the provider.
     #[test]
+    #[cfg_attr(not(debug_assertions), ignore = "needs the test switch")]
     fn a_changed_insert_does_not_let_a_second_one_out() {
         let stub = Stub::new();
         let tmp = live(&json!({"notes":{(ONE):TIMED}}), &stub);
@@ -6387,6 +6427,7 @@ mod gws_recovery {
     // A changed record is named first, and a record held for its own reason
     // still says how to recover. The preview of the calendar says the same.
     #[test]
+    #[cfg_attr(not(debug_assertions), ignore = "needs the test switch")]
     fn a_changed_record_does_not_hide_how_to_recover_another() {
         let stub = Stub::new();
         let tmp = live(&json!({"notes":{(ONE):TIMED,(TWO):TIMED}}), &stub);
@@ -6424,6 +6465,7 @@ mod gws_recovery {
     // Dropping a preparation that never landed makes no call, so it does not
     // wait for a changed record.
     #[test]
+    #[cfg_attr(not(debug_assertions), ignore = "needs the test switch")]
     fn a_changed_record_does_not_hold_a_discard() {
         for (changed_id, same_note) in [("a", false), ("z", false), ("a", true), ("z", true)] {
             let stub = Stub::new();
@@ -6462,6 +6504,7 @@ mod gws_recovery {
     // A verified task receipt names a task, so an event with the same ID can be
     // adopted. A changed record can have been for an event, so that one waits.
     #[test]
+    #[cfg_attr(not(debug_assertions), ignore = "needs the test switch")]
     fn only_a_changed_task_record_reserves_an_event() {
         let stub = Stub::new();
         let tmp = live(&json!({"notes":{(TWO):linked(TIMED, "shared")}}), &stub);
@@ -6482,6 +6525,7 @@ mod gws_recovery {
     // Of two changed records the older one is restored and settled first. The
     // reason of the newer one says so. The older one does not wait for the newer.
     #[test]
+    #[cfg_attr(not(debug_assertions), ignore = "needs the test switch")]
     fn changed_records_settle_in_order() {
         let stub = Stub::new();
         let tmp = live(&json!({"notes":{(ONE):TIMED}}), &stub);
@@ -6557,6 +6601,7 @@ mod gws_recovery {
     // The cancelled note of a queued deletion moved to the path of an insert
     // whose receipt is held. The deletion edits that note, so it waits too.
     #[test]
+    #[cfg_attr(not(debug_assertions), ignore = "needs the test switch")]
     fn a_delete_waits_for_a_receipt_at_the_current_path_of_its_note() {
         let stub = Stub::new();
         let (tmp, first) = pending("calendar insert", &stub);
@@ -6592,6 +6637,7 @@ mod gws_recovery {
     // An insert that was edited after its call no longer matches its receipt.
     // A later patch of its event would be undone by settling it afterwards.
     #[test]
+    #[cfg_attr(not(debug_assertions), ignore = "needs the test switch")]
     fn a_damaged_receipt_still_holds_later_calls_for_its_event() {
         let stub = Stub::new();
         let (tmp, first) = pending("calendar insert", &stub);
@@ -6649,6 +6695,7 @@ mod gws_recovery {
     // The calendar preview does not list a queued task change. The outbox
     // status does.
     #[test]
+    #[cfg_attr(not(debug_assertions), ignore = "needs the test switch")]
     fn status_lists_a_queued_task_change_the_preview_leaves_out() {
         let stub = Stub::new();
         let (tmp, id) = pending("task complete", &stub);
@@ -6666,6 +6713,7 @@ mod gws_recovery {
 
     // The ID a preview assumes for an insert matches no ID a record names.
     #[test]
+    #[cfg_attr(not(debug_assertions), ignore = "needs the test switch")]
     fn a_saved_id_named_like_a_pending_insert_is_still_sent() {
         let stub = Stub::new();
         let tmp = live(&json!({"notes":{(ONE):TIMED,(TWO):TIMED}}), &stub);
@@ -6684,6 +6732,7 @@ mod gws_recovery {
     }
 
     #[test]
+    #[cfg_attr(not(debug_assertions), ignore = "needs the test switch")]
     fn a_named_drain_settles_a_confirmed_insert_and_leaves_the_rest_of_the_queue() {
         let stub = Stub::new();
         let (tmp, other) = pending("task complete", &stub);
@@ -7329,6 +7378,7 @@ mod gws_recovery {
     // A missing list and `@default` name the same list for a transition, in
     // confirmation and in replay. A named list stays distinct from both.
     #[test]
+    #[cfg_attr(not(debug_assertions), ignore = "needs the test switch")]
     fn a_missing_list_is_the_default_list() {
         let list = |value: Option<&str>| match value {
             Some(v) => format!("googleTaskListId: '{v}'\n"),
@@ -7429,6 +7479,7 @@ mod gws_recovery {
     macro_rules! tables {
         ($($name:ident: $op:literal,)*) => {
             $(#[test]
+            #[cfg_attr(not(debug_assertions), ignore = "needs the test switch")]
             fn $name() {
                 table($op);
             })*
@@ -8718,6 +8769,7 @@ fn a_live_web_record_of_unknown_outcome_offers_no_command() {
 // Only its web action keeps this record from being sent.
 #[cfg(unix)]
 #[test]
+#[cfg_attr(not(debug_assertions), ignore = "needs the test switch")]
 fn a_live_drain_sends_the_plain_record_beside_a_ready_web_record() {
     use gws_stub::*;
     let stub = Stub::new();
@@ -9102,7 +9154,7 @@ fn gws_offers_the_delete_of_an_all_day_event_only_when_nothing_waits() {
     let plan = ok(root, PREVIEW);
     let why = plan["held"]["calendarEvent:evt-a"].as_str().unwrap();
     assert!(
-        why.contains("set status: cancelled and keep the note at this path. atask does not publish that delete with provider: gws before issue #52"),
+        why.contains("set status: cancelled and keep the note at this path. Then publish that delete from a reviewed plan as docs/live-run.md describes"),
         "{plan}"
     );
     put(
@@ -9119,11 +9171,11 @@ fn gws_offers_the_delete_of_an_all_day_event_only_when_nothing_waits() {
     assert_eq!(stub.calls().len(), 1);
 }
 
-// Publishing a reviewed plan and sending all of it, which only issue #52 turns
-// on, from a workspace that names no provider and has no fixture file.
+// The first live run of docs/live-run.md as people run it, without the switch of
+// these tests, from a workspace that names no provider and has no fixture file.
 #[cfg(unix)]
 #[test]
-fn gws_sends_a_whole_reviewed_plan() {
+fn gws_first_live_run_sends_the_reviewed_plan_once() {
     use gws_stub::*;
     let stub = Stub::new();
     const THREE: &str = "tasks/active/three.md";
@@ -9157,22 +9209,26 @@ fn gws_sends_a_whole_reviewed_plan() {
         &json!({"id":"done","op":"delete","taskPath":TWO,"googleTaskId":"T","status":"synced"}),
     );
     // Before the provider is set atask has nothing to inspect.
-    refused(root, VIEW, "atask-fixture.json");
+    shipped_refused(root, VIEW, "atask-fixture.json");
     put(root, "workspace.config.yaml", &configured);
     let outcomes = || -> Vec<Value> {
-        let view = ok(root, VIEW);
+        let view = shipped(root, VIEW);
         let rows = view["records"].as_array().unwrap().iter();
         rows.map(|r| r["outcome"].clone()).collect()
     };
     assert_eq!(outcomes(), [json!("none")]);
-    let plan = ok(root, PREVIEW);
-    ok(root, &publish_reviewed(&plan));
+    let plan = shipped(root, PREVIEW);
+    // Without the plan it is refused, and so is a second publication.
+    let bare = [PUBLISH, &["--destination", "team"]].concat();
+    shipped_refused(root, &bare, "with --plan");
+    shipped(root, &publish_reviewed(&plan));
+    shipped_refused(root, &publish_reviewed(&plan), "is still waiting");
     let sum = ["inserts", "patches", "deletes"].map(|k| plan["counts"][k].as_u64().unwrap());
     assert_eq!(sum, [1, 1, 1], "{plan}");
     // The names to approve, or none unless the records that are not
     // done are, one to one, the inserts, patches and deletes of the plan.
     let compared = || -> Option<Vec<String>> {
-        let (view, rows) = (ok(root, VIEW), ok(root, STATUS));
+        let (view, rows) = (shipped(root, VIEW), shipped(root, STATUS));
         let open = view["records"].as_array().unwrap().iter();
         let open: Vec<_> = open.filter(|r| r["outcome"] != "none").collect();
         let mut actions = plan["actions"].as_array().unwrap().clone();
@@ -9197,6 +9253,7 @@ fn gws_sends_a_whole_reviewed_plan() {
                     && row["calendarId"] == plan["destination"]
                     && row["googleTaskId"].as_str().unwrap() == a["eventId"].as_str().unwrap_or("")
                     && record["calendar"] == a["calendar"]
+                    && record["sendApproval"]["plan"] == plan["fingerprint"]
             })?;
             actions.remove(at);
         }
@@ -9211,8 +9268,8 @@ fn gws_sends_a_whole_reviewed_plan() {
     let saved = fs::read(&lost).unwrap();
     fs::remove_file(&lost).unwrap();
     let drain = [DRAIN, &["--"], names.as_slice()].concat();
-    refused(root, &drain, "Nothing was sent or changed");
-    let left = ok(root, VIEW);
+    shipped_refused(root, &drain, "Nothing was sent or changed");
+    let left = shipped(root, VIEW);
     let left = left["records"].as_array().unwrap().iter();
     assert_eq!(left.filter(|r| r["outcome"] == "send").count(), 2);
     assert_eq!(compared(), None);
@@ -9224,9 +9281,21 @@ fn gws_sends_a_whole_reviewed_plan() {
     assert!(stub.calls().is_empty());
     fs::write(&lost, saved).unwrap();
     assert_eq!(compared().unwrap(), approved);
-    let report = viewed_drain(root, &names);
+    let approval = |name: &&str| {
+        let id = name.split_once('=').unwrap().0;
+        get(root, &record_path(id))["sendApproval"].clone()
+    };
+    for name in &names {
+        let given = approval(name);
+        assert_eq!(given["intent"], name.split_once('=').unwrap().1);
+        assert_eq!(given["plan"], plan["fingerprint"]);
+    }
+    let report = shipped(root, &drain);
     assert_eq!(report["synced"].as_array().unwrap().len(), 3, "{report}");
-    let after = ok(root, PREVIEW);
+    assert_eq!(report["held"], json!({}));
+    assert!(names.iter().all(|name| approval(name).is_null()));
+    shipped_refused(root, &drain, "Nothing was sent or changed");
+    let after = shipped(root, PREVIEW);
     for key in ["inserts", "patches", "deletes", "pending"] {
         assert_eq!(after["counts"][key], 0, "{after}");
     }
@@ -9235,12 +9304,13 @@ fn gws_sends_a_whole_reviewed_plan() {
     assert_eq!(stub.calls().len(), 3);
 }
 
-// As people run it, atask sends and publishes nothing with gws, also once what
-// a hold asks about is back in place. It still settles what needs no call. Run
+// As people run it, atask sends nothing with gws that nobody approved, also once
+// what a hold asks about is back in place, and publishes nothing while a record
+// waits. It still settles what needs no call. Run
 // it with --release as well: no build people get has the switch.
 #[cfg(unix)]
 #[test]
-fn gws_shipped_sends_and_publishes_nothing() {
+fn gws_shipped_sends_nothing_without_an_approval() {
     use gws_stub::*;
     let stub = Stub::new();
     let list = |list: &str| {
@@ -9354,37 +9424,13 @@ fn gws_shipped_sends_and_publishes_nothing() {
         record.as_object_mut().unwrap().remove("lastError");
         save(root, &record_path("complete"), &record);
         // No release either: the desktop app would send the ready record.
-        let before = snapshot(root);
-        let out = shipped_cli(root, &["google", "retry", "complete"])
-            .output()
-            .unwrap();
-        assert!(!out.status.success());
-        assert!(String::from_utf8(out.stderr).unwrap().contains(BLOCKED));
-        assert_eq!(snapshot(root), before);
+        shipped_refused(root, &["google", "retry", "complete"], NO_RETRY);
         save(root, &record_path("complete"), &ready);
     }
 
     // Publishing is refused, with the fingerprint of the preview as well.
-    let refuses = |root: &Path| {
-        let plan = shipped(root, PREVIEW);
-        let before = snapshot(root);
-        let plan = plan["fingerprint"].as_str().unwrap();
-        for args in [PUBLISH.to_vec(), [PUBLISH, &["--plan", plan]].concat()] {
-            // cli adds the plan to a bare PUBLISH.
-            let out = shipped_cli(root, &args).output().unwrap();
-            let error = String::from_utf8(out.stderr).unwrap();
-            assert!(!out.status.success(), "{args:?}");
-            assert!(
-                error.contains("does not publish to the real calendar")
-                    && error.contains("issue #52"),
-                "{error}"
-            );
-            assert_eq!(snapshot(root), before);
-        }
-    };
-    refuses(root);
-    let empty = live(&json!({"notes":{(ONE):TIMED}}), &stub);
-    refuses(empty.path());
+    let plan = shipped(root, PREVIEW);
+    shipped_refused(root, &publish_reviewed(&plan), "is still waiting");
 
     // What needs no call still works: a confirmed effect settles, and a
     // preparation that never landed is dropped.
@@ -9422,6 +9468,87 @@ fn gws_shipped_sends_and_publishes_nothing() {
     assert_eq!(report["synced"], json!(["complete"]), "{report}");
     assert_eq!(report["discarded"], json!(["prepared"]), "{report}");
     assert!(stub.calls().is_empty());
+}
+
+// An approval covers one call for the record as it was, for one hour.
+#[cfg(unix)]
+#[test]
+fn gws_approval_ends_with_the_hour_the_record_or_the_call() {
+    use gws_stub::*;
+    let stub = Stub::new();
+    let tmp = live(&json!({"notes":{(ONE):TIMED}}), &stub);
+    let root = tmp.path();
+    let plan = shipped(root, PREVIEW);
+    shipped(root, &publish_reviewed(&plan));
+    let approved = pending_for(root, ONE);
+    let id = approved["id"].as_str().unwrap();
+    let at = |minutes: i64| {
+        let time = chrono::Utc::now() - chrono::Duration::minutes(minutes);
+        json!(time.to_rfc3339())
+    };
+    // The view, the drain and the preview give the same reason.
+    let holds = |record: &Value, why: &str| {
+        save(root, &record_path(id), record);
+        let before = snapshot(root);
+        let name = name_of(root, id);
+        let view = shipped(root, &[VIEW, &["--", &name]].concat());
+        let report = shipped(root, &[DRAIN, &["--", &name]].concat());
+        let row = &view["records"][0];
+        assert_eq!(row["outcome"], "hold", "{row}");
+        assert_eq!(row["reason"], report["held"][id], "{report}");
+        assert_eq!(shipped(root, PREVIEW)["held"][id], report["held"][id]);
+        let reason = row["reason"].as_str().unwrap();
+        assert!(reason.contains(BLOCKED) && reason.contains(why), "{reason}");
+        assert_eq!(snapshot(root), before);
+    };
+    for (approval, why) in [
+        (Value::Null, "It has none"),
+        (json!(true), "no longer the one"),
+        // One that was copied from another record names another change.
+        (
+            json!({"intent":"0".repeat(64),"approvedAt":at(0)}),
+            "no longer the one",
+        ),
+    ] {
+        let mut record = approved.clone();
+        record["sendApproval"] = approval;
+        holds(&record, why);
+    }
+    let mut other = approved.clone();
+    other["calendar"]["summary"] = json!("Other");
+    holds(&other, "no longer the one");
+    for time in [at(61), at(-5), json!("yesterday"), Value::Null] {
+        let mut record = approved.clone();
+        record["sendApproval"]["approvedAt"] = time;
+        holds(&record, "not from the last hour");
+    }
+    // google retry stays refused, and a drain that only settles makes no call.
+    let mut current = approved.clone();
+    current["sendApproval"]["approvedAt"] = at(59);
+    save(root, &record_path(id), &current);
+    shipped_refused(
+        root,
+        &["google", "retry", id],
+        "cannot be retried in state ready",
+    );
+    let name = name_of(root, id);
+    let settled = shipped(root, &[SETTLE_ONLY, &["--", &name]].concat());
+    assert!(settled["held"][id].is_string(), "{settled}");
+    assert_eq!(get(root, &record_path(id)), current);
+    assert!(stub.calls().is_empty(), "{:?}", stub.calls());
+
+    // A call that Google refuses uses the approval up all the same.
+    stub.mode("rate");
+    let drain = [DRAIN, &["--", &name]].concat();
+    assert_eq!(shipped(root, &drain)["failed"], json!([id]));
+    assert_eq!(stub.calls().len(), 1);
+    let failed = get(root, &record_path(id));
+    assert!(failed["sendApproval"].is_null(), "{failed}");
+    stub.mode("ok");
+    let report = shipped(root, &drain);
+    assert!(report["held"][id].is_string(), "{report}");
+    assert_eq!(get(root, &record_path(id)), failed);
+    assert_eq!(stub.calls().len(), 1);
 }
 
 // Another editor can complete a note while a drain looks at its preparation.
@@ -9472,4 +9599,46 @@ fn gws_note_that_lands_during_a_drain_is_not_sent() {
             std::panic::resume_unwind(panic);
         }
     });
+}
+
+// The archive check of docs/release.md, run as it is printed there.
+#[cfg(unix)]
+#[test]
+fn the_release_check_finds_the_test_switch_and_unreadable_archives() {
+    let doc = include_str!("../docs/release.md");
+    let (_, check) = doc.split_once("check_switch() (").unwrap();
+    let (body, _) = check.split_once("\n)\n").unwrap();
+    let tmp = tempfile::tempdir().unwrap();
+    let pack = |name: &str, binary: &str| {
+        fs::write(tmp.path().join("atask"), binary).unwrap();
+        let made = Command::new("tar")
+            .args(["-czf", name, "atask"])
+            .current_dir(tmp.path())
+            .status();
+        assert!(made.unwrap().success());
+    };
+    pack("clean", "a binary");
+    pack("empty", "");
+    pack("switch", &format!("a binary {LIVE_SEND}"));
+    fs::write(tmp.path().join("broken"), "x").unwrap();
+    let run = |last: &str| {
+        let script = format!("f() ({body}\n)\nf clean clean clean {last}");
+        let mut sh = Command::new("sh");
+        let out = sh.args(["-c", &script]).current_dir(tmp.path()).output();
+        let out = out.unwrap();
+        (out.status.success(), String::from_utf8(out.stdout).unwrap())
+    };
+    assert_eq!(
+        run("clean"),
+        (true, "no test switch in 4 archives\n".into())
+    );
+    for (last, why) in [
+        ("switch", "the test switch may be in switch"),
+        ("broken", "cannot read atask in broken"),
+        ("empty", "cannot read atask in empty"),
+        ("missing", "cannot read atask in missing"),
+        ("", "expected 4 archives, not 3"),
+    ] {
+        assert_eq!(run(last), (false, format!("{why}\n")), "{last}");
+    }
 }

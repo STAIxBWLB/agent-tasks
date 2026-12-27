@@ -9,7 +9,7 @@ use crate::{
 };
 use anyhow::{Context, Result, bail, ensure};
 use atask_frontmatter::Document;
-use chrono::Utc;
+use chrono::{Duration, Utc};
 use serde::Serialize;
 use serde_json::{Value, json};
 use std::{
@@ -21,6 +21,11 @@ use std::{
 const OUTBOX: &str = ".maru/today/outbox";
 pub(crate) const FAILED: &str = "simulated failure. Run google retry with this id";
 const RELEASED_DELETE: &str = "previous outcome not recorded. Check the fixture before replay";
+
+/// That a person approved sending this record as it is: its intent, the time and
+/// the reviewed plan. It guards against accidents, it does not prove who did it.
+/// Maru drops the field when it rewrites a record, which only holds the record.
+pub(crate) const SEND_APPROVAL: &str = "sendApproval";
 
 // Missing and default list names may refer to the same list.
 fn distinct_task_lists(a: Option<&str>, b: Option<&str>) -> bool {
@@ -337,15 +342,30 @@ impl Record {
     }
 
     /// Every record that needs a call passes here, in a drain, in its view and
-    /// in calendar sync, after the reasons of the record itself. `google retry`
-    /// passes too, because the desktop app sends what it releases.
+    /// in calendar sync, after the reasons of the record itself. With the real
+    /// client it takes the approval of a reviewed publication, for one call.
     pub(crate) fn check_send(&self, sim: &Simulation) -> Result<()> {
-        ensure!(
-            sim.sends(),
-            "record {} needs a provider call, and atask makes none with provider: gws before issue #52, so it was not sent or changed. Leave the record, its notes and their links as they are",
+        if sim.sends() {
+            return Ok(());
+        }
+        let approval = &self.data[SEND_APPROVAL];
+        let age = approval["approvedAt"]
+            .as_str()
+            .and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok())
+            .map(|t| Utc::now().signed_duration_since(t));
+        let why = if approval.is_null() {
+            "It has none"
+        } else if approval["intent"] != crate::simulation::intent(&self.data) {
+            "The record is no longer the one that was approved"
+        } else if age.is_none_or(|age| age < Duration::zero() || age > Duration::hours(1)) {
+            "The approval is not from the last hour"
+        } else {
+            return Ok(());
+        };
+        bail!(
+            "record {} needs a provider call, and atask makes none with provider: gws without a current approval, so it was not sent or changed. {why}. Leave the record, its notes and their links as they are: before issue #52 only calendar sync gives an approval, to the records it queues from a reviewed plan",
             self.id()
-        );
-        Ok(())
+        )
     }
 
     fn not_yet(&self) -> String {
@@ -1394,7 +1414,13 @@ impl Workspace {
         } else if let Some(reason) = holds.reasons.get(id) {
             anyhow::bail!("{reason}");
         }
-        record.check_send(&sim)?;
+        // An approval is for a drain by atask. What this releases, the desktop
+        // app would send without one.
+        ensure!(
+            sim.sends(),
+            "no command releases a record for sending with provider: gws yet, so nothing was changed. {}",
+            record.not_yet()
+        );
         if record.calendar() {
             ledger.authorize(&sim, &record.data, None)?;
         }
@@ -1631,7 +1657,7 @@ impl Workspace {
         let sim = Simulation::open(self, true)?;
         ensure!(
             !sim.live() || !named.is_empty(),
-            "with provider gws a drain takes only the records it is given, so nothing was sent or changed. Run `{atask} google drain --dry-run --settle-only`, check the outcome of every record, then pass the name it shows for each record to settle: `{atask} google drain --settle-only -- NAME...`. A record that needs a call stays held with or without --settle-only, because atask makes no call with provider: gws before issue #52{note}",
+            "with provider gws a drain takes only the records it is given, so nothing was sent or changed. Run `{atask} google drain --dry-run --settle-only`, check the outcome of every record, then pass the name it shows for each record to settle: `{atask} google drain --settle-only -- NAME...`. That command makes no call. docs/live-run.md says when one may be made{note}",
             atask = command(&self.root),
             note = command_note(&self.root)
         );
@@ -1798,6 +1824,8 @@ impl Workspace {
                             crate::provider::STRAY
                         ));
                         record.data["updatedAt"] = json!(Utc::now().to_rfc3339());
+                        // One approval, one call, whatever comes of it.
+                        record.data.as_object_mut().unwrap().remove(SEND_APPROVAL);
                         record.save(self)?;
                     }
                     let called = if self.preview {

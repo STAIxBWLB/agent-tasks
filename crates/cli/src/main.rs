@@ -45,7 +45,8 @@ enum Command {
     /// Inspect or replay the Google outbox.
     ///
     /// With the default offline fixture this never connects to Google. With
-    /// `provider: gws` in workspace.config.yaml, drain runs the real client.
+    /// `provider: gws` in workspace.config.yaml, drain sends only a record that
+    /// has a current approval, and --settle-only sends nothing.
     #[command(verbatim_doc_comment)]
     Google {
         #[command(subcommand)]
@@ -98,7 +99,9 @@ enum Command {
 enum CalendarCommand {
     /// Preview (--dry-run) or enqueue (--simulate) calendar operations.
     ///
-    /// With provider: gws only the preview works until issue #52 is done.
+    /// With provider: gws, --simulate needs --plan. Its records can then be
+    /// sent for one hour. docs/live-run.md has the steps.
+    #[command(verbatim_doc_comment)]
     Sync {
         #[arg(
             long,
@@ -106,7 +109,7 @@ enum CalendarCommand {
             conflicts_with = "simulate"
         )]
         dry_run: bool,
-        /// Enqueue for google drain. Refused with provider: gws
+        /// Enqueue for google drain. With provider: gws only with --plan
         #[arg(long)]
         simulate: bool,
         /// Publish only if the plan still has this --dry-run fingerprint
@@ -132,7 +135,7 @@ enum CalendarCommand {
 enum GoogleCommand {
     /// List outbox records and their states.
     Status,
-    /// Settle receipts, then send due records (gws: settle only).
+    /// Settle receipts, then send due records (gws: only approved ones).
     Drain {
         /// Drain only these names from --dry-run (gws needs them).
         #[arg(value_name = "ID=INTENT")]
