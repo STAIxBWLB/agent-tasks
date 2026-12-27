@@ -740,28 +740,6 @@ impl Unsettled {
                 || one_list && self.items.iter().any(|id| other.items.contains(id)))
     }
 
-    // The receipt of a web record that this one waits for, directly or behind
-    // others, if any. Until the desktop settles that, no step for this one helps.
-    fn behind_web<'a>(&'a self, unsettled: &'a [Self]) -> Option<&'a Self> {
-        let mut reached = vec![self];
-        let mut next = 0;
-        while let Some(&this) = reached.get(next) {
-            if this.web {
-                return Some(this);
-            }
-            for u in unsettled {
-                if u.id < this.id
-                    && (u.mismatched || u.shares(this))
-                    && reached.iter().all(|r| r.id != u.id)
-                {
-                    reached.push(u);
-                }
-            }
-            next += 1;
-        }
-        None
-    }
-
     /// Why a record has to wait, if it does: for one of these receipts or for
     /// `held`, the reason it already has. Receipts settle in the order of their
     /// IDs, and calls come after them. A changed record is named first, because
@@ -783,21 +761,22 @@ impl Unsettled {
         }
         let settles = sim.has_receipt(record.id());
         let this = Self::of(ws, sim, record);
-        // Only the desktop can settle a web record, so its receipt is named even
-        // when this record already has a reason, whose steps would not help.
-        let blocking: Vec<_> = unsettled
-            .iter()
-            .filter(|u| !settles || u.id < this.id)
-            .filter(|u| u.mismatched || (held.is_none() || u.web) && u.shares(&this))
-            .collect();
-        let behind_web = blocking.iter().any(|u| u.behind_web(unsettled).is_some());
-        let first = blocking
-            .into_iter()
+        // Receipts settle in the order of their IDs, so a later one is no matter.
+        let before = || unsettled.iter().filter(|u| !settles || u.id < this.id);
+        // atask cannot settle a web record. While one has a receipt, whatever
+        // waits for any receipt gets no step, because the web record can hold
+        // that one up as well. Which records it holds up is not worked out:
+        // a changed record no longer shows that.
+        let web = before().find(|u| u.web);
+        // A record with a reason of its own names the receipt only when that
+        // makes the steps in its reason useless.
+        let first = before()
+            .filter(|u| u.mismatched || (held.is_none() || web.is_some()) && u.shares(&this))
             .min_by_key(|u| (!u.mismatched, !u.web, &u.id));
         let Some(first) = first else {
             return held;
         };
-        let first = first.reason(unsettled);
+        let first = first.reason(web);
         // Settling the other one does not settle this one's own outcome.
         let own = held.or_else(|| {
             let r = &record.data;
@@ -808,8 +787,7 @@ impl Unsettled {
             Some(format!("{:#}", own?.err()?))
         });
         Some(match own {
-            // No step for this record helps while the desktop holds the other.
-            Some(own) if behind_web && record.web_hold(sim).is_none() => {
+            Some(own) if web.is_some() && record.web_hold(sim).is_none() => {
                 format!("{first}. Also: {}", first_sentence(&own))
             }
             Some(own) => format!("{first}. Also: {own}"),
@@ -817,17 +795,19 @@ impl Unsettled {
         })
     }
 
-    fn reason(&self, unsettled: &[Self]) -> String {
-        if let Some(web) = self.behind_web(unsettled).filter(|_| !self.web) {
+    // `web` is a web record whose receipt atask cannot settle, if there is one.
+    fn reason(&self, web: Option<&Self>) -> String {
+        if let Some(web) = web.filter(|_| !self.web) {
             return format!(
-                "record {} {}. It waits for record {}, which belongs to a web action of the desktop app (Maru), so atask does not settle either. Leave all of these records as they are. {WEB_RISK}",
+                "record {} {}. Record {} belongs to a web action of the desktop app (Maru) and has a receipt too, which atask does not settle and others can wait for. So no step is given here. Run google drain --dry-run and go by what it shows for record {}. {WEB_RISK}",
                 self.id,
                 if self.mismatched {
                     "no longer matches its receipt, so what its call changed is unknown and other records wait for it"
                 } else {
-                    "has a receipt for the same note or item and is not settled, so this record waits for it"
+                    "has or would get a receipt for the same note or item that is not settled, so this record waits for it"
                 },
-                web.id
+                web.id,
+                self.id
             );
         }
         if self.web {

@@ -6174,9 +6174,46 @@ mod gws_recovery {
                 let why = report["held"][id].as_str().unwrap();
                 assert!(why.contains("record z has a receipt"), "{report}");
                 assert_eq!(plan["held"][id], why, "{error}");
-                for step in RELEASE_STEPS {
-                    assert!(!why.contains(step), "{step}: {why}");
-                }
+                super::no_release_step(why);
+            }
+        }
+    }
+
+    // Neither task is listed in the plan, but both decide what it says.
+    #[test]
+    fn the_calendar_preview_gives_no_step_while_a_web_task_receipt_waits() {
+        let stub = Stub::new();
+        let tmp = live(&json!({"notes":{(ONE):TIMED,(TWO):TIMED}}), &stub);
+        let root = tmp.path();
+        let mut receipts = json!({"schema":"atask.gws-receipts.v1","receipts":{}});
+        for id in ["a", "b"] {
+            save(root, &record_path(id), &super::task_delete(id, "task-1"));
+            let name = name_of(root, id);
+            let intent = name.split_once('=').unwrap().1;
+            receipts["receipts"][id] = json!({"intent":intent,"result":"task-1"});
+        }
+        save(root, GWS_RECEIPTS, &receipts);
+        save(root, &record_path("c"), &insert_record(true, "c", TWO));
+        let mut changed = super::task_delete("b", "other");
+        changed["taskPath"] = json!(MOVED);
+        save(root, &record_path("b"), &changed);
+        for is_web in [false, true] {
+            let first = super::task_delete("a", "task-1");
+            let first = if is_web { web(first) } else { first };
+            save(root, &record_path("a"), &first);
+            let plan = ok(root, PREVIEW);
+            assert_eq!(plan["held"].as_object().unwrap().len(), 1, "{plan}");
+            let view = ok(root, VIEW);
+            let rows = view["records"].as_array().unwrap();
+            let row = rows.iter().find(|r| r["id"] == "c").unwrap();
+            let why = row["reason"].as_str().unwrap();
+            assert_eq!(plan["held"]["c"], why);
+            assert!(why.contains("record b no longer matches"), "{why}");
+            assert_eq!(why.contains("--settle-only"), !is_web, "{why}");
+            if is_web {
+                super::no_release_step(why);
+                let report = viewed_drain(root, &[&name_of(root, "c")]);
+                assert_eq!(report["held"]["c"], why);
             }
         }
     }
@@ -8271,6 +8308,15 @@ const RELEASE_STEPS: [&str; 4] = [
     "google confirm",
 ];
 
+// The dry run only shows what is held, so it releases nothing.
+fn no_release_step(why: &str) {
+    let rest = why.replace("google drain --dry-run", "");
+    let more = ["Repair", "Restore", "--settle-only"];
+    for step in RELEASE_STEPS.into_iter().chain(more) {
+        assert!(!rest.contains(step), "{step}: {why}");
+    }
+}
+
 // The guide keeps both records while a web receipt waits, so the hold names
 // what else is wrong with the later one but no step to release it.
 #[test]
@@ -8304,9 +8350,7 @@ fn a_record_behind_a_web_receipt_gets_no_release_step() {
         let (first, own) = why.split_once(". Also: ").expect(why);
         assert!(first.contains("Leave both records as they are"), "{why}");
         assert!(own.contains("record b has "), "{why}");
-        for step in RELEASE_STEPS {
-            assert!(!own.contains(step), "{step}: {why}");
-        }
+        no_release_step(own);
     }
 }
 
@@ -8334,9 +8378,7 @@ fn an_insert_that_waits_for_one_behind_a_web_receipt_gets_no_release_step() {
             assert!(held("b").contains("record z has a receipt"), "{report}");
             let waits = format!("insert b remains unresolved. {}", held("b"));
             assert_eq!(held("c"), waits);
-            for step in RELEASE_STEPS {
-                assert!(!waits.contains(step), "{step}: {waits}");
-            }
+            no_release_step(&waits);
         }
     }
 }
@@ -8366,31 +8408,30 @@ fn an_insert_that_waits_for_a_receipt_behind_a_web_receipt_gets_no_release_step(
     assert!(why.contains("record a has a receipt"), "{both}");
     let waits = format!("insert b remains unresolved. {why}");
     assert_eq!(both["held"]["c"], waits);
-    for step in RELEASE_STEPS {
-        assert!(!waits.contains(step), "{step}: {waits}");
-    }
+    no_release_step(&waits);
     // Also when only the one that waits is named.
     assert_eq!(viewed_drain(root, &[&c])["held"]["c"], waits);
     // Restoring and settling b does not help either once it was changed: the
-    // receipt of a still comes first.
-    let mut changed = insert.clone();
-    changed["payload"]["title"] = json!("changed");
-    save(root, &record_path("b"), &changed);
-    let b = name_of(root, "b");
-    for names in [&[&b, &c][..], &[&c]] {
-        let names: Vec<&str> = names.iter().map(|n| n.as_str()).collect();
-        let report = viewed_drain(root, &names);
-        let why = report["held"]["c"].as_str().unwrap();
-        assert!(
-            why.contains("record b no longer matches its receipt")
-                && why.contains("It waits for record a"),
-            "{why}"
-        );
-        for step in RELEASE_STEPS
-            .into_iter()
-            .chain(["Restore", "--settle-only"])
-        {
-            assert!(!why.contains(step), "{step}: {why}");
+    // receipt of a still comes first. A changed path no longer shows that.
+    for (field, value) in [
+        ("payload", json!({"title":"changed"})),
+        ("taskPath", json!(TWO)),
+        ("googleTaskListId", json!("other")),
+    ] {
+        let mut changed = insert.clone();
+        changed[field] = value;
+        save(root, &record_path("b"), &changed);
+        let b = name_of(root, "b");
+        for names in [&[&b, &c][..], &[&c]] {
+            let names: Vec<&str> = names.iter().map(|n| n.as_str()).collect();
+            let report = viewed_drain(root, &names);
+            let why = report["held"]["c"].as_str().unwrap();
+            assert!(
+                why.contains("record b no longer matches its receipt"),
+                "{why}"
+            );
+            assert!(why.contains("Record a belongs to a web action"), "{why}");
+            no_release_step(why);
         }
     }
 }
@@ -8428,12 +8469,54 @@ googleTaskListId: list
     let report = viewed_drain(root, &[&c]);
     let why = report["held"]["c"].as_str().unwrap();
     assert!(
-        why.contains("record b has a receipt") && why.contains("It waits for record a"),
+        why.contains("record b has or would get a receipt")
+            && why.contains("Record a belongs to a web action"),
         "{why}"
     );
-    for step in RELEASE_STEPS.into_iter().chain(["Repair", "--settle-only"]) {
-        assert!(!why.contains(step), "{step}: {why}");
+    no_release_step(why);
+}
+
+// An unfinished insert has a reason of its own before any receipt is considered.
+// It waits for b only, and b waits for the web record.
+#[test]
+fn an_unfinished_insert_behind_another_receipt_gets_no_release_step() {
+    let tmp = pair();
+    let root = tmp.path();
+    let task = |id: &str, op: &str, path: &str| {
+        json!({
+            "id":id, "op":op, "status":"ready", "taskPath":path,
+            "googleTaskId":"g", "googleTaskListId":"resolved",
+        })
+    };
+    save(root, &record_path("a"), &web(task("a", "complete", ONE)));
+    save(root, &record_path("b"), &task("b", "reopen", TWO));
+    let mut state = get(root, STATE);
+    for id in ["a", "b"] {
+        let name = name_of(root, id);
+        let intent = name.split_once('=').unwrap().1;
+        state["receipts"][id] = json!({"intent":intent,"result":"g"});
     }
+    save(root, STATE, &state);
+    let mut insert = insert_record(false, "c", TWO);
+    insert["status"] = json!("authBlocked");
+    insert["attempts"] = json!(1);
+    for error in ["odd", "provider_outcome_unknown: x"] {
+        insert["lastError"] = json!(error);
+        save(root, &record_path("c"), &insert);
+        let report = viewed_drain(root, &[&name_of(root, "c")]);
+        let why = report["held"]["c"].as_str().unwrap();
+        assert!(why.contains("record b has or would get a receipt"), "{why}");
+        assert!(why.contains("Also: "), "{why}");
+        no_release_step(why);
+    }
+    // One that waits for no receipt keeps its own steps.
+    insert["taskPath"] = json!("tasks/active/other.md");
+    insert["lastError"] = json!("odd");
+    save(root, &record_path("c"), &insert);
+    let report = viewed_drain(root, &[&name_of(root, "c")]);
+    let why = report["held"]["c"].as_str().unwrap();
+    assert!(!why.contains("web action"), "{why}");
+    assert!(why.contains("clear lastError"), "{why}");
 }
 
 // Issue #43. The desktop dropped nothing and nothing was sent, so only the

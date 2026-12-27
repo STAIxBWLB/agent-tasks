@@ -863,8 +863,9 @@ fn plan_sync(
             continue;
         }
         if !record.calendar() {
-            // Its own hold is not listed here, but it can hold calendar records.
-            if sim.live() && sim.receipt(&record.data).is_err() {
+            // Its own hold is not listed here, but a changed one holds calendar
+            // records, and one of a web action leaves them without a step.
+            if sim.live() && (record.web_action() || sim.receipt(&record.data).is_err()) {
                 unsettled.extend(Unsettled::new(&view, sim, record));
             }
             continue;
