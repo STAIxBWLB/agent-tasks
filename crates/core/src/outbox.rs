@@ -357,14 +357,27 @@ impl Record {
             );
         }
         let (confirm, note) = self.confirm_command();
-        let unknown = if self.new_insert() {
-            ". Before it saves anything, it also checks that ID against the notes and the ledger, which nothing can do before the ID is known"
-        } else {
-            ""
-        };
+        let unknown = self.id_unchecked();
         format!(
             "{first} steps 1 to 4 {STEPS} and check the original note. If the effect was applied, set REMOTE_ID to the ID of the item it changed and run `{confirm}`, {SETTLE_AFTER} {id}{unknown}. Otherwise keep the record held and follow step 5 there{note}"
         )
+    }
+
+    /// What an offered confirmation of an insert without a saved ID leaves open.
+    fn id_unchecked(&self) -> &'static str {
+        if self.new_insert() {
+            ". Before it saves anything, it also checks that ID against the notes and the ledger, which nothing can do before the ID is known"
+        } else {
+            ""
+        }
+    }
+
+    /// Whether the file still holds this record. Two values are equal in any key
+    /// order, and the intent is not, so this compares their text.
+    fn unchanged(&self) -> bool {
+        let now: Option<Value> =
+            (fs::read(&self.path).ok()).and_then(|text| serde_json::from_slice(&text).ok());
+        now.map(|now| now.to_string()) == Some(self.data.to_string())
     }
 
     /// Why no confirmation is offered. The refusal can be one that a person can
@@ -1298,11 +1311,14 @@ impl Workspace {
             }
             // Check the recorded list and any newer list the note will keep.
             let other_list = text(&doc, "googleTaskListId");
-            ensure!(
-                distinct(recorded, other_list.as_deref())
-                    && current.is_none_or(|list| distinct(Some(list), other_list.as_deref())),
-                "task {id} is linked at {other:?}. Reconcile that link or restore the original note at {path:?} before replay"
-            );
+            if !(distinct(recorded, other_list.as_deref())
+                && current.is_none_or(|list| distinct(Some(list), other_list.as_deref())))
+            {
+                let linked = Err(anyhow::anyhow!(
+                    "task {id} is linked at {other:?}. Reconcile that link or restore the original note at {path:?} before replay"
+                ));
+                self.claim_first(&doc, linked)?;
+            }
         }
         Ok(())
     }
@@ -1515,10 +1531,12 @@ impl Workspace {
         let Some(known) = known else {
             return Ok(crate::simulation::stand_in(record.id()));
         };
-        ensure!(
-            crate::provider::google_id(&known),
-            "the note at {path:?} already carries {known:?}, which cannot be a Google ID. Correct or remove that link first"
-        );
+        if !crate::provider::google_id(&known) {
+            let bad = Err(anyhow::anyhow!(
+                "the note at {path:?} already carries {known:?}, which cannot be a Google ID. Correct or remove that link first"
+            ));
+            self.claim_first(&self.task_note(path)?, bad)?;
+        }
         Ok(known)
     }
 
@@ -1543,7 +1561,10 @@ impl Workspace {
         if !not_applied && !never_called {
             let confirm = if record.awaits_confirmation(&sim) || record.nothing_to_delete() {
                 match self.check_confirmation(&sim, &record, None) {
-                    Ok(_) => " If you find that the change was applied, or that only the item of a delete is gone, confirm the record instead, as its hold in google drain --dry-run says.".to_owned(),
+                    Ok(_) => format!(
+                        " If you find that the change was applied, or that only the item of a delete is gone, confirm the record instead with the ID of that item, as its hold in google drain --dry-run says{}.",
+                        record.id_unchecked()
+                    ),
                     Err(refusal) => format!(" {}.", Record::refused(&refusal)),
                 }
             } else {
@@ -1561,10 +1582,8 @@ impl Workspace {
         );
         // The desktop app does not take the lock of atask. This narrows the time
         // in which it can replace the file unseen, but does not close it.
-        let now: Option<Value> =
-            (fs::read(&record.path).ok()).and_then(|text| serde_json::from_slice(&text).ok());
         ensure!(
-            now.as_ref() == Some(&record.data),
+            record.unchanged(),
             "record {id} changed while it was checked, so it was not moved. Make sure the desktop app is closed, then run google status again"
         );
         let folder = target.parent().unwrap();
@@ -1607,7 +1626,7 @@ impl Workspace {
             record.not_yet()
         );
         if record.calendar() {
-            ledger.authorize(&sim, &record.data, None)?;
+            ledger.authorize(self, &sim, &record.data, None)?;
         }
         let r = &mut record.data;
         // An imported interruption may have zero attempts. An explicit retry
@@ -1812,7 +1831,7 @@ impl Workspace {
         let data = &record.data;
         self.fixture_note(data["taskPath"].as_str().unwrap())?;
         if record.calendar() {
-            ledger.authorize(sim, data, receipt.as_deref())?;
+            ledger.authorize(self, sim, data, receipt.as_deref())?;
         }
         record.check_payload()?;
         if receipt.is_none() {
@@ -2176,6 +2195,23 @@ fn discard_failure_names_the_recovery_command_for_each_status() {
         };
         assert_eq!(record.discard_unsent(&ws).unwrap_err().to_string(), message);
     }
+}
+
+#[test]
+fn another_key_order_is_another_record() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("a.json");
+    let text = r#"{"id":"a","payload":{"title":"T","notes":"N"}}"#;
+    let data = serde_json::from_str(text).unwrap();
+    let record = Record { path, data };
+    assert!(!record.unchanged());
+    fs::write(&record.path, text.replace(',', ", ")).unwrap();
+    assert!(record.unchanged());
+    let swapped = r#"{"id":"a","payload":{"notes":"N","title":"T"}}"#;
+    let value: Value = serde_json::from_str(swapped).unwrap();
+    assert_eq!(value, record.data);
+    fs::write(&record.path, swapped).unwrap();
+    assert!(!record.unchanged());
 }
 
 #[cfg(unix)]

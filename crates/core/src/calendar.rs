@@ -133,11 +133,22 @@ impl Ledger {
             .map(|(event, _)| event.as_str())
     }
 
-    fn check_insert_path(&self, path: &str, dest: &str, receipt: Option<&str>) -> Result<()> {
+    fn check_insert_path(
+        &self,
+        ws: &Workspace,
+        path: &str,
+        dest: &str,
+        receipt: Option<&str>,
+    ) -> Result<()> {
         if let Some(event) = self.other_event(path, dest, receipt) {
-            anyhow::bail!(
+            let taken = Err(anyhow::anyhow!(
                 "calendar note {path:?} already has a ledger event {event}. Restore the backref to keep the event, then run calendar sync --dry-run again. Without it that preview shows the delete of the event, and this note gets no new event before that delete is synced"
-            );
+            ));
+            // An unreadable note shows no claim, and nobody can edit it as it is.
+            return match read_replay_note(ws, path) {
+                Ok(doc) => ws.claim_first(&doc, taken),
+                Err(_) => taken,
+            };
         }
         Ok(())
     }
@@ -163,7 +174,7 @@ impl Ledger {
         let dest = Self::destination(sim, r)?;
         let id = r["googleTaskId"].as_str().unwrap();
         let owner = live_owner(ws, sim, id, dest, false)?;
-        self.check_insert_path(&owner, dest, Some(id))?;
+        self.check_insert_path(ws, &owner, dest, Some(id))?;
         ws.ensure_unclaimed(&read_replay_note(ws, &owner)?)?;
         Ok(owner)
     }
@@ -188,7 +199,13 @@ impl Ledger {
     }
 
     // Some(id) means the effect already happened: local settlement only.
-    pub fn authorize(&self, sim: &Simulation, r: &Value, receipt: Option<&str>) -> Result<()> {
+    pub fn authorize(
+        &self,
+        ws: &Workspace,
+        sim: &Simulation,
+        r: &Value,
+        receipt: Option<&str>,
+    ) -> Result<()> {
         let dest = Self::destination(sim, r)?;
         let id = r["googleTaskId"].as_str().unwrap();
         if r["op"] == "calendarUpsert" {
@@ -202,7 +219,7 @@ impl Ledger {
                 return Ok(());
             }
             if id.is_empty() {
-                return self.check_insert_path(r["taskPath"].as_str().unwrap(), dest, receipt);
+                return self.check_insert_path(ws, r["taskPath"].as_str().unwrap(), dest, receipt);
             }
         }
         let entry = &self.0["events"][id];
@@ -250,7 +267,7 @@ impl Ledger {
                         && (entry["relPath"] == path || entry["relPath"] == target)),
                 "receipt event {id} has a conflicting ledger owner. Reconcile its destination and note path before replay"
             );
-            self.check_insert_path(&target, dest, Some(id))?;
+            self.check_insert_path(ws, &target, dest, Some(id))?;
             if target != path {
                 return Ok(vec![target]);
             }
@@ -675,21 +692,25 @@ fn calendar_note(ws: &Workspace, path: &str, next_step: &str) -> Result<Document
 const UNLINK: &str = "Reconcile its calendar link and run calendar sync --dry-run before deleting";
 
 fn check_inactive(
+    ws: &Workspace,
     doc: &Document,
     path: &str,
     sim: &Simulation,
     id: &str,
     next: &str,
 ) -> Result<()> {
-    ensure!(
-        cancelled(doc)
-            || (!all_day(doc, path)?
-                && payload(doc, path, sim)
-                    .with_context(|| format!("check calendar fields in {path:?}"))?
-                    .is_none()),
-        "event {id} has a live note at {path:?}. {next}"
-    );
-    Ok(())
+    let inactive = || -> Result<()> {
+        ensure!(
+            cancelled(doc)
+                || (!all_day(doc, path)?
+                    && payload(doc, path, sim)
+                        .with_context(|| format!("check calendar fields in {path:?}"))?
+                        .is_none()),
+            "event {id} has a live note at {path:?}. {next}"
+        );
+        Ok(())
+    };
+    ws.claim_first(doc, inactive())
 }
 
 // Resolve current note paths under the workspace lock without changing the
@@ -724,7 +745,7 @@ fn delete_targets(
         {
             continue;
         }
-        check_inactive(&doc, &path, sim, id, next)?;
+        check_inactive(ws, &doc, &path, sim, id, next)?;
         ws.ensure_unclaimed(&doc)?;
         targets.push(path);
     }
@@ -749,24 +770,29 @@ fn live_owner(
         if backref(&doc).as_deref() != Some(id) {
             continue;
         }
-        ensure!(
-            owner.is_none(),
-            "duplicate backref for {id} at {path:?}. Reconcile both event links before replay"
-        );
-        ensure!(
-            calendar(&doc).is_none_or(|c| sim.matches_calendar(&c, dest)),
-            "event {id} at {path:?} targets another calendar. Check the destination before replay"
-        );
-        // A receipt still settles on it, because that sends no time.
-        ensure!(
-            settling || cancelled(&doc) || !all_day(&doc, &path)?,
-            "event {id} is linked at {path:?}, which is now an all-day note. Restore a time in calendarStart before replay"
-        );
-        ensure!(
-            !cancelled(&doc)
-                && ((settling && all_day(&doc, &path)?) || payload(&doc, &path, sim)?.is_some()),
-            "event {id} at {path:?} is inactive. Reconcile the timed note before replay"
-        );
+        let check = || -> Result<()> {
+            ensure!(
+                owner.is_none(),
+                "duplicate backref for {id} at {path:?}. Reconcile both event links before replay"
+            );
+            ensure!(
+                calendar(&doc).is_none_or(|c| sim.matches_calendar(&c, dest)),
+                "event {id} at {path:?} targets another calendar. Check the destination before replay"
+            );
+            // A receipt still settles on it, because that sends no time.
+            ensure!(
+                settling || cancelled(&doc) || !all_day(&doc, &path)?,
+                "event {id} is linked at {path:?}, which is now an all-day note. Restore a time in calendarStart before replay"
+            );
+            ensure!(
+                !cancelled(&doc)
+                    && ((settling && all_day(&doc, &path)?)
+                        || payload(&doc, &path, sim)?.is_some()),
+                "event {id} at {path:?} is inactive. Reconcile the timed note before replay"
+            );
+            Ok(())
+        };
+        ws.claim_first(&doc, check())?;
         owner = Some(path);
     }
     owner.with_context(|| {
@@ -1073,7 +1099,7 @@ fn plan_sync(
         if ignored {
             if !other
                 && let Some(id) = id
-                && let Err(error) = check_inactive(&doc, &path, sim, &id, UNLINK)
+                && let Err(error) = check_inactive(ws, &doc, &path, sim, &id, UNLINK)
             {
                 if ledger.0["events"][&id]["calendarId"] == destination
                     && must_hold(&id, all_day(&doc, &path).unwrap_or(false), true)
@@ -1162,7 +1188,7 @@ fn plan_sync(
                     && r["googleTaskId"] == event
                     && record.never_sent(sim)
                     && !record.web_action()
-                    && ledger.authorize(sim, r, None).is_ok()
+                    && ledger.authorize(ws, sim, r, None).is_ok()
                 {
                     require_parent(ws, r["taskPath"].as_str().unwrap())?;
                     superseded.insert(record.id().to_owned());
@@ -1204,7 +1230,7 @@ fn plan_sync(
         // Reread the notes if the scan missed a link.
         let links = unreadable.is_none().then_some(&links_after);
         let checked = after
-            .authorize(sim, r, None)
+            .authorize(&view, sim, r, None)
             .and_then(|()| after.validate_note(&view, sim, r, None, links));
         if let Err(error) = checked {
             holds
@@ -1265,7 +1291,7 @@ fn plan_sync(
     }
     actions.retain(|a| {
         if a.action == "insert"
-            && let Err(error) = ledger.check_insert_path(&a.rel_path, destination, None)
+            && let Err(error) = ledger.check_insert_path(ws, &a.rel_path, destination, None)
         {
             holds
                 .reasons
@@ -1371,7 +1397,7 @@ impl Workspace {
             if let Some(payload) = &a.payload {
                 record["calendar"] = payload.clone();
             }
-            ledger.authorize(&sim, &record, None)?;
+            ledger.authorize(self, &sim, &record, None)?;
             ledger.validate_note(self, &sim, &record, None, Some(&plan.links))?;
             if sim.live() {
                 // The person approved exactly this plan, so also its records.

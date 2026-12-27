@@ -179,7 +179,7 @@ enum GoogleCommand {
         intent: String,
         /// States that you checked: the change left nothing unknown
         ///
-        /// It was not applied, or nobody needs what it left.
+        /// Not applied, not needed, or a note or the ledger still names it.
         #[arg(long)]
         not_applied: bool,
     },

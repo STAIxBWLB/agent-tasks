@@ -568,6 +568,12 @@ impl Workspace {
         Ok(())
     }
 
+    // For a check whose error has the person change this note. The claim comes
+    // first, because only the desktop app may change a claimed note.
+    fn claim_first(&self, doc: &Document, checked: Result<()>) -> Result<()> {
+        checked.or_else(|error| self.ensure_unclaimed(doc).and(Err(error)))
+    }
+
     fn allow_completion(&self, doc: &Document) -> Result<()> {
         const REFUSAL: &str =
             "maruCompletionRequired: review and accept completion in the Maru desktop app";
