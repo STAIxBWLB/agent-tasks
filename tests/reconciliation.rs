@@ -7121,18 +7121,51 @@ mod gws_recovery {
         let (tmp, id) = pending("task complete", &stub);
         let root = tmp.path();
         let mut record = get(root, &record_path(&id));
-        record["status"] = json!("syncing");
-        record["attempts"] = json!(1);
-        save(root, &record_path(&id), &record);
         put(root, TWO, "---\ntitle: Other\nstatus: active\n---\n");
         save(root, &record_path("a"), &insert_record(false, "a", TWO));
         let receipts =
             json!({"schema":"atask.gws-receipts.v1","receipts":{"a":{"intent":"0","result":"x"}}});
         save(root, RECEIPTS, &receipts);
-        let report = held(root, &id, "record a no longer matches its receipt");
-        let why = report["held"][&id].as_str().unwrap();
-        assert!(why.contains("google confirm --intent"), "{why}");
-        confirm(root, &id, ODD).unwrap();
+        for (status, attempts, error, open) in [
+            ("syncing", 1, None, true),
+            ("authBlocked", 1, Some(MARKERS[0]), true),
+            ("retryNeeded", 1, Some(MARKERS[2]), true),
+            ("ready", 0, Some(UNRECOGNIZED), true),
+            ("authBlocked", 1, Some("simulated failure"), false),
+            ("ready", 0, None, false),
+        ] {
+            for web in [false, true] {
+                let at = format!("{status}, {error:?}, {web}");
+                let (_outer, root) = copy(tmp.path());
+                let root = root.as_path();
+                record["status"] = json!(status);
+                record["attempts"] = json!(attempts);
+                record["lastError"] = json!(error);
+                save(root, &record_path(&id), &record);
+                if web {
+                    let mut other = get(root, &record_path("a"));
+                    other["webActionId"] = json!("w");
+                    save(root, &record_path("a"), &other);
+                }
+                let name = name_of(root, &id);
+                let report = viewed_drain(root, &[&name]);
+                let why = report["held"][&id].as_str().unwrap();
+                assert!(
+                    why.contains(if web {
+                        "record a has a receipt"
+                    } else {
+                        "record a no longer matches its receipt"
+                    }),
+                    "{at}: {why}"
+                );
+                // A record of a web action leaves no step to anything behind it.
+                let offered = why.contains("google confirm --intent");
+                assert_eq!(offered, open && !web, "{at}: {why}");
+                if !web {
+                    assert_eq!(confirm(root, &id, ODD).is_ok(), open, "{at}");
+                }
+            }
+        }
 
         let mut other = get(root, &record_path("a"));
         other["status"] = json!("prepared");
@@ -7169,6 +7202,10 @@ mod gws_recovery {
         // The end leaves the link, and the next plan adopts the gone event.
         let (_outer, copied) = copy(root);
         save(&copied, LEDGER, &json!({"schema":1,"events":{}}));
+        // Without an entry no link is in the way, so nothing says to remove one.
+        let report = held(&copied, &id, "has no ledger entry on its calendar");
+        let text = report["held"][&id].as_str().unwrap();
+        assert!(!text.contains("remove that link"), "{text}");
         end_refused(&copied, &id, false, NEEDS);
         ends(&copied, &id, true);
         assert_eq!(ok(&copied, PREVIEW)["counts"]["adopted"], 1);
