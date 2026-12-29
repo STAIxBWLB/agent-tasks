@@ -118,15 +118,15 @@ impl Ledger {
         let path = r["taskPath"].as_str().unwrap();
         let dest = Self::destination(sim, r)?;
         let linked = backref(&read_replay_note(ws, path)?);
-        Ok(linked.or_else(|| self.other_event(path, Some(dest), None).map(str::to_owned)))
+        Ok(linked.or_else(|| self.other_event(path, dest, None).map(str::to_owned)))
     }
 
-    // Another event the ledger already has for this note, on one calendar or any.
-    fn other_event(&self, path: &str, dest: Option<&str>, receipt: Option<&str>) -> Option<&str> {
+    // Another event the ledger already has for this note.
+    fn other_event(&self, path: &str, dest: &str, receipt: Option<&str>) -> Option<&str> {
         let mut events = self.0["events"].as_object().unwrap().iter();
         events
             .find(|(event, entry)| {
-                dest.is_none_or(|dest| entry["calendarId"] == dest)
+                entry["calendarId"] == dest
                     && entry["relPath"] == path
                     && Some(event.as_str()) != receipt
             })
@@ -136,31 +136,22 @@ impl Ledger {
     // Any event of the path may be the right one, so no text says which link the
     // note should have. It does not tell what the note links either: a view shows
     // the note as a waiting receipt will leave it, not as it is on disk.
-    fn check_insert_path(
-        &self,
-        path: &str,
-        dest: Option<&str>,
-        receipt: Option<&str>,
-    ) -> Result<()> {
+    fn check_insert_path(&self, path: &str, dest: &str, receipt: Option<&str>) -> Result<()> {
         if self.other_event(path, dest, receipt).is_none() {
             return Ok(());
         }
-        let own = receipt.map_or(String::new(), |id| {
-            format!(". This record is for event {id:?}")
-        });
-        bail!(
-            "calendar note {path:?} already has a ledger event: {}{own}. Leave the link of the note and the ledger as they are, keep any record of this note held and publish no calendar plan that deletes one of these events, until the person has decided which event belongs to the note",
-            self.events_at(path)
-        );
-    }
-
-    fn events_at(&self, path: &str) -> String {
         let entries = self.0["events"].as_object().unwrap().iter();
         let events: Vec<_> = entries
             .filter(|(_, entry)| entry["relPath"] == path)
             .map(|(event, entry)| format!("{event:?} on calendar {}", entry["calendarId"]))
             .collect();
-        events.join(" and ")
+        let own = receipt.map_or(String::new(), |id| {
+            format!(". This record is for event {id:?}")
+        });
+        bail!(
+            "calendar note {path:?} already has a ledger event: {}{own}. Leave the link of the note and the ledger as they are, keep any record of this note held and publish no calendar plan that deletes one of these events, until the person has decided which event belongs to the note",
+            events.join(" and ")
+        );
     }
 
     fn destination<'a>(sim: &'a Simulation, r: &Value) -> Result<&'a str> {
@@ -179,52 +170,18 @@ impl Ledger {
         Ok(dest)
     }
 
-    /// Refuses an event without a ledger entry whose note has another event. The
-    /// event of an earlier destination can be the right one, so all count.
-    pub fn check_unbound(&self, ws: &Workspace, sim: &Simulation, r: &Value) -> Result<()> {
-        let path = Self::unbound_path(ws, sim, r)?;
-        self.check_insert_path(&path, None, r["googleTaskId"].as_str())
-    }
-
-    fn unbound_path(ws: &Workspace, sim: &Simulation, r: &Value) -> Result<String> {
-        let dest = Self::destination(sim, r)?;
-        let id = r["googleTaskId"].as_str().unwrap();
-        let owner = live_owner(ws, sim, id, dest, false);
-        Ok(owner.unwrap_or_else(|_| r["taskPath"].as_str().unwrap().to_owned()))
-    }
-
-    /// Refuses the same with the ledger on disk, for a view whose own ledger
-    /// has passed. It takes the records before this one as settled, so an event
-    /// can be gone from the note there that the person still finds in the file.
-    pub fn check_unbound_on_disk(ws: &Workspace, sim: &Simulation, r: &Value) -> Result<()> {
-        let ws = ws.replay(false);
-        let ledger = Self::load(&ws)?;
-        let path = Self::unbound_path(&ws, sim, r)?;
-        ensure!(
-            ledger
-                .other_event(&path, None, r["googleTaskId"].as_str())
-                .is_none(),
-            "calendar note {path:?} still has a ledger event: {}. This view counts it as gone from the note, because it takes the record that does this as settled. Have that record settled first, and until then leave the link of the note as it is",
-            ledger.events_at(&path)
-        );
-        Ok(())
-    }
-
     // Resolve without writing. Only drain can adopt a pending event.
     pub fn confirmed_owner(&self, ws: &Workspace, sim: &Simulation, r: &Value) -> Result<String> {
         let dest = Self::destination(sim, r)?;
         let id = r["googleTaskId"].as_str().unwrap();
         let owner = live_owner(ws, sim, id, dest, false)?;
-        self.check_insert_path(&owner, (!sim.live()).then_some(dest), Some(id))?;
+        self.check_insert_path(&owner, dest, Some(id))?;
         ws.ensure_unclaimed(&read_replay_note(ws, &owner)?)?;
         Ok(owner)
     }
 
     // The operator confirmed the existing insert by linking it. Preserve
-    // that binding even if the subsequent PATCH needs another retry. With gws
-    // the event does not have the queued values until that PATCH is done, and
-    // a record can be ended, so the entry names none until it settles. The
-    // desktop reads these four fields.
+    // that binding even if the subsequent PATCH needs another retry.
     pub fn adopt_confirmed(
         &mut self,
         ws: &Workspace,
@@ -233,12 +190,11 @@ impl Ledger {
         owner: &str,
     ) -> Result<()> {
         let (_, dest) = sim.destination(None)?;
-        let unknown = json!({"summary":"","startIso":"","endIso":"","timeZone":""});
         self.bind(
             r["googleTaskId"].as_str().unwrap(),
             owner,
             dest,
-            if sim.live() { &unknown } else { &r["calendar"] },
+            &r["calendar"],
         );
         self.save(ws)
     }
@@ -258,11 +214,7 @@ impl Ledger {
                 return Ok(());
             }
             if id.is_empty() {
-                return self.check_insert_path(
-                    r["taskPath"].as_str().unwrap(),
-                    Some(dest),
-                    receipt,
-                );
+                return self.check_insert_path(r["taskPath"].as_str().unwrap(), dest, receipt);
             }
         }
         let entry = &self.0["events"][id];
@@ -318,7 +270,7 @@ impl Ledger {
                         && (entry["relPath"] == path || entry["relPath"] == target)),
                 "receipt event {id} has a conflicting ledger owner. Reconcile its destination and note path before replay"
             );
-            self.check_insert_path(&target, Some(dest), Some(id))?;
+            self.check_insert_path(&target, dest, Some(id))?;
             if target != path {
                 return Ok(vec![target]);
             }
@@ -737,12 +689,6 @@ pub(crate) fn all_note_paths(ws: &Workspace) -> Result<Vec<String>> {
     Ok(paths)
 }
 
-/// The first note, if any, that a check of all notes cannot read.
-pub(crate) fn check_every_note(ws: &Workspace) -> Result<()> {
-    let paths = all_note_paths(ws)?;
-    (paths.iter()).try_for_each(|path| read_note(ws, path).map(drop))
-}
-
 // What a scan can see when all_note_paths refuses the whole of it: a link or an
 // unreadable folder elsewhere does not hide the other notes.
 pub(crate) fn seen_note_paths(ws: &Workspace) -> Vec<String> {
@@ -1053,7 +999,7 @@ fn plan_sync(
         .collect();
     let mut replays = Vec::new();
     for record in &pending {
-        if record.link_patch(sim, &after) {
+        if record.link_retry(sim, &after) {
             // Holds::inspect already projected the linked retry and reserved
             // the original path and event ID through pending.
             continue;
@@ -1186,12 +1132,18 @@ fn plan_sync(
             })
         };
         let unlink = deletes().next().is_some();
+        // atask never sends one whose event the ledger does not have.
+        let unsent = |r: &Record| {
+            sim.live() && !sim.has_receipt(r.id()) && after.check_tracked(sim, &r.data).is_err()
+        };
         let delete = deletes().find(|r| {
             r.awaits_confirmation(sim)
-                || sim.live() && (r.nothing_to_delete() || sim.has_receipt(r.id()))
+                || sim.live() && (r.nothing_to_delete() || sim.has_receipt(r.id()) || unsent(r))
         });
         // No step for the event may edit or send around one of a web action.
         let web = (pending.iter()).find(|r| r.web_action() && concerns(r));
+        let held =
+            (pending.iter()).find(|r| r.data["calendarId"].is_string() && names(r) && unsent(r));
         let wait = match (web, delete) {
             (Some(r), _) => Some(format!(
                 "A change of it waits as record {} of a web action. Leave the link and the time as they are, and see the reason held for that record",
@@ -1203,6 +1155,13 @@ fn plan_sync(
                     r.id()
                 )
             }),
+        };
+        let wait = match held {
+            Some(r) if wait.is_none() => Some(format!(
+                "A change of it waits as record {}, which atask does not send. Leave the link and the time as they are, and see the reason held for that record",
+                r.id()
+            )),
+            _ => wait,
         };
         if paths.len() == 1 {
             return all_day_hold(id, path, sim.live(), queued, unlink, wait.as_deref());
@@ -1425,7 +1384,7 @@ fn plan_sync(
     }
     actions.retain(|a| {
         if a.action == "insert"
-            && let Err(error) = ledger.check_insert_path(&a.rel_path, Some(destination), None)
+            && let Err(error) = ledger.check_insert_path(&a.rel_path, destination, None)
         {
             holds
                 .reasons

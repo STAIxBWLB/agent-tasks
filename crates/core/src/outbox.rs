@@ -1,7 +1,7 @@
 //! Offline replay of desktop outbox records. Keep unknown fields on disk.
 use crate::{
     Status, Workspace,
-    calendar::{Ledger, NoteEdit, all_note_paths, check_every_note},
+    calendar::{Ledger, NoteEdit, all_note_paths},
     provider::Called,
     simulation::Simulation,
     storage::atomic,
@@ -292,7 +292,7 @@ impl Record {
         let next = if sim.live() && ledger.unbound(&self.data) && !sim.has_receipt(self.id()) {
             format!(
                 "Its saved event ID has no ledger entry either. {}",
-                self.link_guidance(ws, sim, ledger)
+                self.link_retry_guidance(sim)
             )
         } else if self.awaits_confirmation(sim) {
             "Put the note back at that path and leave it there until this record is confirmed and shows synced, then move it".to_owned()
@@ -340,7 +340,7 @@ impl Record {
 
     // Only Q1 permits a live link to authorize a PATCH without a receipt.
     // A damaged receipt must go through the ordinary verification failure.
-    fn link_retry(&self, sim: &Simulation, ledger: &Ledger) -> bool {
+    pub(crate) fn link_retry(&self, sim: &Simulation, ledger: &Ledger) -> bool {
         let r = &self.data;
         ledger.unbound(r)
             && r["status"] == "retryNeeded"
@@ -358,18 +358,6 @@ impl Record {
         (saved.into_iter().chain(receipt))
             .filter(|id| !id.is_empty())
             .collect()
-    }
-
-    /// Whether this change updates an event that the ledger does not know, once
-    /// a live note links it. With the real client an approval allows that in
-    /// every state but a preparation: whatever an earlier call did, this one
-    /// sets the event to the queued fields.
-    pub(crate) fn link_patch(&self, sim: &Simulation, ledger: &Ledger) -> bool {
-        self.link_retry(sim, ledger)
-            || (self.approved(sim)
-                && ledger.unbound(&self.data)
-                && !sim.has_receipt(self.id())
-                && !matches!(self.data["status"].as_str(), Some("prepared" | "synced")))
     }
 
     // Only a due retryNeeded record replays on drain alone.
@@ -689,41 +677,18 @@ impl Record {
     }
 
     // Clearing the ID leaves an ordinary retryNeeded insert, so name the
-    // retry step when drain alone would hold it again.
-    fn link_guidance(&self, ws: &Workspace, sim: &Simulation, ledger: &Ledger) -> String {
-        const COMPARE: &str = "If the note already carries another calendarEventId, stop: keep the record held and reconcile both events by hand, never replacing that link. Otherwise compare the queued calendar fields with the event and the note as they are now, because the";
-        const LINK: &str = "If they still apply, confirm the event belongs to the note, then link it on exactly one live note with calendarEventId";
+    // retry step when drain alone would hold it again. With gws the record is
+    // always held (issue #59), so the only way on is to end it.
+    fn link_retry_guidance(&self, sim: &Simulation) -> String {
         if sim.live() {
-            if self.data["status"] == "prepared" {
-                return format!(
-                    "Its change was never sent, and the next calendar sync plans it again. {GIVE_UP}"
-                );
-            }
-            let first = if self.may_have_been_applied(sim) {
-                "Its gws call may or may not have been applied, so first follow steps 1 to 4 of \"Recovering an uncertain live call\" in docs/live-run.md. "
+            let unknown = if self.may_have_been_applied(sim) {
+                "Its gws call may or may not have been applied, and the record cannot be confirmed. "
             } else {
                 ""
             };
-            // Linking the note to this event could take it from the right one.
-            if let Err(error) = ledger.check_unbound(ws, sim, &self.data) {
-                return format!("{first}{error:#}");
-            }
-            if ws.preview
-                && let Err(error) = Ledger::check_unbound_on_disk(ws, sim, &self.data)
-            {
-                return format!("{first}{error:#}. {SHOW_NEXT}");
-            }
-            // With the note linked already, only the approval can be left, or a
-            // note that nothing here has read yet.
-            let next = self.approve_command(ws, sim).unwrap_or_else(|_| {
-                match check_every_note(&ws.replay(false)) {
-                    Ok(()) => SHOW_NEXT.to_owned(),
-                    Err(error) => format!(
-                        "It cannot be approved before every note can be read. Cause: {error:#}. {SHOW_NEXT}"
-                    ),
-                }
-            });
-            return format!("{first}{COMPARE} call sends them. {LINK}. {next}");
+            return format!(
+                "{unknown}atask does not send it with provider: gws, whatever the notes link to (issue #59). Leave the notes and their calendarEventId links as they are. {GIVE_UP}"
+            );
         }
         let next = if self.due() {
             "google drain again".to_owned()
@@ -740,7 +705,7 @@ impl Record {
             )
         };
         format!(
-            "{COMPARE} drain sends them. If the note no longer asks for them or a difference is unexplained, keep the hold and leave the note unlinked. {LINK} and run google drain again. {unowned}"
+            "If the note already carries another calendarEventId, stop: keep the record held and reconcile both events by hand, never replacing that link. Otherwise compare the queued calendar fields with the event and the note as they are now, because the drain sends them. If the note no longer asks for them or a difference is unexplained, keep the hold and leave the note unlinked. If they still apply, confirm the event belongs to the note, then link it on exactly one live note with calendarEventId and run google drain again. {unowned}"
         )
     }
 
@@ -799,7 +764,7 @@ impl Record {
         if (sim.live() && ledger.unbound(r)) || self.link_retry(sim, ledger) {
             bail!(
                 "saved event ID on {id} has no ledger entry or verified receipt. {}",
-                self.link_guidance(ws, sim, ledger)
+                self.link_retry_guidance(sim)
             );
         }
         if !retry
@@ -1414,11 +1379,10 @@ impl Holds {
             if let Some(reason) = &web {
                 holds.reasons.insert(id.into(), reason.clone());
             }
-            if record.link_patch(sim, ledger) {
+            if record.link_retry(sim, ledger) {
                 // The confirmed update itself may run. Keep other inserts
                 // blocked until the binding is durable, in either ID order.
                 let reason = match ws.preflight(sim, ledger, record) {
-                    Ok(_) if sim.live() => APPROVED.to_owned(),
                     Ok(_) => format!("Run google drain again after the event on {id} is bound"),
                     Err(error) => {
                         let reason = format!("{error:#}");
@@ -1739,13 +1703,17 @@ impl Workspace {
         // A settled call was made on the record's list, so its ID names nothing
         // on another one. Linking the two would aim the next change there.
         let list = data["googleTaskListId"].as_str();
-        // An update may follow a task that its note names on a newer list. A note
-        // without the ID gets it from this record. A live call is checked for
-        // that before it is made and again after it, because the note can change.
-        let links = current.is_none();
-        let creates = data["googleTaskId"] == "";
-        if (!bind || sim.live())
-            && (links && sim.live() || result.is_some() && (creates || links))
+        // A live call goes to the record's list, so its note may not name another
+        // one before it. The note can change during the call: once that is made,
+        // only a note that gets its ID from this record needs the same list. An
+        // update may settle, and the fixture may send it, for a note that names
+        // the task on a newer list.
+        let links = current.is_none() || data["googleTaskId"] == "";
+        let checked = match result {
+            None => sim.live(),
+            Some(_) => links && (!bind || sim.live()),
+        };
+        if checked
             && let Some(noted) = current_list.as_deref()
             && task_list(Some(noted)) != task_list(list.map(str::trim))
         {
@@ -2143,7 +2111,8 @@ impl Workspace {
             bail!("{reason}");
         }
         match self.preflight(sim, ledger, record)? {
-            Replay::LinkedPatch(_) | Replay::Apply { receipt: None, .. } => Ok(()),
+            Replay::Apply { receipt: None, .. } => Ok(()),
+            Replay::LinkedPatch(_) => bail!("only the offline fixture sends this record"),
             Replay::Discard => bail!(
                 "its change never landed in the note: the next drain that names it drops it without a call"
             ),
@@ -2353,24 +2322,23 @@ impl Workspace {
         if let Some(reason) = record.web_hold(sim) {
             bail!("{reason}");
         }
-        if record.link_patch(sim, ledger) {
+        if record.link_retry(sim, ledger) {
             self.fixture_note(note)?;
             let reason = || {
                 format!(
                     "saved event ID on {} at {note:?} has no ledger entry or verified receipt. {}",
                     record.id(),
-                    record.link_guidance(self, sim, ledger)
+                    record.link_retry_guidance(sim)
                 )
             };
-            // The queued fields may be older than the event, and only a person
-            // can compare them. No state of its notes changes that.
-            ensure!(!sim.live() || record.approved(sim), reason());
+            // The queued fields may be older than the event, and nothing has
+            // compared them (issue #59). No state of its notes changes that.
+            ensure!(!sim.live(), reason());
             let owner = ledger
                 .confirmed_owner(self, sim, data)
                 .with_context(reason)?;
             ensure!(
-                sim.live()
-                    || data["nextRetryAt"].is_null()
+                data["nextRetryAt"].is_null()
                     || data["nextRetryAt"]
                         .as_str()
                         .and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok())
@@ -2599,14 +2567,8 @@ impl Workspace {
                         // either side of the ledger save: confirmed link
                         // before adoption, ordinary owned PATCH afterwards.
                         record.data["taskPath"] = json!(owner);
-                        if sim.live() {
-                            // A crash here must leave what is known of the
-                            // earlier call, and no approval for another one.
-                            record.data.as_object_mut().unwrap().remove(SEND_APPROVAL);
-                        } else {
-                            record.data["nextRetryAt"] = json!(Utc::now().to_rfc3339());
-                            record.data.as_object_mut().unwrap().remove("lastError");
-                        }
+                        record.data["nextRetryAt"] = json!(Utc::now().to_rfc3339());
+                        record.data.as_object_mut().unwrap().remove("lastError");
                         record.save(self)?;
                         ledger.adopt_confirmed(self, &sim, &record.data, &owner)?;
                         (None, vec![owner])
