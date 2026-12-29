@@ -10115,8 +10115,17 @@ mod gws_recovery {
             assert_eq!(fs::read_to_string(root.join(ONE)).unwrap(), note, "{op}");
             assert_eq!(fs::read_to_string(root.join(TWO)).unwrap(), two, "{op}");
 
-            // Its receipt settles once only one note has the item.
             stays(root, &id, &format!("{TWO:?}"));
+
+            // The note itself can name the item by now, without its list or
+            // calendar. Those are not written either.
+            let field = ["calendarEventId", "googleTaskId"][usize::from(op.starts_with("task"))];
+            let own = note.replacen("---\n", &format!("---\n{field}: made-1\n"), 1);
+            put(root, ONE, &own);
+            stays(root, &id, &format!("{TWO:?}"));
+            assert_eq!(fs::read_to_string(root.join(ONE)).unwrap(), own, "{op}");
+
+            // Its receipt settles once only one note has the item.
             fs::remove_file(root.join(TWO)).unwrap();
             let name = name_of(root, &id);
             let settle = [SETTLE_ONLY, &["--", &name]].concat();
@@ -10147,6 +10156,74 @@ mod gws_recovery {
             not_approved(root, &id, &[], "remove the field");
             assert_eq!(call_count(root), calls, "{op}");
         }
+    }
+
+    // The plan says the same, so a published insert is one the drain sends. What
+    // makes no new event goes on.
+    #[test]
+    fn a_plan_holds_a_new_event_while_a_note_cannot_be_read() {
+        for real in [false, true] {
+            let stub = Stub::new();
+            let mut case = parse(TRACKED);
+            case["notes"][ONE] = json!(TIMED);
+            let tmp = fixture(&case);
+            let root = tmp.path();
+            if real {
+                go_live(root, &stub);
+            }
+            let whole = shipped(root, PREVIEW);
+            put(root, ".maruignore", TWO);
+            put(root, TWO, "---\ncalendarEventId: [a, b]\n---\n");
+            let plan = shipped(root, PREVIEW);
+            let key = format!("calendarInsert:{ONE}");
+            let others = |plan: &Value| {
+                let mut rows = plan["actions"].as_array().unwrap().clone();
+                rows.retain(|row| row["action"] != "insert" && row["action"] != "delete");
+                rows
+            };
+            assert!(!others(&plan).is_empty(), "{plan}");
+            assert_eq!(others(&plan), others(&whole));
+            if !real {
+                assert_eq!(plan["counts"]["inserts"], whole["counts"]["inserts"]);
+                assert!(plan["held"][&key].is_null(), "{plan}");
+                continue;
+            }
+            assert_eq!(plan["counts"]["inserts"], 0, "{plan}");
+            let why = plan["held"][&key].as_str().unwrap();
+            assert!(why.contains(&format!("{TWO:?}")), "{why}");
+            assert!(why.contains("remove the field"), "{why}");
+            shipped(root, &publish_reviewed(&plan));
+            let rows = shipped(root, STATUS);
+            let mut rows = rows.as_array().unwrap().iter();
+            let id = |row: &Value| record_path(row["id"].as_str().unwrap());
+            assert!(rows.all(|row| get(root, &id(row))["taskPath"] != ONE));
+            assert!(stub.calls().is_empty());
+        }
+    }
+
+    // A person may delete such an event by hand, so the hold names a note that
+    // still uses it although the plan skips that note, or cannot read it.
+    #[test]
+    fn a_held_delete_names_a_skipped_note_that_uses_the_event() {
+        let stub = Stub::new();
+        let tmp = live(&parse(TRACKED), &stub);
+        let root = tmp.path();
+        put(root, ".maruignore", NOTE_A);
+        let why = |root: &Path| {
+            let plan = shipped(root, PREVIEW);
+            let why = plan["held"]["calendarDelete:evt-a"].as_str().unwrap();
+            assert!(why.contains(NO_DELETE), "{why}");
+            why.to_owned()
+        };
+        let text = why(root);
+        assert!(text.contains(&format!("live note at {NOTE_A:?}")), "{text}");
+        assert!(text.contains("Do not delete the event by hand"), "{text}");
+        put(root, NOTE_A, "---\ntitle: A\n---\n");
+        assert!(!why(root).contains("by hand"));
+        put(root, ".maruignore", TWO);
+        put(root, TWO, "---\ncalendarEventId: [a, b]\n---\n");
+        let text = why(root);
+        assert!(text.contains(&format!("{TWO:?}")), "{text}");
     }
 
     // No state, approval, ledger entry or note lets a call for it out before

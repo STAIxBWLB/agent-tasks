@@ -812,6 +812,8 @@ fn calendar_note(ws: &Workspace, path: &str, next_step: &str) -> Result<Document
     Ok(doc)
 }
 
+// The plan lists the event as if no note asked for it.
+const STILL_USED: &str = "The plan skips that note because .maruignore or .anchorignore matches it. Do not delete the event by hand while that note needs it";
 const UNLINK: &str = "Reconcile its calendar link and run calendar sync --dry-run before deleting";
 
 fn check_inactive(
@@ -1307,6 +1309,7 @@ fn plan_sync(
                 .join(" and ")
         )
     };
+    let next = if sim.live() { STILL_USED } else { UNLINK };
     for (path, ignored, doc) in notes {
         let id = backref(&doc);
         let calendar = calendar(&doc);
@@ -1316,7 +1319,7 @@ fn plan_sync(
         if ignored {
             if !other
                 && let Some(id) = id
-                && let Err(error) = check_inactive(&doc, &path, sim, &id, UNLINK)
+                && let Err(error) = check_inactive(&doc, &path, sim, &id, next)
             {
                 if ledger.0["events"][&id]["calendarId"] == destination
                     && must_hold(&id, all_day(&doc, &path).unwrap_or(false), true)
@@ -1530,10 +1533,14 @@ fn plan_sync(
         }
         // Publishing it would queue a delete that the drain holds.
         if sim.live() {
-            holds.reasons.insert(
-                format!("calendarDelete:{id}"),
-                format!("event {id:?} of calendar note {path:?} is not deleted. {NO_DELETE}"),
-            );
+            let mut reason =
+                format!("event {id:?} of calendar note {path:?} is not deleted. {NO_DELETE}");
+            if let Some(used) = ignored_links.get(id) {
+                reason += &format!(". {used}");
+            } else if let Some(error) = &unreadable {
+                reason += &format!(". A note that cannot be read may still need it: {error}");
+            }
+            holds.reasons.insert(format!("calendarDelete:{id}"), reason);
             continue;
         }
         if let Some(reason) = ignored_links.get(id).or(unreadable.as_ref()) {
@@ -1564,16 +1571,23 @@ fn plan_sync(
         ledger.0["events"][id]["relPath"] = json!(path);
     }
     actions.retain(|a| {
-        if a.action == "insert"
-            && let Err(error) =
-                ledger.check_only_event(ws, sim, &a.rel_path, Some(destination), None)
-        {
-            holds
-                .reasons
-                .insert(format!("calendarInsert:{}", a.rel_path), error.to_string());
-            return false;
+        if a.action != "insert" {
+            return true;
         }
-        true
+        let reason = match ledger.check_only_event(ws, sim, &a.rel_path, Some(destination), None) {
+            Err(error) => error.to_string(),
+            // The drain holds a live insert until every note can be read.
+            Ok(()) => match &unreadable {
+                Some(error) if sim.live() => {
+                    format!("no event is inserted while a note cannot be read. {error}")
+                }
+                _ => return true,
+            },
+        };
+        holds
+            .reasons
+            .insert(format!("calendarInsert:{}", a.rel_path), reason);
+        false
     });
     // Only calendar records are planned here. `google drain --dry-run` judges
     // the rest, and a task shown here could look settled or held when it is not.

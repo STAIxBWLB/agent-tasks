@@ -1863,10 +1863,14 @@ impl Workspace {
         }
         // Preflight both receipt settlement and direct updates. Another note can
         // get the task while a live call runs, also the one an insert made, so
-        // there the check is repeated right before the ID is written. A note that
-        // cannot be read holds a live insert before its call.
+        // there the check is repeated right before the note is written. That is
+        // also so for a note that got the ID itself, because its list may still
+        // be missing. A note that cannot be read holds a live insert before its
+        // call.
         let current_list = text(&doc, "googleTaskListId");
-        if current.is_none() && (sim.live() || !bind && !expected.is_empty()) {
+        let links = current.is_none() || data["googleTaskId"] == "";
+        let recheck = sim.live() && links;
+        if recheck || current.is_none() && !bind && !expected.is_empty() {
             self.check_other_task_links(
                 path,
                 expected,
@@ -1883,7 +1887,6 @@ impl Workspace {
         // only a note that gets its ID from this record needs the same list. An
         // update may settle, and the fixture may send it, for a note that names
         // the task on a newer list.
-        let links = current.is_none() || data["googleTaskId"] == "";
         let checked = match result {
             None => sim.live(),
             Some(_) => links && (!bind || sim.live()),
