@@ -88,7 +88,7 @@ impl Workspace {
                     .is_some_and(|(_, ext)| ext.eq_ignore_ascii_case("md"))
                 && !note.contains(['\\', ':'])
                 && note.split('/').all(|s| !matches!(s, "" | "." | "..")),
-            "invalid fixture note path {note:?}. Choose a Markdown file under tasks/ or calendar/"
+            "invalid note path {note:?}. Choose a Markdown file under tasks/ or calendar/"
         );
         self.checked(note)
     }
@@ -215,7 +215,7 @@ impl Simulation {
     }
 
     pub fn destination(&self, requested: Option<&str>) -> Result<(&str, &str)> {
-        const MISSING: &str = "calendar_destination_unresolved: configure task_management.google.calendar.default_calendar in the fixture";
+        const MISSING: &str = "calendar_destination_unresolved: configure task_management.google.calendar.default_calendar in workspace.config.yaml";
         let config = self
             .settings
             .google
@@ -234,7 +234,7 @@ impl Simulation {
                     .read_only
                     .iter()
                     .any(|(name, c)| name == value || c.id.trim() == value.trim()),
-                "calendar_destination_read_only: choose a writable default in the fixture"
+                "calendar_destination_read_only: choose a writable default_calendar in workspace.config.yaml"
             );
         }
         let id = target
@@ -242,7 +242,7 @@ impl Simulation {
             .context(MISSING)?;
         ensure!(
             requested.is_none_or(|v| v == id || v == key),
-            "calendar_destination_not_default: check the fixture destination and reconcile the outbox with the configured default"
+            "calendar_destination_not_default: this change names another calendar than default_calendar in workspace.config.yaml. Find out which of the two is right before you change either"
         );
         Ok((key, id))
     }
@@ -267,6 +267,45 @@ impl Simulation {
                     .calendars
                     .get(note)
                     .is_some_and(|c| c.id.trim() == dest))
+    }
+
+    /// Whether a note and a record name one calendar, by key or by ID. A note
+    /// that names none is on the default. An event ID says nothing without its
+    /// calendar, so compare both. This does not ask whether a drain could send
+    /// there: `destination` does.
+    ///
+    /// The ID of one calendar may also be the key of another. The default comes
+    /// first, as in `destination` and `matches_calendar`. Then a note names a
+    /// key, unless a writable key is also a read-only ID, and a record the ID
+    /// that atask saved in it.
+    pub fn same_calendar(&self, note: Option<&str>, record: &str) -> bool {
+        let Some(config) = (self.settings.google.as_ref()).and_then(|g| g.calendar.as_ref()) else {
+            return note.is_some_and(|note| note.trim() == record.trim());
+        };
+        let key = config.default_calendar.as_deref();
+        let default = key.map(|key| {
+            (config.calendars.get(key))
+                .map_or(key, |c| c.id.as_str())
+                .trim()
+        });
+        let id = |name: &str, saved: bool| {
+            if let Some(default) = default
+                && (key == Some(name) || default == name.trim())
+            {
+                return default.to_owned();
+            }
+            let is_id = |c: &Calendar| c.id.trim() == name.trim();
+            let read_only = config.read_only.values().any(is_id);
+            let named = if saved && (read_only || config.calendars.values().any(is_id)) {
+                None
+            } else {
+                let writable = config.calendars.get(name).filter(|_| !read_only);
+                config.read_only.get(name).or(writable)
+            };
+            named.map_or(name, |c| c.id.as_str()).trim().to_owned()
+        };
+        note.or(default)
+            .is_some_and(|note| id(note, false) == id(record, true))
     }
 
     pub fn has_receipt(&self, id: &str) -> bool {
@@ -358,7 +397,7 @@ impl Simulation {
     pub fn assume(&mut self, record: &Value) -> String {
         let key = record["id"].as_str().unwrap();
         let result = match record["googleTaskId"].as_str().unwrap() {
-            "" if self.live() => format!("pending-{:x}", RandomState::new().hash_one(key)),
+            "" if self.live() => stand_in(key),
             _ => result_id(record),
         };
         match &mut self.backend {
@@ -432,6 +471,11 @@ impl Simulation {
             .insert(key.into(), json!({"intent":intent(record),"result":id}));
         Ok(Called::Done(id))
     }
+}
+
+/// An ID for an item that has none yet.
+pub(crate) fn stand_in(key: &str) -> String {
+    format!("pending-{:x}", RandomState::new().hash_one(key))
 }
 
 fn result_id(record: &Value) -> String {

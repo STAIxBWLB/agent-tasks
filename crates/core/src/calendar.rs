@@ -1,7 +1,7 @@
 //! Plan from a complete synthetic note scan. Only simulation enqueues work.
 use crate::{
     Workspace,
-    outbox::{Holds, Record, Replay, SEND_APPROVAL, Unsettled, settlement_failed},
+    outbox::{Claims, Holds, Record, Replay, SEND_APPROVAL, Unsettled, settlement_failed},
     simulation::Simulation,
     storage::atomic,
     text,
@@ -95,6 +95,32 @@ impl Ledger {
         self.0["events"].get(id).is_some()
     }
 
+    /// Refuses a change to an event that the ledger does not have on the
+    /// record's calendar. The same ID on another calendar is another event.
+    pub fn check_tracked(&self, sim: &Simulation, r: &Value) -> Result<()> {
+        let dest = Self::destination(sim, r)?;
+        let id = r["googleTaskId"].as_str().unwrap();
+        ensure!(
+            id.is_empty() || self.0["events"][id]["calendarId"] == dest,
+            "its saved event ID has no ledger entry on its calendar"
+        );
+        Ok(())
+    }
+
+    /// The event that the note of this insert links, or that the ledger already
+    /// has for it. No other ID can settle the insert.
+    pub fn known_event(
+        &self,
+        ws: &Workspace,
+        sim: &Simulation,
+        r: &Value,
+    ) -> Result<Option<String>> {
+        let path = r["taskPath"].as_str().unwrap();
+        let dest = Self::destination(sim, r)?;
+        let linked = backref(&read_replay_note(ws, path)?);
+        Ok(linked.or_else(|| self.other_event(path, dest, None).map(str::to_owned)))
+    }
+
     // Another event the ledger already has for this note.
     fn other_event(&self, path: &str, dest: &str, receipt: Option<&str>) -> Option<&str> {
         let mut events = self.0["events"].as_object().unwrap().iter();
@@ -107,13 +133,25 @@ impl Ledger {
             .map(|(event, _)| event.as_str())
     }
 
+    // Any event of the path may be the right one, so no text says which link the
+    // note should have. It does not tell what the note links either: a view shows
+    // the note as a waiting receipt will leave it, not as it is on disk.
     fn check_insert_path(&self, path: &str, dest: &str, receipt: Option<&str>) -> Result<()> {
-        if let Some(event) = self.other_event(path, dest, receipt) {
-            anyhow::bail!(
-                "calendar note {path:?} already has a ledger event {event}. Restore the backref to keep the event, then run calendar sync --dry-run again. Without it that preview shows the delete of the event, and this note gets no new event before that delete is synced"
-            );
+        if self.other_event(path, dest, receipt).is_none() {
+            return Ok(());
         }
-        Ok(())
+        let entries = self.0["events"].as_object().unwrap().iter();
+        let events: Vec<_> = entries
+            .filter(|(_, entry)| entry["relPath"] == path)
+            .map(|(event, entry)| format!("{event:?} on calendar {}", entry["calendarId"]))
+            .collect();
+        let own = receipt.map_or(String::new(), |id| {
+            format!(". This record is for event {id:?}")
+        });
+        bail!(
+            "calendar note {path:?} already has a ledger event: {}{own}. Leave the link of the note and the ledger as they are, keep any record of this note held and publish no calendar plan that deletes one of these events, until the person has decided which event belongs to the note",
+            events.join(" and ")
+        );
     }
 
     fn destination<'a>(sim: &'a Simulation, r: &Value) -> Result<&'a str> {
@@ -266,7 +304,7 @@ impl Ledger {
         );
         // The queued times are stale. A verified receipt still settles locally.
         if receipt.is_none() && !cancelled(&doc) && all_day(&doc, path)? {
-            anyhow::bail!(all_day_hold(original, path, sim.live(), true));
+            anyhow::bail!(all_day_hold(original, path, sim.live(), true, None));
         }
         // An upsert may fill missing links only on its original note.
         Ok(vec![path.to_owned()])
@@ -377,10 +415,10 @@ fn validate_field(doc: &Document, key: &str, alias: &str) -> Result<()> {
     Ok(())
 }
 
-fn backref(doc: &Document) -> Option<String> {
+pub(crate) fn backref(doc: &Document) -> Option<String> {
     text(doc, "calendarEventId").or_else(|| text(doc, "calendar_event_id"))
 }
-fn calendar(doc: &Document) -> Option<String> {
+pub(crate) fn calendar(doc: &Document) -> Option<String> {
     text(doc, "calendarId").or_else(|| text(doc, "calendar_id"))
 }
 fn cancelled(doc: &Document) -> bool {
@@ -412,13 +450,14 @@ const LINKS_STAY: &str = "Leave the notes and their links as they are and keep t
 
 // `queued`: a change of the event waits for a call. With gws it stays held
 // (issue #52), so no step here says that it would be sent.
-fn all_day_hold(id: &str, path: &str, live: bool, queued: bool) -> String {
+fn all_day_hold(id: &str, path: &str, live: bool, queued: bool, delete: Option<&str>) -> String {
     let what = if id.is_empty() {
         "an event is queued".to_owned()
     } else {
         format!("event {id} is synced")
     };
     let next = match (live, queued) {
+        (true, _) if delete.is_some() => delete.unwrap_or_default(),
         (true, true) => LINKS_STAY,
         (true, false) => {
             "Restore a time in calendarStart. To delete the event instead, set status: cancelled and keep the note at this path. Then publish that delete from a reviewed plan as docs/live-run.md describes"
@@ -623,6 +662,19 @@ pub(crate) fn all_note_paths(ws: &Workspace) -> Result<Vec<String>> {
     Ok(paths)
 }
 
+// What a scan can see when all_note_paths refuses the whole of it: a link or an
+// unreadable folder elsewhere does not hide the other notes.
+pub(crate) fn seen_note_paths(ws: &Workspace) -> Vec<String> {
+    let walk = |name| Some(WalkDir::new(ws.checked(name).ok()?).follow_links(false));
+    let files = ["tasks", "calendar"].into_iter().filter_map(walk).flatten();
+    let path = |entry: walkdir::DirEntry| {
+        let path = entry.path().strip_prefix(&ws.root).ok()?.to_str()?;
+        (entry.file_type().is_file() && path.to_ascii_lowercase().ends_with(".md"))
+            .then(|| path.replace(std::path::MAIN_SEPARATOR, "/"))
+    };
+    files.flatten().filter_map(path).collect()
+}
+
 fn read_note(ws: &Workspace, path: &str) -> Result<Document> {
     calendar_note(ws, path, "retry the scan")
 }
@@ -646,18 +698,15 @@ fn calendar_note(ws: &Workspace, path: &str, next_step: &str) -> Result<Document
 
 // `queued` is a delete that waits to be sent. Live, once the link is gone it
 // could be, so its hold leaves the link alone (issue #52).
+const UNLINK: &str = "Reconcile its calendar link and run calendar sync --dry-run before deleting";
+
 fn check_inactive(
     doc: &Document,
     path: &str,
     sim: &Simulation,
     id: &str,
-    queued: bool,
+    next: &str,
 ) -> Result<()> {
-    let next = if queued && sim.live() {
-        "Leave the note and its calendar link as they are and keep the queued delete held: docs/live-run.md does not allow sending it before issue #52"
-    } else {
-        "Reconcile its calendar link and run calendar sync --dry-run before deleting"
-    };
     ensure!(
         cancelled(doc)
             || (!all_day(doc, path)?
@@ -680,6 +729,15 @@ fn delete_targets(
     links: Option<&Links>,
 ) -> Result<Vec<String>> {
     let (_, dest) = sim.destination(None)?;
+    let next = match (sending, sim.live()) {
+        (true, true) => {
+            "Leave the note and its calendar link as they are and keep the queued delete held: docs/live-run.md does not allow sending it before issue #52"
+        }
+        (false, true) => {
+            "If the event is gone, remove that link (calendarEventId or calendar_event_id) from the note first"
+        }
+        _ => UNLINK,
+    };
     let mut targets = Vec::new();
     let paths = match links {
         Some(links) => links.get(id).cloned().unwrap_or_default(),
@@ -692,7 +750,7 @@ fn delete_targets(
         {
             continue;
         }
-        check_inactive(&doc, &path, sim, id, sending)?;
+        check_inactive(&doc, &path, sim, id, next)?;
         ws.ensure_unclaimed(&doc)?;
         targets.push(path);
     }
@@ -740,11 +798,12 @@ fn live_owner(
     owner.with_context(|| {
         format!(
             "no live backref for {id}{}",
-            // For a receipt the caller names the way out itself.
-            if sim.live() {
+            // For a receipt the caller names the way out itself, and the note may
+            // have moved to a path of another event.
+            if settling || sim.live() {
                 ""
             } else {
-                ". Restore the original event link before replay"
+                ". Restore the original event link before replay, but only on a note without an event link"
             }
         )
     })
@@ -753,13 +812,18 @@ fn live_owner(
 // Every note that names an event, live or not.
 type Links = BTreeMap<String, Vec<String>>;
 
-// The event a note names, even if its other calendar fields are invalid.
-fn readable_link(ws: &Workspace, path: &str) -> Option<String> {
+fn readable_note(ws: &Workspace, path: &str) -> Option<Document> {
     let raw = match ws.projected(path) {
         Some(text) => text.clone(),
         None => fs::read_to_string(ws.checked(path).ok()?).ok()?,
     };
-    let doc = Document::parse(&raw).ok()?;
+    Document::parse(&raw).ok()
+}
+
+// The event a note names, even if its other calendar fields are invalid. No
+// answer does not mean that the note has no link.
+fn readable_link(ws: &Workspace, path: &str) -> Option<String> {
+    let doc = readable_note(ws, path)?;
     validate_field(&doc, "calendarEventId", "calendar_event_id").ok()?;
     backref(&doc)
 }
@@ -769,7 +833,7 @@ pub(crate) fn notes_naming(ws: &Workspace, events: &[String]) -> Vec<String> {
     if events.is_empty() {
         return Vec::new();
     }
-    let mut paths = all_note_paths(ws).unwrap_or_default();
+    let mut paths = seen_note_paths(ws);
     paths.retain(|path| readable_link(ws, path).is_some_and(|id| events.contains(&id)));
     paths
 }
@@ -785,11 +849,10 @@ fn check_other_backrefs(
     next: &str,
 ) -> Result<()> {
     let check = |current: &str| {
-        ensure!(
-            current == path,
-            "event {id} is linked at {current:?}, and its queued path is {path:?}. {next}"
-        );
-        Ok(())
+        if current == path {
+            return Ok(());
+        }
+        bail!("event {id} is linked at {current:?}, and its queued path is {path:?}. {next}")
     };
     if let Some(links) = links {
         return links
@@ -939,7 +1002,7 @@ fn plan_sync(
                     .insert(record.id().into(), format!("{error:#}"));
             }
         } else if let Err(error) = record
-            .check_replay(sim, &after, false)
+            .check_replay(&view, sim, &after, false)
             .and_then(|_| record.check_send(sim))
         {
             holds
@@ -970,6 +1033,9 @@ fn plan_sync(
     let mut unreadable = None;
     let mut notes = Vec::new();
     let mut links = Links::new();
+    // Notes that may be for another calendar. The same event ID is another
+    // event there.
+    let mut elsewhere = BTreeSet::new();
     // The same index once the receipts have settled.
     let mut links_after = Links::new();
     for path in paths {
@@ -978,6 +1044,14 @@ fn plan_sync(
             Err(error) if ignored => {
                 unreadable.get_or_insert_with(|| format!("{error:#}"));
                 if let Some(id) = readable_link(ws, &path) {
+                    // A field that cannot be read may name any calendar.
+                    let here = readable_note(ws, &path).is_some_and(|doc| {
+                        validate_links(&doc).is_ok()
+                            && sim.same_calendar(calendar(&doc).as_deref(), destination)
+                    });
+                    if !here {
+                        elsewhere.insert(path.clone());
+                    }
                     links.entry(id).or_default().push(path);
                 }
                 continue;
@@ -985,6 +1059,9 @@ fn plan_sync(
             result => result?,
         };
         let id = backref(&doc);
+        if !sim.same_calendar(calendar(&doc).as_deref(), destination) {
+            elsewhere.insert(path.clone());
+        }
         // Other notes cannot affect the plan. Do not keep their bodies.
         if id.is_some()
             || ["calendarStart", "calendar_start"]
@@ -1015,13 +1092,32 @@ fn plan_sync(
             !sim.has_receipt(r.id())
                 && (r.data["googleTaskId"] == id || paths.iter().any(|p| r.data["taskPath"] == *p))
         });
+        // A delete that is confirmed, or only needs to be, wants the link gone.
+        // Only its own hold knows the step.
+        let delete = pending.iter().find(|r| {
+            (r.awaits_confirmation(sim)
+                || sim.live() && (r.nothing_to_delete() || sim.has_receipt(r.id())))
+                && r.data["op"] == "calendarDelete"
+                && r.data["googleTaskId"] == id
+                && (r.data["calendarId"].as_str())
+                    .is_some_and(|c| sim.same_calendar(Some(destination), c))
+        });
+        let delete = delete.map(|r| {
+            format!(
+                "Its delete waits as record {}. The reason held for that record says what to do with the link",
+                r.id()
+            )
+        });
         if paths.len() == 1 {
-            return all_day_hold(id, path, sim.live(), queued);
+            return all_day_hold(id, path, sim.live(), queued, delete.as_deref());
         }
-        let next = if queued && sim.live() {
-            LINKS_STAY
-        } else {
-            "Keep its calendarEventId on one note, then run calendar sync --dry-run again"
+        let next = match &delete {
+            Some(delete) => delete,
+            None if queued && sim.live() => LINKS_STAY,
+            None if paths.iter().any(|p| elsewhere.contains(p)) => {
+                "The notes may name different calendars, so the ID may not mean the same event on each. Leave their links as they are until the person has decided which event belongs to each note"
+            }
+            None => "Keep its calendarEventId on one note, then run calendar sync --dry-run again",
         };
         format!(
             "event {id} is linked by {}. {next}",
@@ -1041,7 +1137,7 @@ fn plan_sync(
         if ignored {
             if !other
                 && let Some(id) = id
-                && let Err(error) = check_inactive(&doc, &path, sim, &id, false)
+                && let Err(error) = check_inactive(&doc, &path, sim, &id, UNLINK)
             {
                 if ledger.0["events"][&id]["calendarId"] == destination
                     && must_hold(&id, all_day(&doc, &path).unwrap_or(false), true)
@@ -1247,6 +1343,7 @@ fn plan_sync(
     for record in records.iter().filter(|r| !r.calendar()) {
         holds.reasons.remove(record.id());
     }
+    (holds.claims).over_plan(&view, sim, records, destination, &mut holds.reasons);
     let count = |kind: &str| actions.iter().filter(|a| a.action == kind).count();
     let counts = json!({
         "scanned": scanned, "unchanged": unchanged, "pending": count("pending"),
@@ -1285,7 +1382,8 @@ impl Workspace {
         let (_, dest) = sim.destination(requested)?;
         let mut ledger = Ledger::load(self)?;
         let records = self.records()?;
-        let mut plan = plan_sync(self, &sim, &mut ledger, &records, dest)?;
+        let claimed = |error| Claims::read(self).refusal(error);
+        let mut plan = plan_sync(self, &sim, &mut ledger, &records, dest).map_err(claimed)?;
         if !simulate {
             return Ok(plan);
         }
@@ -1339,8 +1437,10 @@ impl Workspace {
             if let Some(payload) = &a.payload {
                 record["calendar"] = payload.clone();
             }
-            ledger.authorize(&sim, &record, None)?;
-            ledger.validate_note(self, &sim, &record, None, Some(&plan.links))?;
+            ledger
+                .authorize(&sim, &record, None)
+                .and_then(|()| ledger.validate_note(self, &sim, &record, None, Some(&plan.links)))
+                .map_err(claimed)?;
             if sim.live() {
                 // The person approved exactly this plan, so also its records.
                 record[SEND_APPROVAL] = json!({
