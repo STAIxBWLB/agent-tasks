@@ -276,7 +276,8 @@ impl Simulation {
     ///
     /// The ID of one calendar may also be the key of another. The default comes
     /// first, as in `destination` and `matches_calendar`. Then a note names a
-    /// key, and a record the ID that atask saved in it.
+    /// key, unless a writable key is also a read-only ID, and a record the ID
+    /// that atask saved in it.
     pub fn same_calendar(&self, note: Option<&str>, record: &str) -> bool {
         let Some(config) = (self.settings.google.as_ref()).and_then(|g| g.calendar.as_ref()) else {
             return note.is_some_and(|note| note.trim() == record.trim());
@@ -287,18 +288,20 @@ impl Simulation {
                 .map_or(key, |c| c.id.as_str())
                 .trim()
         });
-        let is_id = |name: &str| {
-            let mut all = config.read_only.values().chain(config.calendars.values());
-            all.any(|c| c.id.trim() == name.trim())
-        };
         let id = |name: &str, saved: bool| {
             if let Some(default) = default
                 && (key == Some(name) || default == name.trim())
             {
                 return default.to_owned();
             }
-            let named = (config.read_only.get(name)).or(config.calendars.get(name));
-            let named = named.filter(|_| !(saved && is_id(name)));
+            let is_id = |c: &Calendar| c.id.trim() == name.trim();
+            let read_only = config.read_only.values().any(is_id);
+            let named = if saved && (read_only || config.calendars.values().any(is_id)) {
+                None
+            } else {
+                let writable = config.calendars.get(name).filter(|_| !read_only);
+                config.read_only.get(name).or(writable)
+            };
             named.map_or(name, |c| c.id.as_str()).trim().to_owned()
         };
         note.or(default)

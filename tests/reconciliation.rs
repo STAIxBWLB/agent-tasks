@@ -7611,11 +7611,12 @@ mod gws_recovery {
     }
 
     // Settings in which the ID of each calendar is also the key of another one.
+    // One read-only ID is a key of the default.
     fn collide(root: &Path) {
         let config = fs::read_to_string(root.join("workspace.config.yaml")).unwrap();
         let archive = "{ id: archive@calendar.example.invalid }";
         let writable = format!(
-            "      calendars:\n        team@calendar.example.invalid: {archive}\n        shared@calendar.example.invalid: {archive}\n"
+            "      calendars:\n        team@calendar.example.invalid: {archive}\n        shared@calendar.example.invalid: {archive}\n        person@example.invalid: {{ id: {DEFAULT} }}\n"
         );
         let read_only =
             format!("      read_only:\n        other@calendar.example.invalid: {archive}\n");
@@ -7649,6 +7650,7 @@ mod gws_recovery {
             ("calendarId: other@calendar.example.invalid\n", OTHER),
             ("calendarId: shared\n", SHARED),
             ("calendarId: nowhere\n", "nowhere"),
+            ("calendarId: person@example.invalid\n", "primary"),
         ];
         let records = [
             (DEFAULT, DEFAULT, "no ledger entry"),
@@ -7732,6 +7734,12 @@ mod gws_recovery {
                 ("missing", "", LINKS_STAY, "waits as record"),
                 ("", "", "on one note", "waits as record"),
                 ("", "calendarId: other\n", decide, "on one note"),
+                (
+                    "",
+                    "calendarId: person@example.invalid\n",
+                    decide,
+                    "on one note",
+                ),
             ] {
                 if saved.is_empty() {
                     fs::remove_file(root.join(record_path(&id))).unwrap_or_default();
