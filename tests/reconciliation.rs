@@ -5676,7 +5676,11 @@ mod gws_recovery {
                     .lines()
                     .filter(|line| !line.starts_with("googleTaskId:"))
                     .collect();
-                let links = format!("title: Initial\ngoogleTaskId: {}", json!(task));
+                let mut links = format!("title: Initial\ngoogleTaskId: {}", json!(task));
+                // With its list, as "Recovering an uncertain live call" says.
+                if task == ODD && !note.contains("googleTaskListId:") {
+                    links += "\ngoogleTaskListId: resolved";
+                }
                 let note = kept.join("\n") + "\n";
                 put(root, ONE, &note.replace("title: Initial", &links));
             };
@@ -7339,7 +7343,7 @@ mod gws_recovery {
                     let offers = offers(root, &id, false);
                     let (_outer, copied) = copy(root);
                     let accepted = confirm(&copied, &id, ODD);
-                    let known = matches!(bound, "here" | "by key");
+                    let known = bound == "here";
                     let open = status == "syncing"
                         || matches!(error, Some(e) if e.is_empty() || e == MARKERS[0])
                         || (error == Some(GONE) && op == "calendar delete");
@@ -7353,6 +7357,7 @@ mod gws_recovery {
                             // The refusal says why no confirmation is offered.
                             let why = match bound {
                                 "without a calendar" => "missing calendarId",
+                                "by key" => "is a key in workspace.config.yaml",
                                 _ => "has no ledger entry on its calendar",
                             };
                             end_refused(root, &id, false, why);
@@ -7757,7 +7762,7 @@ mod gws_recovery {
         ];
         let records = [
             (DEFAULT, DEFAULT, "no ledger entry"),
-            ("team", DEFAULT, "no ledger entry"),
+            ("team", DEFAULT, "is a key in workspace.config.yaml"),
             (OTHER, OTHER, "calendar_destination_not_default"),
             ("other", OTHER, "calendar_destination_not_default"),
             (SHARED, SHARED, "calendar_destination_read_only"),
@@ -9060,8 +9065,108 @@ mod gws_recovery {
         put(root, ONE, &named("elsewhere"));
         stays(root, &id, "names task list \"elsewhere\"");
         not_approved(root, &id, &[], "names task list \"elsewhere\"");
+        // Without a list the note has its task on the default one.
+        put(
+            root,
+            ONE,
+            &named("resolved").replace("googleTaskListId: resolved\n", ""),
+        );
+        stays(root, &id, "names no task list, which means \"@default\"");
+        not_approved(root, &id, &[], "names no task list");
         put(root, ONE, &named("resolved"));
         sends_once(root, &id, &name);
+    }
+
+    // A record of the default list may name it or leave it out, as its note may.
+    #[test]
+    fn a_missing_list_is_the_default_one() {
+        for list in [None, Some("@default")] {
+            let stub = Stub::new();
+            let (tmp, id) = pending("task patch", &stub);
+            let root = tmp.path();
+            let mut record = get(root, &record_path(&id));
+            let task = id_of_event(&record);
+            record.as_object_mut().unwrap().remove("googleTaskListId");
+            if let Some(list) = list {
+                record["googleTaskListId"] = json!(list);
+            }
+            save(root, &record_path(&id), &record);
+            let note = format!("---\ngoogleTaskId: {task}\ntitle: Initial\nstatus: active\n---\n");
+            put(root, ONE, &note);
+            let name = approved(root, &id, &[]);
+            sends_once(root, &id, &name);
+        }
+    }
+
+    // Google knows no key of the settings, and `primary` is another calendar
+    // there. A call would go to the name in the record.
+    #[test]
+    fn a_calendar_named_by_its_key_gets_no_call() {
+        const KEY: &str = "is a key in workspace.config.yaml and not the ID of the calendar";
+        for key in ["team", "primary"] {
+            for op in ["calendar insert", "calendar patch", "calendar delete"] {
+                let stub = Stub::new();
+                let (tmp, id) = pending(op, &stub);
+                let root = tmp.path();
+                let config = fs::read_to_string(root.join("workspace.config.yaml")).unwrap();
+                let config = config
+                    .replace(
+                        "default_calendar: team",
+                        &format!("default_calendar: {key}"),
+                    )
+                    .replace("        primary:", "        personal:")
+                    .replace("        team:", &format!("        {key}:"));
+                assert!(config.contains(&format!("        {key}:")), "{config}");
+                put(root, "workspace.config.yaml", &config);
+                let mut record = get(root, &record_path(&id));
+                record["calendarId"] = json!(key);
+                save(root, &record_path(&id), &record);
+                let calls = call_count(root);
+                stays(root, &id, KEY);
+                not_approved(root, &id, &[], KEY);
+                // Also one that has an approval, such as that of its plan.
+                put_approval(root, &id);
+                stays(root, &id, KEY);
+                let preview = shipped(root, PREVIEW);
+                let reason =
+                    held_reason(&preview, &id).unwrap_or_else(|| panic!("{op}: {preview}"));
+                assert!(reason.contains(KEY), "{op}: {reason}");
+                assert_eq!(call_count(root), calls);
+                ends(root, &id, true);
+            }
+        }
+    }
+
+    // An insert is sent again after an unknown call, and the outcome of the new
+    // call is unknown as well. The other insert then waits for that, no longer
+    // for a call that is approved.
+    #[test]
+    fn a_waiting_insert_shows_what_became_of_the_call_before_it() {
+        for op in ["calendar insert", "task insert"] {
+            let stub = Stub::new();
+            let (tmp, first) = pending(op, &stub);
+            let root = tmp.path();
+            let mut record = get(root, &record_path(&first));
+            record["status"] = json!("syncing");
+            record["attempts"] = json!(1);
+            record["lastError"] = json!("provider_outcome_unknown: test");
+            save(root, &record_path(&first), &record);
+            let name = approved(root, &first, &["--not-applied"]);
+            let second = "zz-second";
+            put(root, TWO, &fs::read_to_string(root.join(ONE)).unwrap());
+            let waiting = insert_record(op.starts_with("calendar"), second, TWO);
+            save(root, &record_path(second), &waiting);
+            stub.mode("server");
+            let other = name_of(root, second);
+            let report = shipped(root, &[DRAIN, &["--", &name, &other]].concat());
+            assert_eq!(call_count(root), 1, "{op}: {report}");
+            let reason = report["held"][second].as_str().unwrap();
+            assert!(reason.contains(RECOVER), "{op}: {reason}");
+            assert!(!reason.contains("is approved"), "{op}: {reason}");
+            let again = held_reason(&shipped(root, VIEW), second).unwrap();
+            let step = again.split_once(" unresolved. ").unwrap().1;
+            assert!(reason.ends_with(step), "{op}: {reason}\n{again}");
+        }
     }
 
     // Each of two inserts with an unknown outcome waits for the other, so only

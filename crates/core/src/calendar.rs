@@ -99,6 +99,7 @@ impl Ledger {
     /// record's calendar. The same ID on another calendar is another event.
     pub fn check_tracked(&self, sim: &Simulation, r: &Value) -> Result<()> {
         let dest = Self::destination(sim, r)?;
+        Self::check_target(sim, r)?;
         let id = r["googleTaskId"].as_str().unwrap();
         ensure!(
             id.is_empty() || self.0["events"][id]["calendarId"] == dest,
@@ -168,6 +169,20 @@ impl Ledger {
             );
         }
         Ok(dest)
+    }
+
+    /// A call goes to the calendar as the record names it, and Google knows no
+    /// key of the settings: it takes `primary` for another calendar. So with the
+    /// real client only the ID will do, for a call and for confirming one.
+    pub fn check_target(sim: &Simulation, r: &Value) -> Result<()> {
+        let dest = Self::destination(sim, r)?;
+        ensure!(
+            !sim.live() || r["calendarId"] == dest,
+            "record {} names its calendar {}, which is a key in workspace.config.yaml and not the ID of the calendar. Google may take it for another calendar, so atask neither sends nor confirms this record. {GIVE_UP}",
+            r["id"].as_str().unwrap_or_default(),
+            r["calendarId"]
+        );
+        Ok(())
     }
 
     // Resolve without writing. Only drain can adopt a pending event.
@@ -1324,6 +1339,7 @@ fn plan_sync(
         let links = unreadable.is_none().then_some(&links_after);
         let checked = after
             .authorize(sim, r, None)
+            .and_then(|()| Ledger::check_target(sim, r))
             .and_then(|()| after.validate_note(&view, sim, r, None, links));
         if let Err(error) = record.check_send(&view, sim, checked) {
             holds

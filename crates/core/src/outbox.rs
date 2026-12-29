@@ -273,8 +273,7 @@ impl Record {
                 || (r["status"] == "prepared" && !self.preparation_conflicts(sim).is_empty());
         }
         ledger.unbound(r)
-            || (r["op"] == "upsert"
-                && !ws.task_linked(r["googleTaskId"].as_str().unwrap(), |_| true))
+            || (r["op"] == "upsert" && !ws.task_linked(r["googleTaskId"].as_str().unwrap()))
     }
 
     fn missing_calendar_note(
@@ -646,7 +645,7 @@ impl Record {
         if self.new_insert() || self.data["op"] == "calendarUpsert" {
             "check that its original note is at the record's taskPath (put it back if it moved; if another note is there, keep the record held), "
         } else if self.data["op"] == "upsert" {
-            "check that its note carries the record's googleTaskId (look for the original note, which may have moved, and put it back at the record's taskPath; if another note is there, keep the record held; add the ID to the original only if no note carries that ID and it has none; if it has a different one, or another note carries the ID, stop and reconcile both), "
+            "check that its note carries the record's googleTaskId (look for the original note, which may have moved, and put it back at the record's taskPath; if another note is there, keep the record held; add the ID, and the record's googleTaskListId if it has one, to the original only if no note carries that ID and it has none; if it has a different one, or another note carries the ID, stop and reconcile both), "
         } else {
             ""
         }
@@ -1154,6 +1153,8 @@ pub(crate) struct Claims(Vec<Claim>);
 pub(crate) struct OnDisk {
     claims: OnceLock<Claims>,
     records: OnceLock<Vec<Record>>,
+    /// Every task ID that a readable note with valid links carries.
+    tasks: OnceLock<BTreeSet<String>>,
 }
 
 /// A refusal that names a claim, so a text around it adds no step.
@@ -1317,7 +1318,10 @@ impl Holds {
         } else {
             &mut self.task_insert
         };
-        blocker.get_or_insert_with(|| (record.id().into(), waits_for(record.id(), &reason)));
+        // The reason of the first one can change in a drain that sends it.
+        if blocker.as_ref().is_none_or(|(id, _)| id == record.id()) {
+            *blocker = Some((record.id().into(), waits_for(record.id(), &reason)));
+        }
     }
 
     // Other inserts repeat the reason of the one they wait for, so it has to be
@@ -1442,7 +1446,7 @@ impl Holds {
                     && !sim.has_receipt(id)
                 {
                     format!(
-                        "saved task ID {} has no live link or receipt. Restore the matching receipt and run google drain. Without one, find the original note and put it back at {path:?} if it moved. If it has no googleTaskId and no other note carries this ID, put the ID back on it and run {}. If it has a different ID, or another note carries this one or is at that path, stop: keep the record held and reconcile both",
+                        "saved task ID {} has no live link or receipt. Restore the matching receipt and run google drain. Without one, find the original note and put it back at {path:?} if it moved. If it has no googleTaskId and no other note carries this ID, put the ID back on it, with the record's googleTaskListId if it has one, and run {}. If it has a different ID, or another note carries this one or is at that path, stop: keep the record held and reconcile both",
                         r["googleTaskId"],
                         record.retry_command()
                     )
@@ -1629,17 +1633,15 @@ impl Workspace {
         Ok(doc)
     }
 
-    // `on` picks by the note's list. An ID names a task only on its own list.
-    fn task_linked(&self, id: &str, on: impl Fn(Option<&str>) -> bool) -> bool {
-        // Only a readable note with valid links proves an insert has settled.
-        all_note_paths(self).is_ok_and(|paths| {
-            paths.iter().any(|path| {
-                self.task_note(path).is_ok_and(|doc| {
-                    text(&doc, "googleTaskId").as_deref() == Some(id)
-                        && on(text(&doc, "googleTaskListId").as_deref())
-                })
-            })
-        })
+    // Only a readable note with valid links proves an insert has settled.
+    fn task_linked(&self, id: &str) -> bool {
+        let paths = || all_note_paths(self).unwrap_or_default().into_iter();
+        let linked = |path: String| text(&self.task_note(&path).ok()?, "googleTaskId");
+        if self.nested {
+            let tasks = (self.on_disk.tasks).get_or_init(|| paths().filter_map(linked).collect());
+            return tasks.contains(id);
+        }
+        paths().any(|path| linked(path).as_deref() == Some(id))
     }
 
     fn check_other_task_links(
@@ -1713,13 +1715,20 @@ impl Workspace {
             None => sim.live(),
             Some(_) => links && (!bind || sim.live()),
         };
+        // A note that has the ID and names no list has its task on the default one.
+        let noted = (current_list.as_deref())
+            .or_else(|| (result.is_none() && current.is_some()).then(|| task_list(None)));
         if checked
-            && let Some(noted) = current_list.as_deref()
+            && let Some(noted) = noted
             && task_list(Some(noted)) != task_list(list.map(str::trim))
         {
             ensure!(
                 result.is_some(),
-                "the note at {path:?} names task list {noted:?}, but the queued change is for the task on {:?}, so nothing was sent. Set the note's googleTaskListId to the list the task belongs on. If that is not the record's list, keep the record held and reconcile both",
+                "the note at {path:?} {}, but the queued change is for the task on {:?}, so nothing was sent. Set the note's googleTaskListId to the list the task belongs on. If that is not the record's list, keep the record held and reconcile both",
+                match current_list {
+                    Some(_) => format!("names task list {noted:?}"),
+                    None => format!("names no task list, which means {noted:?}"),
+                },
                 task_list(list)
             );
             bail!(
@@ -2393,6 +2402,9 @@ impl Workspace {
             return Ok(Replay::Discard);
         }
         if record.calendar() {
+            if receipt.is_none() {
+                Ledger::check_target(sim, data)?;
+            }
             if receipt.is_none()
                 && let Some(reason) = record.missing_calendar_note(self, sim, ledger)
             {
