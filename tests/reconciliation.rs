@@ -7513,6 +7513,36 @@ mod gws_recovery {
         assert!(note.contains("evt-a"), "{note}");
     }
 
+    // The note moved to a path of another event and lost its link. Which event it
+    // belongs to is open, so the receipt does not ask for the link.
+    #[test]
+    fn a_receipt_never_asks_for_the_link_of_a_moved_note() {
+        let tmp = queued_delete();
+        let root = tmp.path();
+        let id = pending_for(root, ONE)["id"].as_str().unwrap().to_owned();
+        fs::remove_file(root.join(record_path(&id))).unwrap();
+        save(root, LEDGER, &json!({"schema":1,"events":{}}));
+        put(root, ONE, TIMED);
+        save(root, &record_path("new"), &insert_record(true, "new", ONE));
+        let queued = fs::read(root.join(record_path("new"))).unwrap();
+        assert_eq!(ok(root, DRAIN)["synced"], json!(["new"]));
+        // Interrupted after the receipt was saved, then moved without the link.
+        fs::write(root.join(record_path("new")), queued).unwrap();
+        fs::remove_file(root.join(ONE)).unwrap();
+        put(root, TWO, TIMED);
+        let mut ledger = get(root, LEDGER);
+        let entry = ledger["events"].as_object().unwrap().values().next();
+        let mut other = entry.unwrap().clone();
+        other["relPath"] = json!(TWO);
+        ledger["events"]["evt-b"] = other;
+        save(root, LEDGER, &ledger);
+        for view in [VIEW, PREVIEW] {
+            let why = held_reason(&run(root, view), "new").unwrap();
+            assert!(why.contains("no live backref for"), "{why}");
+            assert!(!why.contains("event link before replay"), "{why}");
+        }
+    }
+
     // Both events may be right, so no text asks to replace the link.
     #[test]
     fn a_confirmation_with_two_events_for_the_note_keeps_its_link() {

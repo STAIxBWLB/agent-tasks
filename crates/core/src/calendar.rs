@@ -798,8 +798,9 @@ fn live_owner(
     owner.with_context(|| {
         format!(
             "no live backref for {id}{}",
-            // For a receipt the caller names the way out itself.
-            if sim.live() {
+            // For a receipt the caller names the way out itself, and the note may
+            // have moved to a path of another event.
+            if settling || sim.live() {
                 ""
             } else {
                 ". Restore the original event link before replay, but only on a note without an event link"
