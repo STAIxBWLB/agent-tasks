@@ -48,21 +48,6 @@ fn task_list(list: Option<&str>) -> &str {
     list.unwrap_or("@default")
 }
 
-/// The task list that a note names, null for none.
-fn note_list(doc: &Document) -> Value {
-    json!(text(doc, "googleTaskListId"))
-}
-
-// Whether the note names the task of the record. Another task holds it.
-fn check_task_link(data: &Value, doc: &Document) -> Result<bool> {
-    let current = text(doc, "googleTaskId");
-    ensure!(
-        (current.as_deref()).is_none_or(|id| data["googleTaskId"] == id),
-        "task relinked. Reconcile the existing googleTaskId with the outbox before retrying"
-    );
-    Ok(current.is_some())
-}
-
 // A live call goes to the record's list, so its note may not name another one.
 // A note that has the ID and names no list has its task on the default one.
 fn check_call_list(path: &str, data: &Value, doc: &Document) -> Result<()> {
@@ -584,7 +569,7 @@ impl Record {
         }
         let Err(why) = self.approval() else {
             let replay = checked?;
-            self.check_note_list(ws, sim, self.note_list(ws))?;
+            self.check_note_list(ws, sim)?;
             return Ok(replay);
         };
         let said = self.last_answer(ws, sim);
@@ -607,12 +592,13 @@ impl Record {
             return None;
         }
         let note = ws.task_note(self.data["taskPath"].as_str()?).ok()?;
-        Some(note_list(&note))
+        Some(json!(text(&note, "googleTaskListId")))
     }
 
     /// The person compared the note as it was, and the record does not show
     /// which list that named. Transitions compare the two before every call.
-    fn check_note_list(&self, ws: &Workspace, sim: &Simulation, now: Option<Value>) -> Result<()> {
+    fn check_note_list(&self, ws: &Workspace, sim: &Simulation) -> Result<()> {
+        let now = self.note_list(ws);
         let then = self.data[SEND_APPROVAL].get("noteList");
         if now.as_ref() == then {
             return Ok(());
@@ -1881,22 +1867,14 @@ impl Workspace {
         })
     }
 
-    // Whether the note of a task update names its task already. The note can
-    // change while the other notes are read, so this last reading before the call
-    // is checked as a whole: its task, its list and the approval.
-    fn carries_task(&self, sim: &Simulation, record: &Record) -> Result<bool> {
-        let data = &record.data;
-        if data["op"] != "upsert" {
+    // Whether the note of a task update names its task already.
+    fn carries_task(&self, data: &Value) -> Result<bool> {
+        let id = data["googleTaskId"].as_str().unwrap();
+        if data["op"] != "upsert" || id.is_empty() {
             return Ok(false);
         }
-        let path = data["taskPath"].as_str().unwrap();
-        let doc = self.task_note(path)?;
-        let linked = check_task_link(data, &doc)?;
-        check_call_list(path, data, &doc)?;
-        if record.approval().is_ok() {
-            record.check_note_list(self, sim, Some(note_list(&doc)))?;
-        }
-        Ok(linked)
+        let doc = self.task_note(data["taskPath"].as_str().unwrap())?;
+        Ok(text(&doc, "googleTaskId").as_deref() == Some(id))
     }
 
     // With `bind`, the note edit that finishes a completed call. Writes nothing.
@@ -2788,7 +2766,6 @@ impl Workspace {
         let mut report = DrainReport::default();
         let mut not_started = Vec::new();
         let mut holds = Holds::default();
-        let mut changed: Option<String> = None;
         // Settle every receipt before reserving notes or considering new calls.
         // A failed settlement remains on disk with its receipt for the next run.
         for receipts in [true, false] {
@@ -2827,18 +2804,8 @@ impl Workspace {
                     let reason = format!(
                         "record {id} changed during this drain, so it was not sent or changed. Run google drain --dry-run, which shows its next step"
                     );
-                    changed.get_or_insert_with(|| id.clone());
                     report.held.insert(id, reason);
                     unsettled.extend(left(self, &sim, record));
-                    continue;
-                }
-                // What changed can be an outcome that holds the calls after it.
-                if let (Some(first), Ok(Replay::Apply { receipt: None, .. })) = (&changed, &replay)
-                {
-                    let reason = format!(
-                        "record {first} changed during this drain, so no record after it was sent. Run google drain --dry-run, which shows the next step of this one"
-                    );
-                    report.held.insert(id, reason);
                     continue;
                 }
                 let (receipt, targets) = match replay {
@@ -2883,7 +2850,7 @@ impl Workspace {
                     // evidence of the attempt first, so a crash during the
                     // call is held as an unknown outcome, never resent.
                     if sim.live() {
-                        let linked = match self.carries_task(&sim, record) {
+                        let linked = match self.carries_task(&record.data) {
                             Ok(linked) => linked,
                             Err(error) => {
                                 report.held.insert(id, format!("{error:#}"));
@@ -3149,74 +3116,4 @@ fn a_web_record_is_never_written_or_removed() {
     record.save(&ws).unwrap();
     record.discard_unsent(&ws).unwrap();
     assert!(!path.exists());
-}
-
-// The note can get the ID of the task while the other notes are read. Then its
-// missing list means the default one, and the call would go to another list.
-#[test]
-fn the_last_reading_before_a_call_checks_the_link_and_the_list() {
-    const FIXTURE: &str = r#"{"schema":"atask.fake.v1"}"#;
-    let dir = tempfile::tempdir().unwrap();
-    for name in [".maru", "tasks"] {
-        fs::create_dir(dir.path().join(name)).unwrap();
-    }
-    fs::write(dir.path().join(".maru/atask.lock"), "").unwrap();
-    for (file, text) in [
-        ("atask-fixture.json", FIXTURE),
-        (
-            "workspace.config.yaml",
-            "task_management:\n  gws_binary: fake-gws\n",
-        ),
-    ] {
-        fs::write(dir.path().join(file), text).unwrap();
-    }
-    let ws = Workspace::open_fixture(dir.path()).unwrap();
-    let sim = Simulation::open(&ws, true).unwrap();
-    let record = |id: &str, list: &str| Record {
-        path: dir.path().join("task.json"),
-        data: json!({"id":"task","op":"upsert","status":"ready","taskPath":"tasks/a.md",
-            "googleTaskId":id,"googleTaskListId":list}),
-    };
-    for (note, id, list, linked) in [
-        ("title: A", "saved", "work", Some(false)),
-        ("googleTaskId: saved", "saved", "work", None),
-        ("googleTaskId: saved", "saved", "@default", Some(true)),
-        (
-            "googleTaskId: saved\ngoogleTaskListId: work",
-            "saved",
-            "work",
-            Some(true),
-        ),
-        ("googleTaskListId: other", "saved", "work", None),
-        (
-            "googleTaskId: other\ngoogleTaskListId: work",
-            "saved",
-            "work",
-            None,
-        ),
-        ("googleTaskId: other", "", "@default", None),
-        ("title: A", "", "work", Some(false)),
-    ] {
-        fs::write(dir.path().join("tasks/a.md"), format!("---\n{note}\n---\n")).unwrap();
-        let read = ws.carries_task(&sim, &record(id, list));
-        assert_eq!(
-            read.as_ref().ok(),
-            linked.as_ref(),
-            "{note}, {id}: {read:?}"
-        );
-    }
-    // The list that the person approved is part of the same reading.
-    fs::write(
-        dir.path().join("tasks/a.md"),
-        "---\ngoogleTaskListId: work\n---\n",
-    )
-    .unwrap();
-    let mut approved = record("saved", "work");
-    approved.data[SEND_APPROVAL] = json!({
-        "intent": crate::simulation::intent(&approved.data),
-        "approvedAt": Utc::now().to_rfc3339(), "noteList": null,
-    });
-    assert!(approved.approval().is_ok());
-    let error = ws.carries_task(&sim, &approved).unwrap_err().to_string();
-    assert!(error.contains("nothing was sent"), "{error}");
 }

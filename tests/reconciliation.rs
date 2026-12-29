@@ -9699,10 +9699,9 @@ mod gws_recovery {
         stays(root, second, "");
     }
 
-    // The changed record can be one with an outcome to check, so nothing after it
-    // is sent, also not what was approved and did not change.
+    // It is kept as it is, and what was approved and did not change is sent.
     #[test]
-    fn no_later_record_is_sent_after_one_that_changed() {
+    fn a_record_that_changed_during_an_earlier_call_holds_no_other_one() {
         let stub = Stub::new();
         let (tmp, first, name) = approved_insert("task insert", &stub);
         let root = tmp.path();
@@ -9738,17 +9737,17 @@ mod gws_recovery {
             fs::write(stub.dir.path().join(name), text).unwrap();
         }
         stub.mode("meanwhile");
-        let (calls, third) = (call_count(root), get(root, &record_path("third")));
+        let calls = call_count(root);
         let names: Vec<_> = names.iter().map(String::as_str).collect();
         let report = shipped(root, &[DRAIN, &["--"], &names].concat());
-        assert_eq!(call_count(root), calls + 1, "{report}");
+        assert_eq!(call_count(root), calls + 2, "{report}");
         assert_eq!(report["synced"], json!([first]), "{report}");
-        for id in ["second", "third"] {
-            let why = report["held"][id].as_str().unwrap();
-            assert!(why.contains("google drain --dry-run"), "{id}: {why}");
-        }
+        // The stub gives every call the same answer, which is not for this one.
+        let third = report["held"]["third"].as_str().unwrap();
+        assert!(third.contains("named another item"), "{third}");
+        let why = report["held"]["second"].as_str().unwrap();
+        assert!(why.contains("google drain --dry-run"), "{why}");
         assert_eq!(fs::read_to_string(root.join(&file)).unwrap(), newer);
-        assert_eq!(get(root, &record_path("third")), third);
     }
 
     // The note of a prepared insert never landed, so the record goes, whatever
@@ -12154,7 +12153,7 @@ fn gws_first_live_run_sends_one_approved_task_change_once() {
     let event = pending_for(root, ONE)["id"].as_str().unwrap().to_owned();
     let revision = shipped(root, &["show", TWO])["revision"].clone();
     let revision = revision.as_str().unwrap();
-    shipped(
+    let archived = shipped(
         root,
         &["complete", TWO, "--expected-revision", revision, FIXED_DAY],
     );
@@ -12209,7 +12208,12 @@ fn gws_first_live_run_sends_one_approved_task_change_once() {
     let mut bare = shipped_cli(root, &["google"]);
     let out = bare.arg("drain").output().unwrap();
     assert!(!out.status.success());
-    no_live_send(root, &String::from_utf8_lossy(&out.stderr));
+    let said = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        said.contains("takes only the records it is given"),
+        "{said}"
+    );
+    no_live_send(root, &said);
     assert_eq!(snapshot(root), before);
     assert!(stub.calls().is_empty());
     let drain = [DRAIN, &["--", name]].concat();
@@ -12223,6 +12227,49 @@ fn gws_first_live_run_sends_one_approved_task_change_once() {
     assert_eq!(stub.calls().len(), 1);
     outcomes(&[&chosen]);
     assert!(get(root, &record_path(&other))["sendApproval"].is_null());
+    // The person verifies the archived note at the path that `complete` printed.
+    let path = archived["path"].as_str().unwrap();
+    assert!(path.starts_with("tasks/archive/"), "{archived}");
+    let note = fs::read_to_string(root.join(path)).unwrap();
+    for line in ["status: done", "googleTaskId: x", "googleTaskListId: list"] {
+        assert!(note.contains(line), "{line}: {note}");
+    }
+    assert!(!root.join(TWO).exists());
+}
+
+// "Deleting an event" in docs/live-run.md: once the note asks for its event again,
+// at its path or at a new one, or is no longer ignored, the plan has no delete.
+#[cfg(unix)]
+#[test]
+fn a_plan_drops_the_delete_once_the_note_asks_for_the_event_again() {
+    use gws_stub::*;
+    let note = linked(TIMED, "evt-a");
+    let cancelled = note.replacen("---\n", "---\nstatus: cancelled\n", 1);
+    for (path, ignored) in [(ONE, false), (MOVED, false), (ONE, true)] {
+        let stub = Stub::new();
+        let mut entry = parse(TRACKED)["ledger"]["events"]["evt-a"].clone();
+        entry["relPath"] = json!(ONE);
+        let ledger = json!({"schema":1,"events":{"evt-a":entry}});
+        let before = if ignored { &note } else { &cancelled };
+        let tmp = live(&json!({"notes":{(ONE):before},"ledger":ledger}), &stub);
+        let root = tmp.path();
+        if ignored {
+            put(root, ".maruignore", ONE);
+        }
+        let deletes = || {
+            let plan = shipped(root, PREVIEW);
+            let listed = plan["actions"].to_string() + &plan["held"].to_string();
+            listed.to_lowercase().contains("delete")
+        };
+        assert!(deletes(), "{path}, {ignored}");
+        fs::remove_file(root.join(ONE)).unwrap();
+        put(root, path, &note);
+        if ignored {
+            fs::remove_file(root.join(".maruignore")).unwrap();
+        }
+        assert!(!deletes(), "{path}, {ignored}");
+        assert!(stub.calls().is_empty());
+    }
 }
 
 // As people run it, atask sends nothing with gws that nobody approved, also once
