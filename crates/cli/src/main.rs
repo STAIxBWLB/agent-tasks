@@ -201,7 +201,7 @@ enum GoogleCommand {
         ///
         /// Or it is a delete whose calendar or list can no longer be reached.
         ///
-        /// Never for the delete of a gone event that the ledger still names.
+        /// For the delete of a gone item only if it cannot be confirmed.
         #[arg(long)]
         not_applied: bool,
     },

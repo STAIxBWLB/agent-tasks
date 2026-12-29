@@ -1,7 +1,10 @@
 //! Plan from a complete synthetic note scan. Only simulation enqueues work.
 use crate::{
     Workspace,
-    outbox::{Claims, GIVE_UP, Holds, Record, Replay, SEND_APPROVAL, Unsettled, settlement_failed},
+    outbox::{
+        Claims, GIVE_UP, Holds, NO_DELETE, Record, Replay, SEND_APPROVAL, Unsettled,
+        settlement_failed,
+    },
     simulation::Simulation,
     storage::atomic,
     text,
@@ -120,7 +123,7 @@ impl Ledger {
         let dest = Self::destination(sim, r)?;
         let linked = backref(&read_replay_note(ws, path)?);
         Ok(linked.or_else(|| {
-            self.other_event(ws, path, Some(dest), None)
+            self.other_event(ws, sim, path, Some(dest), None)
                 .map(str::to_owned)
         }))
     }
@@ -131,29 +134,40 @@ impl Ledger {
     fn other_event(
         &self,
         ws: &Workspace,
+        sim: &Simulation,
         path: &str,
         on: Option<&str>,
         receipt: Option<&str>,
     ) -> Option<&str> {
-        self.events_of(ws, path)
+        self.events_of(ws, sim, path)
             .find(|(event, entry)| {
                 on.is_none_or(|dest| entry["calendarId"] == dest) && Some(*event) != receipt
             })
             .map(|(event, _)| event)
     }
 
-    // Two spellings can name one file, such as another case on a
-    // case-insensitive volume. If in doubt, they do.
-    fn events_of(&self, ws: &Workspace, path: &str) -> impl Iterator<Item = (&str, &Value)> {
-        let entries = self.0["events"].as_object().unwrap().iter();
-        entries
-            .filter(move |(_, entry)| ws.may_be_one(entry["relPath"].as_str().unwrap(), path))
+    // With the real client another spelling of the same file counts too. The
+    // fixture compares the paths as they are written.
+    // ponytail: nobody can ask the volume about a file that is gone, so those
+    // paths are compared as written. Issue #59 decides on more.
+    fn events_of(
+        &self,
+        ws: &Workspace,
+        sim: &Simulation,
+        path: &str,
+    ) -> impl Iterator<Item = (&str, &Value)> {
+        let file = sim.live().then(|| ws.identity(path));
+        (self.0["events"].as_object().unwrap().iter())
+            .filter(move |(_, entry)| {
+                let own = entry["relPath"].as_str().unwrap();
+                own == path || file.as_ref().is_some_and(|file| ws.identity(own) == *file)
+            })
             .map(|(event, entry)| (event.as_str(), entry))
     }
 
     /// The same for the ledger on disk, before a preview asks for a change of
     /// the link: it has settled the waiting receipts only in memory.
-    fn check_saved_link(ws: &Workspace, path: &str, id: &str) -> Result<()> {
+    fn check_saved_link(ws: &Workspace, sim: &Simulation, path: &str, id: &str) -> Result<()> {
         if !ws.preview {
             return Ok(());
         }
@@ -164,7 +178,7 @@ impl Ledger {
                 ws.on_disk.ledger.get_or_init(|| saved)
             }
         };
-        if let Some(event) = saved.other_event(ws, path, None, Some(id)) {
+        if let Some(event) = saved.other_event(ws, sim, path, None, Some(id)) {
             bail!(
                 "the ledger still has event {event:?} for calendar note {path:?}, and only a receipt that is not settled yet takes it out. Leave the link of the note and the ledger as they are. Settle that receipt first, as google drain --dry-run shows, then run this preview again"
             );
@@ -178,54 +192,39 @@ impl Ledger {
     fn check_only_event(
         &self,
         ws: &Workspace,
+        sim: &Simulation,
         path: &str,
         on: Option<&str>,
         receipt: Option<&str>,
     ) -> Result<()> {
-        if self.other_event(ws, path, on, receipt).is_none() {
+        if self.other_event(ws, sim, path, on, receipt).is_none() {
             return Ok(());
         }
-        let events: Vec<_> = (self.events_of(ws, path))
+        let events: Vec<_> = (self.events_of(ws, sim, path))
             .map(|(event, entry)| format!("{event:?} on calendar {}", entry["calendarId"]))
             .collect();
         let own = receipt.map_or(String::new(), |id| {
             format!(". This record is for event {id:?}")
         });
         bail!(
-            "calendar note {path:?} already has a ledger event: {}{own}. Leave the link of the note and the ledger as they are, keep any record of this note held and publish no calendar plan that deletes one of these events, until the person has decided which event belongs to the note",
+            "calendar note {path:?} already has a ledger event: {}{own}. Leave the link of the note and the ledger as they are and keep any record of this note held, until the person has decided which event belongs to the note",
             events.join(" and ")
         );
     }
 
-    // A plan or a view is made while receipts wait. An event that one of them
-    // takes out is still in the ledger on disk, and shares its note until then.
-    fn check_saved_events(&self, ws: &Workspace, id: &str, links: &[&str]) -> Result<()> {
-        let own = self.0["events"][id]["relPath"].as_str();
-        (own.into_iter().chain(links.iter().copied()))
-            .try_for_each(|path| Self::check_saved_link(ws, path, id))
-    }
-
     // A note that moved takes its event along. The other events of the old path
-    // would stay there alone, and the next plan would delete them.
-    fn check_move(&self, ws: &Workspace, id: &str, to: &str) -> Result<()> {
+    // would stay there alone.
+    fn check_move(&self, ws: &Workspace, sim: &Simulation, id: &str, to: &str) -> Result<()> {
         let Some(from) = self.0["events"][id]["relPath"].as_str() else {
             return Ok(());
         };
         if ws.identity(from) == ws.identity(to) {
             return Ok(());
         }
-        self.check_only_event(ws, from, None, Some(id))
+        self.check_only_event(ws, sim, from, None, Some(id))
             .map_err(|error| {
                 anyhow::anyhow!("the note of event {id:?} is at {to:?} now. {error:#}")
             })
-    }
-
-    // While the ledger gives a note to two events, a live call deletes neither,
-    // whatever the notes link to.
-    fn check_deletes(&self, ws: &Workspace, id: &str, links: &[&str]) -> Result<()> {
-        let own = self.0["events"][id]["relPath"].as_str();
-        (own.into_iter().chain(links.iter().copied()))
-            .try_for_each(|path| self.check_only_event(ws, path, None, Some(id)))
     }
 
     fn destination<'a>(sim: &'a Simulation, r: &Value) -> Result<&'a str> {
@@ -263,7 +262,7 @@ impl Ledger {
         let dest = Self::destination(sim, r)?;
         let id = r["googleTaskId"].as_str().unwrap();
         let owner = live_owner(ws, sim, id, dest, false)?;
-        self.check_only_event(ws, &owner, Some(dest), Some(id))?;
+        self.check_only_event(ws, sim, &owner, Some(dest), Some(id))?;
         ws.ensure_unclaimed(&read_replay_note(ws, &owner)?)?;
         Ok(owner)
     }
@@ -309,7 +308,7 @@ impl Ledger {
             }
             if id.is_empty() {
                 let path = r["taskPath"].as_str().unwrap();
-                return self.check_only_event(ws, path, Some(dest), receipt);
+                return self.check_only_event(ws, sim, path, Some(dest), receipt);
             }
         }
         let entry = &self.0["events"][id];
@@ -328,10 +327,6 @@ impl Ledger {
                 "Inspect calendar sync --dry-run".into()
             }
         );
-        if sim.live() && receipt.is_none() && r["op"] == "calendarDelete" {
-            self.check_deletes(ws, id, &[])?;
-            self.check_saved_events(ws, id, &[])?;
-        }
         ensure!(
             entry["relPath"] == r["taskPath"],
             "calendar ledger path changed. Reconcile the note before replay"
@@ -350,14 +345,7 @@ impl Ledger {
         if r["op"] == "calendarDelete" {
             require_parent(ws, path)?;
             let id = r["googleTaskId"].as_str().unwrap();
-            // Sending clears the link of an inactive note, and the texts ask to
-            // take it out of a live one. Neither may happen here.
-            let sending = receipt.is_none();
-            let keeps = |path: &str| match sending && sim.live() {
-                true => self.check_only_event(ws, path, None, Some(id)),
-                false => Ok(()),
-            };
-            return delete_targets(ws, sim, id, sending, links, keeps);
+            return delete_targets(ws, sim, id, links);
         }
         let (_, dest) = sim.destination(None)?;
         if let Some(id) = receipt {
@@ -376,10 +364,10 @@ impl Ledger {
                         && (entry["relPath"] == path || entry["relPath"] == target)),
                 "receipt event {id} has a conflicting ledger owner. Reconcile its destination and note path before replay"
             );
-            self.check_only_event(ws, &target, Some(dest), Some(id))?;
+            self.check_only_event(ws, sim, &target, Some(dest), Some(id))?;
             if target != path {
                 if sim.live() {
-                    self.check_move(ws, id, &target)?;
+                    self.check_move(ws, sim, id, &target)?;
                 }
                 return Ok(vec![target]);
             }
@@ -399,7 +387,9 @@ impl Ledger {
                 "prepared event has no live timed note at {path:?}. Reconcile the note before replay"
             );
         }
-        if !expected.is_empty() {
+        // The result of a live insert is checked against every note, so a note
+        // that cannot be read holds the insert before its call.
+        if !expected.is_empty() || sim.live() {
             // Checked before any send, while a duplicate link is still harmless.
             // Creating a link needs every note readable. An update of an
             // existing link does not.
@@ -421,7 +411,7 @@ impl Ledger {
         );
         // The queued times are stale. A verified receipt still settles locally.
         if receipt.is_none() && !cancelled(&doc) && all_day(&doc, path)? {
-            anyhow::bail!(all_day_hold(original, path, sim.live(), true, false, None));
+            anyhow::bail!(all_day_hold(original, path, sim.live(), true, None));
         }
         // An upsert may fill missing links only on its original note.
         Ok(vec![path.to_owned()])
@@ -574,16 +564,9 @@ macro_rules! then_send {
 }
 const MOVED_LIVE: &str = then_send!("Reconcile the moved or duplicate note with the queued path");
 
-// `queued`: a change of the event waits for a call. `unlink`: one is its delete,
-// which needs the link gone. `wait`: the step of a record that comes first.
-fn all_day_hold(
-    id: &str,
-    path: &str,
-    live: bool,
-    queued: bool,
-    unlink: bool,
-    wait: Option<&str>,
-) -> String {
+// `queued`: a change of the event waits for a call. `wait`: the step of a record
+// that comes first.
+fn all_day_hold(id: &str, path: &str, live: bool, queued: bool, wait: Option<&str>) -> String {
     let what = if id.is_empty() {
         "an event is queued".to_owned()
     } else {
@@ -591,12 +574,9 @@ fn all_day_hold(
     };
     let next = match (live, queued) {
         _ if wait.is_some() => wait.unwrap_or_default(),
-        (true, true) if unlink => then_send!(
-            "Restore a time in calendarStart, or for the queued delete take the calendar link out of the note"
-        ),
         (true, true) => then_send!("Restore a time in calendarStart"),
         (true, false) => {
-            "Restore a time in calendarStart. To delete the event instead, set status: cancelled and keep the note at this path. Then publish that delete from a reviewed plan as docs/live-run.md describes"
+            "Restore a time in calendarStart. atask deletes no event with provider: gws yet: read \"Deleting an event\" in docs/live-run.md"
         }
         (false, _) if id.is_empty() => "Restore a time in calendarStart",
         (false, _) => {
@@ -859,21 +839,14 @@ fn delete_targets(
     ws: &Workspace,
     sim: &Simulation,
     id: &str,
-    sending: bool,
     links: Option<&Links>,
-    keeps: impl Fn(&str) -> Result<()>,
 ) -> Result<Vec<String>> {
     let (_, dest) = sim.destination(None)?;
-    let next = match (sending, sim.live()) {
-        (true, true) => {
-            then_send!(
-                "If the event should still be deleted, take its calendar link out of that note"
-            )
-        }
-        (false, true) => {
-            "If the event is gone, remove that link (calendarEventId or calendar_event_id) from the note first"
-        }
-        _ => UNLINK,
+    // With the real client only a delete whose event is gone gets here.
+    let next = if sim.live() {
+        "If the event is gone, remove that link (calendarEventId or calendar_event_id) from the note first"
+    } else {
+        UNLINK
     };
     let mut targets = Vec::new();
     let paths = match links {
@@ -887,13 +860,7 @@ fn delete_targets(
         {
             continue;
         }
-        keeps(&path)?;
-        if let Err(error) = check_inactive(&doc, &path, sim, id, next) {
-            if sending && sim.live() {
-                Ledger::check_saved_link(ws, &path, id)?;
-            }
-            return Err(error);
-        }
+        check_inactive(&doc, &path, sim, id, next)?;
         ws.ensure_unclaimed(&doc)?;
         targets.push(path);
     }
@@ -1151,11 +1118,19 @@ fn plan_sync(
             replays.push(*record);
         }
     }
+    // The fixture compares the paths as they are written.
+    let file = |path: &str| {
+        if sim.live() {
+            ws.identity(path)
+        } else {
+            path.into()
+        }
+    };
     let queued_for: Vec<_> = (pending.iter())
-        .map(|r| r.data["taskPath"].as_str().map(|path| ws.identity(path)))
+        .map(|r| r.data["taskPath"].as_str().map(file))
         .collect();
     let busy = |path: &str, id: Option<&str>, superseded: &BTreeSet<String>| {
-        let note = Some(ws.identity(path));
+        let note = Some(file(path));
         id.is_some_and(|id| receipt_ids.contains(id))
             || pending.iter().zip(&queued_for).any(|(r, queued_for)| {
                 !superseded.contains(r.id())
@@ -1240,11 +1215,10 @@ fn plan_sync(
         };
         // One for a linking note counts whatever its calendar is, and however
         // it spells the path.
-        let linking: Vec<_> = paths.iter().map(|path| view.identity(path)).collect();
+        let linking: Vec<_> = paths.iter().map(|path| file(path)).collect();
         let concerns = |r: &Record| {
             names(r)
-                || (r.data["taskPath"].as_str())
-                    .is_some_and(|path| linking.contains(&view.identity(path)))
+                || (r.data["taskPath"].as_str()).is_some_and(|path| linking.contains(&file(path)))
         };
         // A receipt needs no call, so its record does not count as waiting.
         let queued = (pending.iter()).any(|r| !sim.has_receipt(r.id()) && concerns(r));
@@ -1255,14 +1229,16 @@ fn plan_sync(
                 r.data["op"] == "calendarDelete" && r.data["calendarId"].is_string() && names(r)
             })
         };
-        let unlink = deletes().next().is_some();
-        // atask never sends one whose event the ledger does not have.
+        // atask never sends a delete, or a change whose event the ledger does
+        // not have.
         let unsent = |r: &Record| {
-            sim.live() && !sim.has_receipt(r.id()) && after.check_tracked(sim, &r.data).is_err()
+            sim.live()
+                && !sim.has_receipt(r.id())
+                && (r.data["op"] == "calendarDelete" || after.check_tracked(sim, &r.data).is_err())
         };
         let delete = deletes().find(|r| {
             r.awaits_confirmation(sim)
-                || sim.live() && (r.nothing_to_delete() || sim.has_receipt(r.id()) || unsent(r))
+                || sim.live() && (r.nothing_to_delete() || sim.has_receipt(r.id()))
         });
         // No step for the event may edit or send around one of a web action.
         let web = (pending.iter()).find(|r| r.web_action() && concerns(r));
@@ -1296,20 +1272,23 @@ fn plan_sync(
             )),
             _ => wait,
         };
-        // The steps below change the link or lead to a delete of the event.
+        // The steps below change the link.
         if sim.live() && wait.is_none() {
             let checked = paths.iter().try_for_each(|path| {
-                if after.other_event(&view, path, None, Some(id)).is_some() {
-                    after.check_only_event(&view, path, None, None)?;
+                if after
+                    .other_event(&view, sim, path, None, Some(id))
+                    .is_some()
+                {
+                    after.check_only_event(&view, sim, path, None, None)?;
                 }
-                Ledger::check_saved_link(&view, path, id)
+                Ledger::check_saved_link(&view, sim, path, id)
             });
             if let Err(error) = checked {
                 return format!("{error:#}");
             }
         }
         if paths.len() == 1 {
-            return all_day_hold(id, path, sim.live(), queued, unlink, wait.as_deref());
+            return all_day_hold(id, path, sim.live(), queued, wait.as_deref());
         }
         let next = match &wait {
             Some(wait) => wait,
@@ -1339,13 +1318,6 @@ fn plan_sync(
                 && let Some(id) = id
                 && let Err(error) = check_inactive(&doc, &path, sim, &id, UNLINK)
             {
-                let error = match sim.live() {
-                    true => (after.check_only_event(&view, &path, None, Some(&id)))
-                        .and_then(|()| Ledger::check_saved_link(&view, &path, &id)),
-                    false => Ok(()),
-                }
-                .err()
-                .unwrap_or(error);
                 if ledger.0["events"][&id]["calendarId"] == destination
                     && must_hold(&id, all_day(&doc, &path).unwrap_or(false), true)
                 {
@@ -1445,13 +1417,15 @@ fn plan_sync(
         } else if let Some(id) = &id {
             live.insert(id.clone());
             if sim.live()
-                && let Err(error) = after.check_move(&view, id, &path).and_then(|()| {
-                    let saved = ledger.0["events"][id]["relPath"].as_str();
-                    match saved.is_some_and(|from| view.identity(from) != view.identity(&path)) {
-                        true => ledger.check_saved_events(&view, id, &[]),
-                        false => Ok(()),
-                    }
-                })
+                && let Err(error) =
+                    after
+                        .check_move(&view, sim, id, &path)
+                        .and_then(|()| match ledger.0["events"][id]["relPath"].as_str() {
+                            Some(from) if view.identity(from) != view.identity(&path) => {
+                                Ledger::check_saved_link(&view, sim, from, id)
+                            }
+                            _ => Ok(()),
+                        })
             {
                 (holds.reasons).insert(format!("calendarEvent:{id}"), format!("{error:#}"));
                 continue;
@@ -1498,9 +1472,8 @@ fn plan_sync(
         }
     }
     // Nothing settles a note with two events yet, so a live plan gives no note a
-    // second one: the new event does not get the note, and the old one is not
-    // deleted. Holding one can leave another without a free path, so look again.
-    let mut shared = BTreeMap::new();
+    // second one: the new event does not get the note. Holding one can leave
+    // another without a free path, so look again.
     while sim.live() {
         let mut planned = after.clone();
         let mut taken = Vec::new();
@@ -1516,7 +1489,7 @@ fn plan_sync(
             *entry = json!({"relPath": path, "calendarId": destination});
         }
         let second = taken.into_iter().find_map(|(id, path)| {
-            let other = planned.other_event(&view, &path, Some(destination), Some(&id))?;
+            let other = planned.other_event(&view, sim, &path, Some(destination), Some(&id))?;
             let other = other.to_owned();
             Some((id, path, other))
         });
@@ -1530,8 +1503,7 @@ fn plan_sync(
         let listed = moved.len();
         moved.retain(|(event, _)| *event != id);
         unchanged -= listed - moved.len();
-        (holds.reasons).insert(format!("calendarEvent:{id}"), reason.clone());
-        shared.insert(other, reason);
+        (holds.reasons).insert(format!("calendarEvent:{id}"), reason);
     }
     let entries: BTreeMap<_, _> = ledger.0["events"].as_object().unwrap().iter().collect();
     for (id, e) in entries {
@@ -1556,27 +1528,18 @@ fn plan_sync(
         if busy(path, Some(id), &superseded) {
             continue;
         }
+        // Publishing it would queue a delete that the drain holds.
+        if sim.live() {
+            holds.reasons.insert(
+                format!("calendarDelete:{id}"),
+                format!("event {id:?} of calendar note {path:?} is not deleted. {NO_DELETE}"),
+            );
+            continue;
+        }
         if let Some(reason) = ignored_links.get(id).or(unreadable.as_ref()) {
             holds
                 .reasons
                 .insert(format!("calendarDelete:{id}"), reason.clone());
-            continue;
-        }
-        // Publishing it would queue a delete that the drain holds for this.
-        let linking: Vec<_> = (links.get(id).into_iter().flatten())
-            .filter(|path| !elsewhere.contains(*path))
-            .map(String::as_str)
-            .collect();
-        let checked = match (sim.live(), shared.remove(id)) {
-            (true, Some(reason)) => Err(anyhow::anyhow!(reason)),
-            (true, None) => (after.check_deletes(&view, id, &linking))
-                .and_then(|()| ledger.check_saved_events(&view, id, &linking)),
-            (false, _) => Ok(()),
-        };
-        if let Err(error) = checked {
-            holds
-                .reasons
-                .insert(format!("calendarDelete:{id}"), format!("{error:#}"));
             continue;
         }
         require_parent(ws, e["relPath"].as_str().unwrap())?;
@@ -1602,7 +1565,8 @@ fn plan_sync(
     }
     actions.retain(|a| {
         if a.action == "insert"
-            && let Err(error) = ledger.check_only_event(ws, &a.rel_path, Some(destination), None)
+            && let Err(error) =
+                ledger.check_only_event(ws, sim, &a.rel_path, Some(destination), None)
         {
             holds
                 .reasons

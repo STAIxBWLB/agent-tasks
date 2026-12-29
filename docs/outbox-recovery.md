@@ -26,6 +26,8 @@ against the original record, including its path, before considering a move.
     With `provider: gws` the last one is an unknown outcome instead.
     A manually released calendar delete keeps its earlier outcome warning
     and cannot be superseded. Unrecognized errors cannot authorize a send.
+    With `provider: gws` no `calendarDelete` is sent, whatever its state
+    ("Deleting an event" in [live-run.md](live-run.md)).
 - `Receipt` is absent (-), verified (yes), or present with a mismatched intent or result (bad).
   A verified insert may have the original empty-ID intent if the result matches
   the saved ID. A web action ID, an event in the fixture map and a matching title

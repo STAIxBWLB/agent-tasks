@@ -79,6 +79,9 @@ const SHOW_NEXT: &str = "Then run google drain --dry-run again, which shows the 
 pub(crate) const GIVE_UP: &str =
     "To give this change up instead, follow \"Ending a record\" in docs/live-run.md";
 
+/// Said wherever a delete of an event is held with the real client.
+pub(crate) const NO_DELETE: &str = "atask deletes no event with provider: gws yet, and no approval changes that (issue #59). Read \"Deleting an event\" in docs/live-run.md";
+
 /// Said with every hold of a web record. It must not call the app safe: the app
 /// also sends what atask cannot see (issue #50).
 const WEB_RISK: &str = "Opening the app can send more than atask shows, so read \"Records of web actions\" in docs/outbox-recovery.md first";
@@ -415,8 +418,13 @@ impl Record {
         }
         let (confirm, note) = self.confirm_command();
         let unknown = self.id_unchecked();
+        let otherwise = if self.data["op"] == "calendarDelete" {
+            "Otherwise keep the record held, or give it up as \"Ending a record\" there says"
+        } else {
+            "Otherwise keep the record held and follow step 5 there"
+        };
         format!(
-            "{first} steps 1 to 4 {STEPS} and check the original note. If the effect was applied, set REMOTE_ID to the ID of the item it changed and run `{confirm}`, {SETTLE_AFTER} {id}{unknown}. Otherwise keep the record held and follow step 5 there{note}"
+            "{first} steps 1 to 4 {STEPS} and check the original note. If the effect was applied, set REMOTE_ID to the ID of the item it changed and run `{confirm}`, {SETTLE_AFTER} {id}{unknown}. {otherwise}{note}"
         )
     }
 
@@ -492,7 +500,9 @@ impl Record {
             .as_str()
             .and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok())
             .map(|t| Utc::now().signed_duration_since(t));
-        if approval.is_null() {
+        if self.data["op"] == "calendarDelete" {
+            Err("atask sends no delete of an event")
+        } else if approval.is_null() {
             Err("It has none")
         } else if approval["intent"] != crate::simulation::intent(&self.data) {
             Err("The record is no longer the one that was approved")
@@ -519,6 +529,18 @@ impl Record {
     ) -> Result<T> {
         if !sim.live() {
             return checked;
+        }
+        // Whatever the note and the ledger say. A delete that is confirmed or has
+        // a receipt needs no call and does not get here.
+        if self.data["op"] == "calendarDelete" {
+            let said = self
+                .provider_refusal(ws, sim)
+                .map(|said| format!("{said}. "));
+            bail!(
+                "{}record {} was not sent. {NO_DELETE}. {GIVE_UP}",
+                said.unwrap_or_default(),
+                self.id()
+            );
         }
         let Err(why) = self.approval() else {
             let replay = checked?;
@@ -1839,11 +1861,12 @@ impl Workspace {
         if result.is_some() && update && data[NOTE_LINKED] == true {
             return Ok(None);
         }
-        // Preflight both receipt settlement and direct updates. A fresh insert
-        // acquires its ID only after the call and has no prior link to check.
-        // Another note can get the task of a live update while the call runs.
+        // Preflight both receipt settlement and direct updates. Another note can
+        // get the task while a live call runs, also the one an insert made, so
+        // there the check is repeated right before the ID is written. A note that
+        // cannot be read holds a live insert before its call.
         let current_list = text(&doc, "googleTaskListId");
-        if (!bind || update) && current.is_none() && !expected.is_empty() {
+        if current.is_none() && (sim.live() || !bind && !expected.is_empty()) {
             self.check_other_task_links(
                 path,
                 expected,
@@ -2894,6 +2917,14 @@ impl Workspace {
                 if let Some(remote_id) = result {
                     let settled = if record.calendar() {
                         sim.destination(None).and_then(|(_, dest)| {
+                            // Another note can get the event while the call runs.
+                            let made = sim.live() && record.data["googleTaskId"] == "";
+                            let targets = if made && !receipts {
+                                let id = Some(remote_id.as_str());
+                                ledger.validate_note(self, &sim, &record.data, id, None)?
+                            } else {
+                                targets
+                            };
                             ledger.settle(self, &record.data, &remote_id, dest, &targets)
                         })
                     } else if record.data["op"] == "upsert" {
