@@ -145,18 +145,22 @@ impl Ledger {
         if self.other_event(path, dest, receipt).is_none() {
             return Ok(());
         }
-        let entries = self.0["events"].as_object().unwrap().iter();
-        let events: Vec<_> = entries
-            .filter(|(_, entry)| entry["relPath"] == path)
-            .map(|(event, entry)| format!("{event:?} on calendar {}", entry["calendarId"]))
-            .collect();
         let own = receipt.map_or(String::new(), |id| {
             format!(". This record is for event {id:?}")
         });
         bail!(
             "calendar note {path:?} already has a ledger event: {}{own}. Leave the link of the note and the ledger as they are, keep any record of this note held and publish no calendar plan that deletes one of these events, until the person has decided which event belongs to the note",
-            events.join(" and ")
+            self.events_at(path)
         );
+    }
+
+    fn events_at(&self, path: &str) -> String {
+        let entries = self.0["events"].as_object().unwrap().iter();
+        let events: Vec<_> = entries
+            .filter(|(_, entry)| entry["relPath"] == path)
+            .map(|(event, entry)| format!("{event:?} on calendar {}", entry["calendarId"]))
+            .collect();
+        events.join(" and ")
     }
 
     fn destination<'a>(sim: &'a Simulation, r: &Value) -> Result<&'a str> {
@@ -178,13 +182,32 @@ impl Ledger {
     /// Refuses an event without a ledger entry whose note has another event. The
     /// event of an earlier destination can be the right one, so all count.
     pub fn check_unbound(&self, ws: &Workspace, sim: &Simulation, r: &Value) -> Result<()> {
+        let path = Self::unbound_path(ws, sim, r)?;
+        self.check_insert_path(&path, None, r["googleTaskId"].as_str())
+    }
+
+    fn unbound_path(ws: &Workspace, sim: &Simulation, r: &Value) -> Result<String> {
         let dest = Self::destination(sim, r)?;
         let id = r["googleTaskId"].as_str().unwrap();
         let owner = live_owner(ws, sim, id, dest, false);
-        let path = owner
-            .as_deref()
-            .unwrap_or_else(|_| r["taskPath"].as_str().unwrap());
-        self.check_insert_path(path, None, Some(id))
+        Ok(owner.unwrap_or_else(|_| r["taskPath"].as_str().unwrap().to_owned()))
+    }
+
+    /// Refuses the same with the ledger on disk, for a view whose own ledger
+    /// has passed. It takes the records before this one as settled, so an event
+    /// can be gone from the note there that the person still finds in the file.
+    pub fn check_unbound_on_disk(ws: &Workspace, sim: &Simulation, r: &Value) -> Result<()> {
+        let ws = ws.replay(false);
+        let ledger = Self::load(&ws)?;
+        let path = Self::unbound_path(&ws, sim, r)?;
+        ensure!(
+            ledger
+                .other_event(&path, None, r["googleTaskId"].as_str())
+                .is_none(),
+            "calendar note {path:?} still has a ledger event: {}. This view counts it as gone from the note, because it takes the record that does this as settled. Have that record settled first, and until then leave the link of the note as it is",
+            ledger.events_at(&path)
+        );
+        Ok(())
     }
 
     // Resolve without writing. Only drain can adopt a pending event.
@@ -1143,19 +1166,23 @@ fn plan_sync(
         |id: &str, all_day: bool, tracked: bool| links[id].len() > 1 || (all_day && tracked);
     let hold_reason = |id: &str, path: &str| {
         let paths = &links[id];
+        // The same ID on another calendar is another event. A record that names
+        // no calendar may be for this one.
+        let names = |r: &Record| {
+            r.data["googleTaskId"] == id
+                && (r.data["calendarId"].as_str())
+                    .is_none_or(|c| sim.same_calendar(Some(destination), c))
+        };
+        // One for a linking note counts whatever its calendar is.
+        let concerns =
+            |r: &Record| names(r) || paths.iter().any(|path| r.data["taskPath"] == *path);
         // A receipt needs no call, so its record does not count as waiting.
-        let queued = pending.iter().any(|r| {
-            !sim.has_receipt(r.id())
-                && (r.data["googleTaskId"] == id || paths.iter().any(|p| r.data["taskPath"] == *p))
-        });
+        let queued = (pending.iter()).any(|r| !sim.has_receipt(r.id()) && concerns(r));
         // A delete that is confirmed, or only needs to be, wants the link gone.
-        // Only its own hold knows the step.
+        // Only its own hold knows the step. Without a calendar it is held for that.
         let deletes = || {
-            pending.iter().filter(|r| {
-                r.data["op"] == "calendarDelete"
-                    && r.data["googleTaskId"] == id
-                    && (r.data["calendarId"].as_str())
-                        .is_some_and(|c| sim.same_calendar(Some(destination), c))
+            (pending.iter()).filter(|r| {
+                r.data["op"] == "calendarDelete" && r.data["calendarId"].is_string() && names(r)
             })
         };
         let unlink = deletes().next().is_some();
@@ -1164,10 +1191,7 @@ fn plan_sync(
                 || sim.live() && (r.nothing_to_delete() || sim.has_receipt(r.id()))
         });
         // No step for the event may edit or send around one of a web action.
-        let web = pending.iter().find(|r| {
-            r.web_action()
-                && (r.data["googleTaskId"] == id || paths.iter().any(|p| r.data["taskPath"] == *p))
-        });
+        let web = (pending.iter()).find(|r| r.web_action() && concerns(r));
         let wait = match (web, delete) {
             (Some(r), _) => Some(format!(
                 "A change of it waits as record {} of a web action. Leave the link and the time as they are, and see the reason held for that record",

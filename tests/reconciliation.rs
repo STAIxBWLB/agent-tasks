@@ -8723,8 +8723,13 @@ mod gws_recovery {
         let record = get(root, &record_path(id));
         assert_eq!(record["status"], "synced");
         assert!(record["sendApproval"].is_null(), "{record}");
-        let again = shipped_cli(root, &drain).output().unwrap();
-        assert!(!String::from_utf8_lossy(&again.stdout).contains("\"synced\":[\""));
+        // An insert has another name once its item is known, which stops the drain.
+        if name_of(root, id) == name {
+            let nothing = json!({"synced":[],"discarded":[],"failed":[],"held":{}});
+            assert_eq!(shipped(root, &drain), nothing);
+        } else {
+            shipped_refused(root, &drain, "changed since its name was shown");
+        }
         assert_eq!(call_count(root), calls + 1);
     }
     // Held in the view and the drain, for the same reason, without a change.
@@ -9073,6 +9078,52 @@ mod gws_recovery {
         let y = approved(root, "y-call", &[]);
         sends_once(root, "x-call", &x);
         sends_once(root, "y-call", &y);
+    }
+
+    // A view settles a delete first and then has no other event for the note. On
+    // disk the note still has it, so no step may link another one yet.
+    #[test]
+    fn an_unbound_event_waits_for_the_delete_of_the_other_one() {
+        let stub = Stub::new();
+        let tmp = live(&json!({"notes":{(ONE):TIMED}}), &stub);
+        let root = tmp.path();
+        let mut unbound = insert_record(true, "a", ONE);
+        unbound["googleTaskId"] = json!("evt-a");
+        save(root, &record_path("a"), &unbound);
+        let mut delete = insert_record(true, "b", ONE);
+        delete["op"] = json!("calendarDelete");
+        delete["googleTaskId"] = json!("evt-b");
+        let entry = json!({"calendarId":DEFAULT,"relPath":ONE,"payload":delete["calendar"]});
+        save(root, LEDGER, &json!({"schema":1,"events":{"evt-b":entry}}));
+        save(root, &record_path("b"), &delete);
+        let b = name_of(root, "b");
+        let intent = b.split_once('=').unwrap().1;
+        save(
+            root,
+            RECEIPTS,
+            &json!({"schema":"atask.gws-receipts.v1","receipts":{"b":{"intent":intent,"result":"evt-b"}}}),
+        );
+        let a = name_of(root, "a");
+        for args in [
+            VIEW.to_vec(),
+            PREVIEW.to_vec(),
+            [VIEW, &["--", &a]].concat(),
+        ] {
+            let reason = held_reason(&shipped(root, &args), "a").unwrap();
+            let event = format!("\"evt-b\" on calendar \"{DEFAULT}\"");
+            assert!(reason.contains(&event), "{args:?}: {reason}");
+            assert!(!reason.contains("then link it"), "{args:?}: {reason}");
+            assert!(!reason.contains(APPROVE), "{args:?}: {reason}");
+        }
+
+        shipped(root, &["google", "drain", "--settle-only", "--", &b]);
+        for args in [VIEW, PREVIEW] {
+            let reason = held_reason(&shipped(root, args), "a").unwrap();
+            assert!(reason.contains("then link it"), "{args:?}: {reason}");
+        }
+        put(root, ONE, &linked_to("evt-a"));
+        let name = approved(root, "a", &[]);
+        sends_once(root, "a", &name);
     }
 
     // The note that keeps the approval away is the step to name.
@@ -10708,6 +10759,48 @@ fn the_hold_of_an_event_leaves_its_web_record_alone() {
                 "google ",
             ] {
                 assert!(!why.contains(step), "{at}: {why}");
+            }
+        }
+    }
+    assert!(stub.calls().is_empty());
+}
+
+// A record for the same ID on another calendar is no change of this event. One
+// for its note still is something to look at first.
+#[cfg(unix)]
+#[test]
+fn the_hold_of_an_event_ignores_its_id_on_another_calendar() {
+    use gws_stub::*;
+    const FAR: &str = "other@calendar.example.invalid";
+    let stub = Stub::new();
+    let all_day = linked(TIMED, "evt-a").replace("'2026-07-21T10:00:00Z'", "'2026-07-21'");
+    for op in ["calendarDelete", "calendarUpsert"] {
+        for from_web in [false, true] {
+            for (dest, path, counts) in [(FAR, TWO, false), (FAR, ONE, true), (DEFAULT, TWO, true)]
+            {
+                let at = format!("{op}, {from_web}, {dest}, {path}");
+                let mut record = insert_record(true, "a", path);
+                if from_web {
+                    record = web(record);
+                }
+                record["op"] = json!(op);
+                record["googleTaskId"] = json!("evt-a");
+                record["calendarId"] = json!(dest);
+                let entry =
+                    json!({"calendarId":DEFAULT,"relPath":ONE,"payload":record["calendar"]});
+                let tmp = live(
+                    &json!({"notes":{(ONE):all_day,(TWO):"---\ntitle: Two\n---\n"},
+                        "ledger":{"schema":1,"events":{"evt-a":entry}}}),
+                    &stub,
+                );
+                let root = tmp.path();
+                save(root, &record_path("a"), &record);
+                let held = &ok(root, PREVIEW)["held"];
+                let why = held["calendarEvent:evt-a"].as_str().unwrap();
+                let free = "To delete the event instead, set status: cancelled";
+                assert_eq!(!why.contains(free), counts, "{at}: {why}");
+                let named = why.contains("record a of a web action");
+                assert_eq!(named, counts && from_web, "{at}: {why}");
             }
         }
     }

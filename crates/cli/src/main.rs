@@ -135,7 +135,7 @@ enum CalendarCommand {
 enum GoogleCommand {
     /// List outbox records and their states.
     Status,
-    /// Settle receipts, then send due records (gws: only approved ones).
+    /// Settle receipts, send due records (gws: approved ones, due or not).
     Drain {
         /// Drain only these names from --dry-run (gws needs them).
         #[arg(value_name = "ID=INTENT")]

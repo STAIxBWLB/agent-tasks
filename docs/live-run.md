@@ -241,7 +241,10 @@ atask --workspace "$WS" google approve --intent "$INTENT" -- "$ID"
    The command makes no call and prints the `name` of the record. It is refused, and changes nothing, if the record changed since, or if a drain would not send it. The approval counts for one hour and one call. It is also your decision not to wait: the drain sends the record even if its `nextRetryAt` is still to come.
 7. Run the view with that name: `google drain --dry-run -- NAME`. Go on only if the record is a `send` without a `reason`.
 8. **Approval: live write.** The person approves the exact command with this name and the account. Run it once, in the shell and folder of step 3: `google drain -- NAME`.
-9. Check that the drain lists the record under `synced` and compare the item in Google with the queued values. If it is not `synced`, do not repeat the drain: the call has used up the approval. Go by its new `lastError` in the table above, and begin again at step 1 if it is to be sent again.
+9. Check that the drain lists the record under `synced` and compare the item in Google with the queued values. If it is not `synced`, do not repeat the drain yet. Read the reason under `held` and run `google drain --dry-run`, which makes no call. Go by the first of these that is true:
+   - The view shows the record as `settle`, or its reason says that it has a receipt: the call was made and only the settlement is left. Repair what the reason names, then have it settled as under "Confirm" above. Its `lastError` can still say that the outcome is unknown, but the receipt counts.
+   - The record file still has a `sendApproval`: no call was made. Clear up what the reason names, then go on with step 7 while the approval counts, or with step 1 after its hour.
+   - Otherwise the approval is used up, and the call may have been made. Go by the new `lastError` in the table above, and begin again at step 1 if the record is to be sent again.
 
 If you stop between step 6 and step 8, nothing has to be undone: the approval ends with its hour, and the record is held again.
 

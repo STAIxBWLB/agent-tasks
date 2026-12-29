@@ -4,6 +4,7 @@ use std::{
     fs::{self, File},
     io::{ErrorKind, Write},
     path::{Component, Path, PathBuf},
+    sync::Arc,
 };
 use tempfile::NamedTempFile;
 
@@ -21,6 +22,8 @@ pub struct Workspace {
     /// The links of every note on disk, if a preview has read them all. Only
     /// the nested checks use it: the preview may have projected other links.
     pub(crate) links: Option<crate::calendar::Links>,
+    /// For the nested checks too. They fill it, and one view shares it.
+    pub(crate) on_disk: Arc<crate::outbox::OnDisk>,
 }
 
 impl Workspace {
@@ -52,6 +55,7 @@ impl Workspace {
             preview: false,
             nested: false,
             links: None,
+            on_disk: Arc::default(),
         };
         for name in dirs {
             ensure!(
@@ -70,6 +74,7 @@ impl Workspace {
             preview,
             nested: self.nested,
             links: None,
+            on_disk: Arc::default(),
         }
     }
 

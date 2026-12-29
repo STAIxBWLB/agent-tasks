@@ -16,6 +16,7 @@ use std::{
     collections::{BTreeMap, BTreeSet},
     fs,
     path::{Path, PathBuf},
+    sync::OnceLock,
 };
 
 const OUTBOX: &str = ".maru/today/outbox";
@@ -44,6 +45,7 @@ fn task_list(list: Option<&str>) -> &str {
     list.unwrap_or("@default")
 }
 
+#[derive(Clone)]
 pub(crate) struct Record {
     path: PathBuf,
     pub data: Value,
@@ -612,13 +614,23 @@ impl Record {
                 "Run google drain --dry-run, which shows the next step of record {id}"
             ));
         }
-        let links = ws.links.clone();
+        let view = ws;
         let mut ws = ws.replay(false);
         ws.nested = true;
-        ws.links = links;
+        // A view writes nothing, so what one check reads is there for the next.
+        if view.preview {
+            ws.links = view.links.clone();
+            ws.on_disk = view.on_disk.clone();
+        }
         let sim = &sim.on_disk(&ws)?;
         let ledger = Ledger::load(&ws)?;
-        let mut records = ws.records()?;
+        let mut records = match ws.on_disk.records.get() {
+            Some(records) => records.clone(),
+            None => {
+                let records = ws.records()?;
+                ws.on_disk.records.get_or_init(|| records).clone()
+            }
+        };
         let at = (records.iter().position(|r| r.id() == id))
             .with_context(|| format!("the outbox has no record {id} any more"))?;
         records[at].check_unsettled(&ws, sim, &ledger)?;
@@ -695,6 +707,11 @@ impl Record {
             // Linking the note to this event could take it from the right one.
             if let Err(error) = ledger.check_unbound(ws, sim, &self.data) {
                 return format!("{first}{error:#}");
+            }
+            if ws.preview
+                && let Err(error) = Ledger::check_unbound_on_disk(ws, sim, &self.data)
+            {
+                return format!("{first}{error:#}. {SHOW_NEXT}");
             }
             // With the note linked already, only the approval can be left, or a
             // note that nothing here has read yet.
@@ -1149,6 +1166,7 @@ pub(crate) struct Holds {
     pub claims: Claims,
 }
 
+#[derive(Clone)]
 struct Claim {
     path: String,
     note: PathBuf,
@@ -1163,8 +1181,15 @@ struct Claim {
 /// change. The reason of every hold, and every refusal that it repeats, goes
 /// through here where it leaves atask, so that no check has to look for a claim
 /// before it names a next step.
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub(crate) struct Claims(Vec<Claim>);
+
+/// What the checks behind the approvals that one view offers read only once.
+#[derive(Default)]
+pub(crate) struct OnDisk {
+    claims: OnceLock<Claims>,
+    records: OnceLock<Vec<Record>>,
+}
 
 /// A refusal that names a claim, so a text around it adds no step.
 #[derive(Debug)]
@@ -1190,6 +1215,13 @@ impl Claim {
 impl Claims {
     /// A note that cannot be read shows no claim here. The guide covers it.
     pub fn read(ws: &Workspace) -> Self {
+        if ws.nested {
+            return (ws.on_disk.claims.get_or_init(|| Self::scan(ws))).clone();
+        }
+        Self::scan(ws)
+    }
+
+    fn scan(ws: &Workspace) -> Self {
         // Without claims there is nothing to look for in the notes.
         if (ws.checked(".maru/task-execution")).is_ok_and(|dir| !dir.exists()) {
             return Self::default();
