@@ -693,6 +693,7 @@ fn calendar_note(ws: &Workspace, path: &str, next_step: &str) -> Result<Document
     Ok(doc)
 }
 
+const DRAIN_VIEW: &str = "Run google drain --dry-run and go by what it shows for that record";
 // Said with the links that a live preview holds.
 const LINKS_STAY: &str = "Leave the notes, their links and the ledger as they are until the person has decided what the event needs. atask changes no event with provider: gws yet (issue #59)";
 const UNLINK: &str = "Reconcile its calendar link and run calendar sync --dry-run before deleting";
@@ -941,16 +942,12 @@ fn plan_sync(
             }
         }
     }
-    let left = records.iter().filter(|r| !settled.contains(r.id()));
+    // With the real client a calendar change without a receipt gets no reason
+    // here: what holds it depends on the whole outbox, which a drain judges.
+    let drains = |r: &Record| sim.live() && r.calendar() && !sim.has_receipt(r.id());
+    let left = (records.iter()).filter(|r| !settled.contains(r.id()) && !drains(r));
     let mut holds = Holds::inspect(&view, sim, &after, left);
-    holds.share_waits(&unsettled, &view, sim, &after, records);
     holds.reasons.extend(failed);
-    for record in pending.iter().filter(|r| !sim.has_receipt(r.id())) {
-        let held = holds.reason(record);
-        if let Some(reason) = Unsettled::blocks(&unsettled, &view, sim, &after, record, held) {
-            holds.reasons.insert(record.id().into(), reason);
-        }
-    }
     // New work still waits for every unfinished insert, settled or not.
     let insert_waits = Holds::inspect(ws, sim, ledger, records)
         .calendar_insert
@@ -965,6 +962,16 @@ fn plan_sync(
         .collect();
     let mut replays = Vec::new();
     for record in &pending {
+        if drains(record) {
+            if !view.discards(sim, &after, record) {
+                let id = record.id();
+                holds.reasons.insert(
+                    id.into(),
+                    format!("record {id} is not settled. {DRAIN_VIEW}"),
+                );
+            }
+            continue;
+        }
         if record.link_retry(sim, &after) {
             // Holds::inspect already projected the linked retry and reserved
             // the original path and event ID through pending.
@@ -983,18 +990,10 @@ fn plan_sync(
         if view.discards(sim, &after, record) {
             continue;
         }
-        if record.never_called(sim) {
-            if let Err(error) = view.preflight(sim, &after, record) {
-                holds
-                    .reasons
-                    .insert(record.id().into(), format!("{error:#}"));
-            }
-            continue;
-        }
         // An unresolved insert also holds every other new insert.
         if let Some(reason) = holds.reason(record).map(str::to_owned) {
             holds.reasons.insert(record.id().into(), reason);
-        } else if sim.live() || record.data["status"] == "prepared" {
+        } else if record.data["status"] == "prepared" {
             if let Err(error) = view.preflight(sim, &after, record) {
                 holds
                     .reasons
@@ -1098,12 +1097,7 @@ fn plan_sync(
                 && (r.data["calendarId"].as_str())
                     .is_some_and(|c| sim.same_calendar(Some(destination), c))
         });
-        let delete = delete.map(|r| {
-            format!(
-                "Its delete waits as record {}. The reason held for that record says what to do with the link",
-                r.id()
-            )
-        });
+        let delete = delete.map(|r| format!("Its delete waits as record {}. {DRAIN_VIEW}", r.id()));
         if paths.len() == 1 {
             return all_day_hold(id, path, sim.live(), queued, delete.as_deref());
         }
@@ -1373,7 +1367,7 @@ impl Workspace {
     ) -> Result<CalendarPlan> {
         ensure!(
             simulate || reviewed.is_none(),
-            "a preview does not check a plan. Leave plan out to preview, or pass it with simulate to publish what you reviewed"
+            "a preview does not check a plan. Leave plan out"
         );
         let sim = Simulation::open(self, simulate)?;
         ensure!(

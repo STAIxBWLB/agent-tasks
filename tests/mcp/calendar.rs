@@ -79,7 +79,7 @@ fn calendar_previews_and_replay_match_the_cli() {
         "atask_calendar_sync",
         json!({"mode":"dry-run","plan":plan["fingerprint"]}),
     );
-    assert!(refusal.contains("pass it with simulate"), "{refusal}");
+    assert!(refusal.contains("Leave plan out"), "{refusal}");
     let queued = server.call(
         "atask_calendar_sync",
         json!({"mode":"simulate","plan":plan["fingerprint"]}),
@@ -185,6 +185,12 @@ fn a_calendar_plan_is_not_published_with_the_real_client() {
     let plan = server.call("atask_calendar_sync", json!({"mode":"dry-run"}));
     assert_eq!(plan["counts"]["inserts"], 1, "{plan}");
     assert_eq!(plan, cli(root, &["calendar", "sync", "--dry-run"]));
+    let refusal = server.refused(
+        "atask_calendar_sync",
+        json!({"mode":"dry-run","plan":plan["fingerprint"]}),
+    );
+    assert!(refusal.contains("Leave plan out"), "{refusal}");
+    assert!(!refusal.contains("simulate"), "{refusal}");
     let reviewed = json!({"mode":"simulate","plan":plan["fingerprint"]});
     for args in [json!({"mode":"simulate"}), reviewed] {
         let refusal = server.refused("atask_calendar_sync", args);

@@ -542,19 +542,20 @@ impl Record {
 
     /// Every record that needs a call passes here, in a drain, in its view and
     /// in calendar sync. With the real client it takes the approval of a
-    /// person, for one call. `checked` is what the checks of its note and the
-    /// ledger said: an approval is offered only where `google approve` gives it.
+    /// person, for one call. `check` looks at its note and the ledger: an
+    /// approval is offered only where `google approve` gives it.
     pub(crate) fn check_send<T>(
         &self,
         ws: &Workspace,
         sim: &Simulation,
-        checked: Result<T>,
+        check: impl FnOnce() -> Result<T>,
     ) -> Result<T> {
         if !sim.live() {
-            return checked;
+            return check();
         }
-        // Whatever the note, the ledger and the switch of the tests say. A record
-        // that is confirmed or has a receipt needs no call and does not get here.
+        // Whatever the note, the ledger and the switch of the tests say, so they
+        // are not read. A record that is confirmed or has a receipt needs no call
+        // and does not get here.
         if self.calendar() {
             // Only this one can still be confirmed.
             let said = (self.nothing_to_delete())
@@ -567,6 +568,7 @@ impl Record {
                 self.id()
             );
         }
+        let checked = check();
         let Err(why) = self.approval() else {
             let replay = checked?;
             self.check_note_list(ws, sim)?;
@@ -2237,7 +2239,8 @@ impl Workspace {
         record.check_unsettled(self, &sim, &ledger)?;
         record.check_intent(expected_intent)?;
         let found = record.data.clone();
-        if new_item {
+        // A calendar change is refused below, whatever the options.
+        if new_item && !record.calendar() {
             let saved = record.data["googleTaskId"].as_str().unwrap_or_default();
             ensure!(
                 record.data["op"] == "upsert" && !record.new_insert(),
@@ -2601,11 +2604,11 @@ impl Workspace {
         // once: it can change, and two answers could miss both exits.
         let landed = data["status"] != "prepared" || self.prepared_landed(record)?;
         let calls = receipt.is_none() && landed;
-        let checked = self.check_apply(sim, ledger, record, receipt, landed);
+        let check = || self.check_apply(sim, ledger, record, receipt, landed);
         if calls {
-            record.check_send(self, sim, checked)
+            record.check_send(self, sim, check)
         } else {
-            checked
+            check()
         }
     }
 
@@ -2793,7 +2796,7 @@ impl Workspace {
                 // The last gate before the client, whatever preflight saw.
                 let replay = match next {
                     Ok(replay @ (Replay::LinkedPatch(_) | Replay::Apply { receipt: None, .. })) => {
-                        record.check_send(self, &sim, Ok(replay))
+                        record.check_send(self, &sim, || Ok(replay))
                     }
                     replay => replay,
                 };

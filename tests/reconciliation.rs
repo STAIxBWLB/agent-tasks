@@ -533,9 +533,39 @@ fn viewed(root: &Path, drain: &[&str], named: &[&str]) -> Value {
     assert_eq!(listed, expected);
     report
 }
+// What the calendar preview says with gws for a calendar record without a
+// receipt that a drain would hold (issue #52, decision 17).
+fn pointer(id: &str) -> String {
+    format!(
+        "record {id} is not settled. Run google drain --dry-run and go by what it shows for that record"
+    )
+}
+// The hold that the calendar preview shows for a record, given the one of a drain.
+fn planned(root: &Path, id: &str, held: &Value) -> Value {
+    let Some(why) = held.as_str() else {
+        return Value::Null;
+    };
+    let op = get(root, &record_path(id))["op"].clone();
+    if !op.as_str().unwrap().starts_with("calendar") {
+        return Value::Null;
+    }
+    let receipts = live_client(root).map(|_| root.join(GWS_RECEIPTS).exists());
+    let receipt = receipts == Some(true) && !get(root, GWS_RECEIPTS)["receipts"][id].is_null();
+    if receipts.is_none() || receipt || why.contains("execution claim") {
+        return held.clone();
+    }
+    json!(pointer(id))
+}
+#[cfg(unix)]
+fn all_planned(root: &Path, held: &Value) -> Value {
+    let held = held.as_object().unwrap().iter();
+    let planned = held.map(|(id, why)| (id.clone(), planned(root, id, why)));
+    Value::Object(planned.filter(|(_, why)| !why.is_null()).collect())
+}
 // Every drain is also a check that the preview just before it listed the same
-// holds. Use run where a call in that drain causes the hold, and viewed_drain
-// where a note no scan can read stops the calendar preview.
+// holds, or points to the drain for them. Use run where a call in that drain
+// causes the hold, and viewed_drain where a note no scan can read stops the
+// calendar preview.
 fn ok(root: &Path, args: &[&str]) -> Value {
     if args != DRAIN {
         return run(root, args);
@@ -559,7 +589,11 @@ fn ok(root: &Path, args: &[&str]) -> Value {
             && !plan["superseded"].as_array().unwrap().contains(&r["id"])
         {
             let id = r["id"].as_str().unwrap();
-            assert_eq!(plan["held"][id], report["held"][id], "{r}");
+            assert_eq!(
+                plan["held"][id],
+                planned(root, id, &report["held"][id]),
+                "{r}"
+            );
         }
     }
     report
@@ -6125,7 +6159,8 @@ mod gws_recovery {
                     "{op}, {status}: {why}"
                 );
                 if op != "task complete" {
-                    assert_eq!(ok(root, PREVIEW)["held"][&id], why, "{op}, {status}");
+                    let plan = ok(root, PREVIEW);
+                    assert_eq!(plan["held"][&id], pointer(&id), "{op}, {status}");
                 }
                 assert_eq!(stub.calls().len(), calls, "{op}, {status}");
             }
@@ -6487,7 +6522,7 @@ mod gws_recovery {
         let plan = ok(root, PREVIEW);
         let view = run(root, VIEW);
         let report = viewed_drain(root, &[]);
-        assert_eq!(plan["held"], report["held"]);
+        assert_eq!(plan["held"], all_planned(root, &report["held"]));
         let why = report["held"]["second"].as_str().unwrap();
         assert!(why.contains("record first no longer matches"), "{report}");
         held(root, "third", UNSENT);
@@ -6521,7 +6556,8 @@ mod gws_recovery {
             for (id, cause) in [("b", "record z has a receipt"), ("c", UNSENT)] {
                 let why = report["held"][id].as_str().unwrap();
                 assert!(why.contains(cause), "{report}");
-                assert_eq!(plan["held"][id], why, "{error}");
+                let shown = planned(root, id, &report["held"][id]);
+                assert_eq!(plan["held"][id], shown, "{error}");
                 super::no_release_step(why);
             }
         }
@@ -6559,7 +6595,7 @@ mod gws_recovery {
             let rows = view["records"].as_array().unwrap();
             let row = rows.iter().find(|r| r["id"] == "c").unwrap();
             let why = row["reason"].as_str().unwrap();
-            assert_eq!(plan["held"]["c"], why);
+            assert_eq!(plan["held"]["c"], pointer("c"));
             assert!(why.contains("record b no longer matches"), "{why}");
             assert_eq!(why.contains("--settle-only"), !is_web, "{why}");
             if is_web {
@@ -6773,7 +6809,7 @@ mod gws_recovery {
             let new = report["held"]["new"].as_str().unwrap();
             assert!(new.contains(UNSENT) && !new.contains("record m"), "{new}");
             for id in ["lost", "new"] {
-                assert_eq!(plan["held"][id], report["held"][id]);
+                assert_eq!(plan["held"][id], pointer(id));
             }
         }
         assert_eq!(stub.calls().len(), 1);
@@ -6903,7 +6939,7 @@ mod gws_recovery {
 
         let plan = ok(root, PREVIEW);
         let report = viewed_drain(root, &[]);
-        assert_eq!(plan["held"], report["held"]);
+        assert_eq!(plan["held"], all_planned(root, &report["held"]));
         assert!(report["held"][&first].is_string(), "{report}");
         let why = report["held"]["second"].as_str().unwrap();
         assert!(why.contains("has no ledger entry"), "{why}");
@@ -6999,7 +7035,7 @@ mod gws_recovery {
     fn assert_waits(root: &Path, first: &str, cause: &str) -> Value {
         let (plan, view) = (ok(root, PREVIEW), run(root, VIEW));
         let report = viewed_drain(root, &[]);
-        assert_eq!(plan["held"], report["held"]);
+        assert_eq!(plan["held"], all_planned(root, &report["held"]));
         assert!(report["held"][first].is_string(), "{report}");
         let why = report["held"]["second"].as_str().expect("second is held");
         assert!(why.contains(cause), "{why}");
@@ -7181,7 +7217,8 @@ mod gws_recovery {
         reason.as_str().map(str::to_owned)
     }
 
-    // Whether each command that explains the record offers its confirmation. This
+    // Whether each command that explains the record offers its confirmation. The
+    // preview of the calendar plan only points to the view of the drain. This
     // reads the reason for this record alone. No command writes, except that the
     // drain settles other records and sends this one while its approval counts.
     fn offers(root: &Path, id: &str, unreadable: bool) -> [bool; 5] {
@@ -7231,6 +7268,9 @@ mod gws_recovery {
                 // The preview of the calendar plan names no task record.
                 let named = !sent && (calendar || args != PREVIEW);
                 assert_eq!(reason.is_some(), named, "{args:?}: {report}");
+                if let Some(why) = reason.as_ref().filter(|_| args == PREVIEW) {
+                    assert!(*why == pointer(id) || why.contains("execution claim"));
+                }
                 reason.unwrap_or_default()
             } else {
                 assert_eq!(out.status.code(), Some(1), "{args:?}: {error}");
@@ -7504,9 +7544,8 @@ mod gws_recovery {
             } else {
                 [false; 5]
             };
-            // The preview of the calendar plan names no task record.
             let mut expected = [*fits; 5];
-            expected[1] &= op.starts_with("calendar");
+            expected[1] = false;
             assert_eq!(offered, expected, "{at}");
             if *fits {
                 let why = if op.ends_with("insert") {
@@ -7585,7 +7624,9 @@ mod gws_recovery {
                         || matches!(error, Some(e) if e.is_empty() || e == MARKERS[0])
                         || (error == Some(GONE) && op == "calendar delete");
                     assert_eq!(accepted.is_ok(), known && open, "{at}: {accepted:?}");
-                    assert_eq!(offers, [accepted.is_ok(); 5], "{at}");
+                    let mut expected = [accepted.is_ok(); 5];
+                    expected[1] = false;
+                    assert_eq!(offers, expected, "{at}");
                     assert_eq!(snapshot(root), before, "{at}");
                     // What cannot be confirmed can be given up.
                     if !known {
@@ -7749,7 +7790,9 @@ mod gws_recovery {
             for step in [RECONCILE, "Restore a time in calendarStart"] {
                 assert!(!why.contains(step), "{at}: {why}");
             }
-            let own = held_reason(&report, &id).unwrap();
+            let own = held_reason(&run(root, VIEW), &id).unwrap();
+            // A confirmed delete has a receipt, so the preview checks it too.
+            assert_eq!(report["held"][&id], planned(root, &id, &json!(own)), "{at}");
             let step = if confirmed { ONE } else { "remove that link" };
             assert!(own.contains(step), "{at}: {own}");
             claims_come_first(root, &id, ODD, false, &at);
@@ -7861,10 +7904,11 @@ mod gws_recovery {
         let mut ledger = get(root, LEDGER);
         ledger["events"]["evt-2"] = ledger["events"][ODD].clone();
         save(root, LEDGER, &ledger);
-        let mut texts = vec![confirm(root, &id, ODD).unwrap_err()];
-        for view in [&["google", "drain", "--dry-run"][..], PREVIEW] {
-            texts.push(held_reason(&run(root, view), &id).unwrap());
-        }
+        let texts = [
+            confirm(root, &id, ODD).unwrap_err(),
+            held_reason(&run(root, VIEW), &id).unwrap(),
+        ];
+        assert_eq!(run(root, PREVIEW)["held"][&id], pointer(&id));
         for text in texts {
             assert!(text.contains("evt-2") && text.contains(ODD), "{text}");
             assert!(text.contains(LINK_STAYS), "{text}");
@@ -8032,11 +8076,10 @@ mod gws_recovery {
                     );
                     put(root, TWO, &note);
                     let same = calendar == target;
-                    let mut texts = vec![confirm(root, &id, ODD).unwrap_err()];
-                    for view in [VIEW, PREVIEW] {
-                        texts.push(held_reason(&run(root, view), &id).unwrap());
-                    }
-                    for text in texts {
+                    let view = held_reason(&run(root, VIEW), &id).unwrap();
+                    let shown = planned(root, &id, &json!(view));
+                    assert_eq!(run(root, PREVIEW)["held"][&id], shown, "{at}");
+                    for text in [confirm(root, &id, ODD).unwrap_err(), view] {
                         assert_eq!(text.contains("execution claim"), same, "{at}: {text}");
                         assert_eq!(text.contains(cause), !same, "{at}: {text}");
                     }
@@ -8172,8 +8215,9 @@ mod gws_recovery {
                 };
                 commands.iter().map(reason).collect()
             };
-            for reason in reasons() {
-                assert!(reason.contains(advice), "{reason}");
+            for (args, reason) in commands.iter().zip(reasons()) {
+                let pointed = *args == PREVIEW && reason == pointer(key);
+                assert!(reason.contains(advice) || pointed, "{reason}");
             }
             for lifecycle in ["active", "released"] {
                 let claim = json!({"taskId":"t1","taskPath":note,"lifecycle":lifecycle});
@@ -8431,7 +8475,7 @@ mod gws_recovery {
                 let settle = viewed(root, SETTLE_ONLY, &[&name_of(root, &id)]);
                 assert_eq!(settle["held"][&id], why, "{at}");
                 let plan = ok(root, PREVIEW);
-                assert_eq!(plan["held"][&id], why, "{at}");
+                assert_eq!(plan["held"][&id], pointer(&id), "{at}");
                 let shared = plan["held"][&format!("calendarEvent:{event}")].as_str();
                 assert_eq!(shared.is_some(), two.is_some(), "{at}: {plan}");
                 refused(root, &publish_reviewed(&plan), NOT_YET);
@@ -9366,9 +9410,7 @@ mod gws_recovery {
                 put_approval(root, &id);
                 stays(root, &id, UNSENT);
                 let preview = shipped(root, PREVIEW);
-                let reason =
-                    held_reason(&preview, &id).unwrap_or_else(|| panic!("{op}: {preview}"));
-                assert!(reason.contains(UNSENT), "{op}: {reason}");
+                assert_eq!(preview["held"][&id], pointer(&id), "{op}: {preview}");
                 record["status"] = json!("syncing");
                 record["attempts"] = json!(1);
                 save(root, &record_path(&id), &record);
@@ -9750,6 +9792,37 @@ mod gws_recovery {
         assert_eq!(fs::read_to_string(root.join(&file)).unwrap(), newer);
     }
 
+    // A task record that no longer matches its receipt holds every other one.
+    // The preview works out nothing for a calendar change that is never sent.
+    #[test]
+    fn the_preview_only_points_to_the_view_beside_a_changed_task_receipt() {
+        let stub = Stub::new();
+        for op in ["insert", "patch", "delete", "unbound"] {
+            let (tmp, id) = pending(&format!("calendar {op}"), &stub);
+            let root = tmp.path();
+            let mut task = super::task_delete("a-task", "gone");
+            save(root, &record_path("a-task"), &task);
+            leave_receipt(root, "a-task", "gone");
+            task["googleTaskId"] = json!("changed");
+            save(root, &record_path("a-task"), &task);
+            for (status, error) in [
+                ("ready", Value::Null),
+                ("retryNeeded", Value::Null),
+                ("retryNeeded", json!(MARKERS[2])),
+            ] {
+                let mut record = get(root, &record_path(&id));
+                record["status"] = json!(status);
+                record["lastError"] = error.clone();
+                save(root, &record_path(&id), &record);
+                let plan = ok(root, PREVIEW);
+                let at = format!("{op}, {status}, {error}: {plan}");
+                assert_eq!(plan["held"][&id], pointer(&id), "{at}");
+                let why = held_reason(&run(root, VIEW), &id).unwrap();
+                assert_ne!(why, pointer(&id), "{at}");
+            }
+        }
+    }
+
     // The note of a prepared insert never landed, so the record goes, whatever
     // the ledger has for the path and on whichever calendar.
     #[test]
@@ -9953,7 +10026,7 @@ mod gws_recovery {
                         assert!(!why.contains(step), "{what}, {calendar:?}: {why}");
                     }
                 }
-                assert!(plan["held"][&id].as_str().unwrap().contains(NOT_YET));
+                assert_eq!(plan["held"][&id], pointer(&id));
                 not_approved(&root, &id, &[], NOT_YET);
             }
         }
@@ -10108,13 +10181,13 @@ mod gws_recovery {
                     assert!(recovery || why.contains(UNSENT), "{at}: {why}");
                     stays(&root, &id, &why);
                     let plan = shipped(&root, PREVIEW);
-                    assert_eq!(held_reason(&plan, &id).as_ref(), Some(&why), "{at}: {plan}");
+                    assert_eq!(plan["held"][&id], pointer(&id), "{at}: {plan}");
                     for text in [&why, &plan["held"].to_string()] {
                         for step in ["google approve", "--simulate", "Sending one record"] {
                             assert!(!text.contains(step), "{at}: {text}");
                         }
                     }
-                    for options in [&[][..], &["--not-applied"]] {
+                    for options in [&[][..], &["--not-applied"], &["--new-item"]] {
                         not_approved(&root, &id, options, "was not approved");
                     }
                 }
@@ -11765,7 +11838,7 @@ fn a_live_web_record_of_unknown_outcome_offers_no_command() {
     save(root, &record_path("a"), &event);
     let report = viewed_drain(root, &[&name_of(root, "a")]);
     let plan = ok(root, PREVIEW);
-    assert_eq!(plan["held"]["a"], report["held"]["a"], "{plan}");
+    assert_eq!(plan["held"]["a"], pointer("a"), "{plan}");
     let why = report["held"]["a"].as_str().unwrap();
     assert!(
         why.contains(LEAVE) && !why.contains("google confirm"),
@@ -12237,8 +12310,8 @@ fn gws_first_live_run_sends_one_approved_task_change_once() {
     assert!(!root.join(TWO).exists());
 }
 
-// "Deleting an event" in docs/live-run.md: once the note asks for its event again,
-// at its path or at a new one, or is no longer ignored, the plan has no delete.
+// Once the note asks for its event again, at its path or at a new one, or is no
+// longer ignored, the plan has no delete.
 #[cfg(unix)]
 #[test]
 fn a_plan_drops_the_delete_once_the_note_asks_for_the_event_again() {
@@ -12325,7 +12398,7 @@ fn gws_shipped_sends_nothing_without_an_approval() {
             assert!(reason.contains(why), "{reason}");
             if id != "complete" && drain == DRAIN {
                 let plan = shipped(root, PREVIEW);
-                assert_eq!(plan["held"][id], report["held"][id], "{plan}");
+                assert_eq!(plan["held"][id], pointer(id), "{plan}");
             }
         }
         assert_eq!(snapshot(root), before, "{id}");
