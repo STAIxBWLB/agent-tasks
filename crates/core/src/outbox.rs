@@ -222,9 +222,14 @@ impl Record {
     /// An update that a person turned into a new task. Its status and lastError
     /// are those of the update, so they say nothing about the insert. The drain
     /// removes the mark with the approval before the first call, so it also
-    /// counts when that approval is no longer current.
+    /// counts after the hour of that approval. On any record but the one it was
+    /// given to, it says nothing.
     fn replaces_task(&self) -> bool {
-        self.new_insert() && self.data[SEND_APPROVAL]["newItem"] == true
+        let approval = &self.data[SEND_APPROVAL];
+        self.data["op"] == "upsert"
+            && self.new_insert()
+            && approval["newItem"] == true
+            && approval["intent"] == crate::simulation::intent(&self.data)
     }
 
     /// Whether the provider may have applied this change, going by the record
@@ -1867,7 +1872,10 @@ impl Workspace {
             if current.is_none() {
                 doc.patch("googleTaskId", Some(expected))?;
             }
-            if current_list.is_none()
+            // A live update leaves its note alone: a list that is gone was taken
+            // out while the call ran.
+            if (links || !sim.live())
+                && current_list.is_none()
                 && let Some(list) = data["googleTaskListId"].as_str()
             {
                 doc.patch("googleTaskListId", Some(list))?;
@@ -2187,7 +2195,8 @@ impl Workspace {
                 }
             }
             record.data["googleTaskId"] = json!("");
-            record.data[SEND_APPROVAL] = json!({"newItem": true});
+            let intent = crate::simulation::intent(&record.data);
+            record.data[SEND_APPROVAL] = json!({"intent": intent, "newItem": true});
         }
         if let Err(why) = self.approvable(&sim, &ledger, &mut records, at, not_applied) {
             let why = Claims::read(self).reason(self, &sim, &records[at], format!("{why:#}"));

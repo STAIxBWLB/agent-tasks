@@ -201,6 +201,29 @@ impl Ledger {
         );
     }
 
+    // A note that moved takes its event along. The other events of the old path
+    // would stay there alone, and the next plan would delete them.
+    fn check_move(&self, ws: &Workspace, id: &str, to: &str) -> Result<()> {
+        let Some(from) = self.0["events"][id]["relPath"].as_str() else {
+            return Ok(());
+        };
+        if ws.identity(from) == ws.identity(to) {
+            return Ok(());
+        }
+        self.check_only_event(ws, from, None, Some(id))
+            .map_err(|error| {
+                anyhow::anyhow!("the note of event {id:?} is at {to:?} now. {error:#}")
+            })
+    }
+
+    // While the ledger gives a note to two events, a live call deletes neither,
+    // whatever the notes link to.
+    fn check_deletes(&self, ws: &Workspace, id: &str, links: &[&str]) -> Result<()> {
+        let own = self.0["events"][id]["relPath"].as_str();
+        (own.into_iter().chain(links.iter().copied()))
+            .try_for_each(|path| self.check_only_event(ws, path, None, Some(id)))
+    }
+
     fn destination<'a>(sim: &'a Simulation, r: &Value) -> Result<&'a str> {
         let target = r["calendarId"]
             .as_str()
@@ -301,6 +324,9 @@ impl Ledger {
                 "Inspect calendar sync --dry-run".into()
             }
         );
+        if sim.live() && receipt.is_none() && r["op"] == "calendarDelete" {
+            self.check_deletes(ws, id, &[])?;
+        }
         ensure!(
             entry["relPath"] == r["taskPath"],
             "calendar ledger path changed. Reconcile the note before replay"
@@ -347,6 +373,9 @@ impl Ledger {
             );
             self.check_only_event(ws, &target, Some(dest), Some(id))?;
             if target != path {
+                if sim.live() {
+                    self.check_move(ws, id, &target)?;
+                }
                 return Ok(vec![target]);
             }
         }
@@ -1117,12 +1146,15 @@ fn plan_sync(
             replays.push(*record);
         }
     }
+    let queued_for: Vec<_> = (pending.iter())
+        .map(|r| r.data["taskPath"].as_str().map(|path| ws.identity(path)))
+        .collect();
     let busy = |path: &str, id: Option<&str>, superseded: &BTreeSet<String>| {
+        let note = Some(ws.identity(path));
         id.is_some_and(|id| receipt_ids.contains(id))
-            || pending.iter().any(|r| {
+            || pending.iter().zip(&queued_for).any(|(r, queued_for)| {
                 !superseded.contains(r.id())
-                    && (r.data["taskPath"] == path
-                        || id.is_some_and(|id| r.data["googleTaskId"] == id))
+                    && (*queued_for == note || id.is_some_and(|id| r.data["googleTaskId"] == id))
             })
     };
     let mut actions = vec![];
@@ -1201,9 +1233,14 @@ fn plan_sync(
                 && (r.data["calendarId"].as_str())
                     .is_none_or(|c| sim.same_calendar(Some(destination), c))
         };
-        // One for a linking note counts whatever its calendar is.
-        let concerns =
-            |r: &Record| names(r) || paths.iter().any(|path| r.data["taskPath"] == *path);
+        // One for a linking note counts whatever its calendar is, and however
+        // it spells the path.
+        let linking: Vec<_> = paths.iter().map(|path| view.identity(path)).collect();
+        let concerns = |r: &Record| {
+            names(r)
+                || (r.data["taskPath"].as_str())
+                    .is_some_and(|path| linking.contains(&view.identity(path)))
+        };
         // A receipt needs no call, so its record does not count as waiting.
         let queued = (pending.iter()).any(|r| !sim.has_receipt(r.id()) && concerns(r));
         // A delete that is confirmed, or only needs to be, wants the link gone.
@@ -1402,6 +1439,12 @@ fn plan_sync(
             "pending"
         } else if let Some(id) = &id {
             live.insert(id.clone());
+            if sim.live()
+                && let Err(error) = after.check_move(&view, id, &path)
+            {
+                (holds.reasons).insert(format!("calendarEvent:{id}"), format!("{error:#}"));
+                continue;
+            }
             match entry {
                 None => "adopt",
                 Some(e) if e["payload"] == data => {
@@ -1443,6 +1486,20 @@ fn plan_sync(
                 .or_insert_with(|| format!("{error:#}"));
         }
     }
+    // The ledger as this plan would leave it. An event that it adopts or moves to
+    // a note counts there before any other event of that note is deleted.
+    let mut planned = after.clone();
+    for a in actions.iter().filter(|a| a.action == "adopt") {
+        let id = a.event_id.as_deref().unwrap();
+        planned.bind(id, &a.rel_path, destination, a.payload.as_ref().unwrap());
+    }
+    let patched = (actions.iter().filter(|a| a.action == "patch"))
+        .map(|a| (a.event_id.as_ref().unwrap(), &a.rel_path));
+    for (id, path) in patched.chain(moved.iter().map(|(id, path)| (id, path))) {
+        if planned.0["events"][id].is_object() {
+            planned.0["events"][id]["relPath"] = json!(path);
+        }
+    }
     let entries: BTreeMap<_, _> = ledger.0["events"].as_object().unwrap().iter().collect();
     for (id, e) in entries {
         if live.contains(id) {
@@ -1473,9 +1530,20 @@ fn plan_sync(
             continue;
         }
         // Publishing it would queue a delete that the drain holds for this.
-        let checked = (links.get(id).into_iter().flatten())
-            .filter(|path| sim.live() && !elsewhere.contains(*path))
-            .try_for_each(|path| after.check_only_event(&view, path, None, Some(id)));
+        let linking: Vec<_> = (links.get(id).into_iter().flatten())
+            .filter(|path| !elsewhere.contains(*path))
+            .map(String::as_str)
+            .collect();
+        let checked = match sim.live() {
+            true => after.check_deletes(&view, id, &linking).and_then(|()| {
+                (planned.check_deletes(&view, id, &linking)).map_err(|error| {
+                    anyhow::anyhow!(
+                        "this plan would give the note to another event as well. Then {error:#}"
+                    )
+                })
+            }),
+            false => Ok(()),
+        };
         if let Err(error) = checked {
             holds
                 .reasons
