@@ -29,6 +29,9 @@ const RELEASED_DELETE: &str = "previous outcome not recorded. Check the fixture 
 /// the reviewed plan. It guards against accidents, it does not prove who did it.
 /// Maru drops the field when it rewrites a record, which only holds the record.
 pub(crate) const SEND_APPROVAL: &str = "sendApproval";
+// Set before the live call of a task update whose note already carried its ID.
+// The receipt can settle much later, so the record has to remember it.
+const NOTE_LINKED: &str = "noteLinked";
 
 // Missing and default list names may refer to the same list.
 fn distinct_task_lists(a: Option<&str>, b: Option<&str>) -> bool {
@@ -1803,6 +1806,16 @@ impl Workspace {
         })
     }
 
+    // Whether the note of a task update names its task already.
+    fn carries_task(&self, data: &Value) -> Result<bool> {
+        let id = data["googleTaskId"].as_str().unwrap();
+        if data["op"] != "upsert" || id.is_empty() {
+            return Ok(false);
+        }
+        let doc = self.task_note(data["taskPath"].as_str().unwrap())?;
+        Ok(text(&doc, "googleTaskId").as_deref() == Some(id))
+    }
+
     // With `bind`, the note edit that finishes a completed call. Writes nothing.
     fn task_upsert(
         &self,
@@ -1820,10 +1833,17 @@ impl Workspace {
             current.as_deref().is_none_or(|id| id == expected),
             "task relinked. Reconcile the existing googleTaskId with the outbox before retrying"
         );
+        // A live update leaves the note that had its ID alone. If the link or the
+        // list is gone, a person took it out after the call began.
+        let update = sim.live() && data["googleTaskId"] != "";
+        if result.is_some() && update && data[NOTE_LINKED] == true {
+            return Ok(None);
+        }
         // Preflight both receipt settlement and direct updates. A fresh insert
         // acquires its ID only after the call and has no prior link to check.
+        // Another note can get the task of a live update while the call runs.
         let current_list = text(&doc, "googleTaskListId");
-        if !bind && current.is_none() && !expected.is_empty() {
+        if (!bind || update) && current.is_none() && !expected.is_empty() {
             self.check_other_task_links(
                 path,
                 expected,
@@ -1872,8 +1892,8 @@ impl Workspace {
             if current.is_none() {
                 doc.patch("googleTaskId", Some(expected))?;
             }
-            // A live update leaves its note alone: a list that is gone was taken
-            // out while the call ran.
+            // Without the mark of the call the same holds for a note that has
+            // the ID now.
             if (links || !sim.live())
                 && current_list.is_none()
                 && let Some(list) = data["googleTaskListId"].as_str()
@@ -2764,6 +2784,18 @@ impl Workspace {
                     // evidence of the attempt first, so a crash during the
                     // call is held as an unknown outcome, never resent.
                     if sim.live() {
+                        let linked = match self.carries_task(&record.data) {
+                            Ok(linked) => linked,
+                            Err(error) => {
+                                report.held.insert(id, format!("{error:#}"));
+                                continue;
+                            }
+                        };
+                        let fields = record.data.as_object_mut().unwrap();
+                        fields.remove(NOTE_LINKED);
+                        if linked {
+                            fields.insert(NOTE_LINKED.into(), json!(true));
+                        }
                         record.data["status"] = json!("syncing");
                         record.data["lastError"] = json!(format!(
                             "provider_outcome_unknown: gws call started and no result was recorded, so {}. Check the provider for this record before replay",
@@ -2902,6 +2934,7 @@ impl Workspace {
                     let obj = record.data.as_object_mut().unwrap();
                     obj.remove("lastError");
                     obj.remove("nextRetryAt");
+                    obj.remove(NOTE_LINKED);
                     report.synced.push(id);
                 } else {
                     record.data["status"] = json!("retryNeeded");

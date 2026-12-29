@@ -143,15 +143,11 @@ impl Ledger {
     }
 
     // Two spellings can name one file, such as another case on a
-    // case-insensitive volume.
+    // case-insensitive volume. If in doubt, they do.
     fn events_of(&self, ws: &Workspace, path: &str) -> impl Iterator<Item = (&str, &Value)> {
-        let note = ws.identity(path);
         let entries = self.0["events"].as_object().unwrap().iter();
         entries
-            .filter(move |(_, entry)| {
-                let own = entry["relPath"].as_str().unwrap();
-                own == path || ws.identity(own) == note
-            })
+            .filter(move |(_, entry)| ws.may_be_one(entry["relPath"].as_str().unwrap(), path))
             .map(|(event, entry)| (event.as_str(), entry))
     }
 
@@ -199,6 +195,14 @@ impl Ledger {
             "calendar note {path:?} already has a ledger event: {}{own}. Leave the link of the note and the ledger as they are, keep any record of this note held and publish no calendar plan that deletes one of these events, until the person has decided which event belongs to the note",
             events.join(" and ")
         );
+    }
+
+    // A plan or a view is made while receipts wait. An event that one of them
+    // takes out is still in the ledger on disk, and shares its note until then.
+    fn check_saved_events(&self, ws: &Workspace, id: &str, links: &[&str]) -> Result<()> {
+        let own = self.0["events"][id]["relPath"].as_str();
+        (own.into_iter().chain(links.iter().copied()))
+            .try_for_each(|path| Self::check_saved_link(ws, path, id))
     }
 
     // A note that moved takes its event along. The other events of the old path
@@ -326,6 +330,7 @@ impl Ledger {
         );
         if sim.live() && receipt.is_none() && r["op"] == "calendarDelete" {
             self.check_deletes(ws, id, &[])?;
+            self.check_saved_events(ws, id, &[])?;
         }
         ensure!(
             entry["relPath"] == r["taskPath"],
@@ -1440,7 +1445,13 @@ fn plan_sync(
         } else if let Some(id) = &id {
             live.insert(id.clone());
             if sim.live()
-                && let Err(error) = after.check_move(&view, id, &path)
+                && let Err(error) = after.check_move(&view, id, &path).and_then(|()| {
+                    let saved = ledger.0["events"][id]["relPath"].as_str();
+                    match saved.is_some_and(|from| view.identity(from) != view.identity(&path)) {
+                        true => ledger.check_saved_events(&view, id, &[]),
+                        false => Ok(()),
+                    }
+                })
             {
                 (holds.reasons).insert(format!("calendarEvent:{id}"), format!("{error:#}"));
                 continue;
@@ -1486,19 +1497,41 @@ fn plan_sync(
                 .or_insert_with(|| format!("{error:#}"));
         }
     }
-    // The ledger as this plan would leave it. An event that it adopts or moves to
-    // a note counts there before any other event of that note is deleted.
-    let mut planned = after.clone();
-    for a in actions.iter().filter(|a| a.action == "adopt") {
-        let id = a.event_id.as_deref().unwrap();
-        planned.bind(id, &a.rel_path, destination, a.payload.as_ref().unwrap());
-    }
-    let patched = (actions.iter().filter(|a| a.action == "patch"))
-        .map(|a| (a.event_id.as_ref().unwrap(), &a.rel_path));
-    for (id, path) in patched.chain(moved.iter().map(|(id, path)| (id, path))) {
-        if planned.0["events"][id].is_object() {
-            planned.0["events"][id]["relPath"] = json!(path);
+    // Nothing settles a note with two events yet, so a live plan gives no note a
+    // second one: the new event does not get the note, and the old one is not
+    // deleted. Holding one can leave another without a free path, so look again.
+    let mut shared = BTreeMap::new();
+    while sim.live() {
+        let mut planned = after.clone();
+        let mut taken = Vec::new();
+        let listed = (actions.iter())
+            .filter(|a| matches!(a.action, "adopt" | "patch"))
+            .map(|a| (a.event_id.as_ref().unwrap(), &a.rel_path));
+        for (id, path) in listed.chain(moved.iter().map(|(id, path)| (id, path))) {
+            let entry = &mut planned.0["events"][id];
+            let from = entry["relPath"].as_str();
+            if from.is_none_or(|from| view.identity(from) != view.identity(path)) {
+                taken.push((id.clone(), path.clone()));
+            }
+            *entry = json!({"relPath": path, "calendarId": destination});
         }
+        let second = taken.into_iter().find_map(|(id, path)| {
+            let other = planned.other_event(&view, &path, Some(destination), Some(&id))?;
+            let other = other.to_owned();
+            Some((id, path, other))
+        });
+        let Some((id, path, other)) = second else {
+            break;
+        };
+        let reason = format!(
+            "calendar note {path:?} belongs to event {other:?} in the ledger and links event {id:?} now. Neither event is changed, and the note keeps the first one in the ledger. Leave the link of the note and the ledger as they are until the person has decided which event belongs to the note, then follow \"A note that links another event\" in docs/live-run.md"
+        );
+        actions.retain(|a| a.event_id.as_ref() != Some(&id));
+        let listed = moved.len();
+        moved.retain(|(event, _)| *event != id);
+        unchanged -= listed - moved.len();
+        (holds.reasons).insert(format!("calendarEvent:{id}"), reason.clone());
+        shared.insert(other, reason);
     }
     let entries: BTreeMap<_, _> = ledger.0["events"].as_object().unwrap().iter().collect();
     for (id, e) in entries {
@@ -1534,15 +1567,11 @@ fn plan_sync(
             .filter(|path| !elsewhere.contains(*path))
             .map(String::as_str)
             .collect();
-        let checked = match sim.live() {
-            true => after.check_deletes(&view, id, &linking).and_then(|()| {
-                (planned.check_deletes(&view, id, &linking)).map_err(|error| {
-                    anyhow::anyhow!(
-                        "this plan would give the note to another event as well. Then {error:#}"
-                    )
-                })
-            }),
-            false => Ok(()),
+        let checked = match (sim.live(), shared.remove(id)) {
+            (true, Some(reason)) => Err(anyhow::anyhow!(reason)),
+            (true, None) => (after.check_deletes(&view, id, &linking))
+                .and_then(|()| ledger.check_saved_events(&view, id, &linking)),
+            (false, _) => Ok(()),
         };
         if let Err(error) = checked {
             holds

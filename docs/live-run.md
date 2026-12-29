@@ -281,6 +281,20 @@ As it stands, it takes only an insert that was never called: one that has no sav
 
 Never move an ended file back into the outbox. The desktop app could send it, and so could atask while the approval in the file is not an hour old.
 
+### A note that links another event
+
+`calendar sync --dry-run` holds two events with this reason when the ledger has one event for the path of a note and the note links another one on the same calendar. Either the link was replaced by hand, or the note of the other event was moved to this path. The ledger is unchanged and nothing is queued, so both choices are still open. Change nothing until the person has decided which event belongs to the note, and until `google drain --dry-run` lists every record as `none`.
+
+- **The old event stays**: undo the change. Put the ID of the old event back as the `calendarEventId` of the note, or move the note back to the path that the ledger has for its event. If the old event had a note of its own at this path, put that note back afterwards.
+- **The other event gets the note**: the old event has to be deleted first.
+  1. If the link was replaced, take the `calendarEventId` out of the note and keep its value. If the note was moved, move it back to the path that the ledger has for its event and leave its link.
+  2. Preview again. The plan now lists the delete of the old event, and it holds a new insert for the note. Review, publish and send that delete like any other plan ("The first live run").
+  3. Once that delete is `synced`, and before any other plan is published, link the event again or move the note again, and preview. An event that the ledger does not have yet is listed as an `adopt`: review its values.
+
+If the old event should stay in Google without a note, nothing here does that: leave both held.
+
+If the ledger already has both events for the path, this section does not apply. No command settles such a note yet (issue #59).
+
 ### Records left by atask 0.2.0
 
 atask 0.2.0 saved two values for loose text in the output of gws, even beside the ID of an insert that had landed: `provider_rejected_not_found: the remote object or list does not exist. ...` and `previous attempt failed`. After a live call neither proves that nothing was applied. This version saves another text for an item that Google reports as missing (`provider_rejected_not_found: Google reported ...`), which is not one of the two. With `provider: gws` this version holds both as an unknown outcome, and `google confirm` accepts them as they are. The desktop app sends a `ready` record, and a `retryNeeded` one without `nextRetryAt`, on its next sync, whichever record that sync was for. Handle every record that has one of these values and is not `synced` before anything else is sent. Skip one that was only ever tried on the offline fixture. If you cannot tell, treat it as a live call.

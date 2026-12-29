@@ -8276,7 +8276,8 @@ mod gws_recovery {
                 let plan = ok(&copied, PREVIEW);
                 let adopts = |a: &Value| a["action"] == "adopt" && a["eventId"] == event;
                 let adopted = plan["actions"].as_array().unwrap().iter().any(adopts);
-                assert_eq!(adopted, one == own && two.is_none(), "{at}: {plan}");
+                let free = ledger["events"]["evt-other"].is_null();
+                assert_eq!(adopted, one == own && two.is_none() && free, "{at}: {plan}");
                 // Two notes that share the event do not lead to a send either.
                 if let Some(text) = shared {
                     let waits = format!("waits as record {id}, which atask does not send");
@@ -9601,8 +9602,7 @@ mod gws_recovery {
         put(root, NOTE_A, &note);
         let deletes = || shipped(root, PREVIEW)["counts"]["deletes"].clone();
         assert_eq!(deletes(), 1);
-        let one = get(root, LEDGER);
-        let mut two = one.clone();
+        let mut two = get(root, LEDGER);
         two["events"]["evt-rival"] = two["events"]["evt-a"].clone();
         // No note links the other one, and it is held all the same.
         let held = |keys: [&str; 2]| {
@@ -9633,16 +9633,133 @@ mod gws_recovery {
         assert_eq!(plan["counts"]["patches"], 0, "{plan}");
         shipped(root, &publish_reviewed(&plan));
         assert_eq!(get(root, LEDGER), two);
-        fs::remove_file(root.join(TWO)).unwrap();
-        // The plan itself would give the note to a second event.
-        save(root, LEDGER, &one);
-        put(root, NOTE_A, &live_note.replace("evt-a", "evt-new"));
-        let plan = shipped(root, PREVIEW);
-        assert_eq!(plan["counts"]["adopted"], 1, "{plan}");
-        assert_eq!(plan["counts"]["deletes"], 0, "{plan}");
-        let why = plan["held"][both[0]].as_str().unwrap();
-        assert!(why.contains(LINK_STAYS), "{why}");
         assert!(stub.calls().is_empty());
+    }
+
+    // The plan itself would give the note to a second event: a note that links
+    // another one, and one that moved to the path of another. Both ways out of
+    // "A note that links another event" in docs/live-run.md lead on.
+    #[test]
+    fn a_plan_gives_no_note_a_second_event() {
+        for (moved, keep_old) in [(false, true), (false, false), (true, false)] {
+            let stub = Stub::new();
+            let mut case = parse(TRACKED);
+            let old = case["notes"][NOTE_A].as_str().unwrap().to_owned();
+            let new = old.replace("evt-a", "evt-new");
+            case["notes"] = json!({(NOTE_A): old});
+            let entry = case["ledger"]["events"]["evt-a"].clone();
+            case["ledger"]["events"] = json!({"evt-a": entry});
+            if moved {
+                case["notes"][TWO] = json!(new);
+                case["ledger"]["events"]["evt-new"] = entry;
+                case["ledger"]["events"]["evt-new"]["relPath"] = json!(TWO);
+            }
+            let tmp = live(&case, &stub);
+            let root = tmp.path();
+            put(root, NOTE_A, &new);
+            if moved {
+                fs::remove_file(root.join(TWO)).unwrap();
+            }
+            let ledger = get(root, LEDGER);
+            let plan = shipped(root, PREVIEW);
+            assert_eq!(plan["actions"], json!([]), "{plan}");
+            assert_eq!(plan["counts"]["unchanged"], 0, "{plan}");
+            assert_eq!(plan["held"].as_object().unwrap().len(), 2, "{plan}");
+            for key in ["calendarDelete:evt-a", "calendarEvent:evt-new"] {
+                let why = plan["held"][key].as_str().unwrap();
+                assert!(why.contains(LINK_STAYS), "{key}: {why}");
+                assert!(why.contains("A note that links another event"), "{why}");
+            }
+            // Publishing the rest changes nothing for them.
+            shipped(root, &publish_reviewed(&plan));
+            assert_eq!(get(root, LEDGER), ledger);
+
+            if keep_old {
+                put(root, NOTE_A, &old);
+                let plan = shipped(root, PREVIEW);
+                assert_eq!(plan["held"], json!({}), "{plan}");
+                assert_eq!(plan["counts"]["unchanged"], 1, "{plan}");
+                assert_eq!(plan["actions"], json!([]), "{plan}");
+                continue;
+            }
+            // The old event goes first, by a delete of its own.
+            if moved {
+                fs::rename(root.join(NOTE_A), root.join(TWO)).unwrap();
+            } else {
+                put(root, NOTE_A, &old.replace("calendarEventId: evt-a\n", ""));
+            }
+            let plan = shipped(root, PREVIEW);
+            assert_eq!(plan["actions"].as_array().unwrap().len(), 1, "{plan}");
+            assert_eq!(plan["actions"][0]["eventId"], "evt-a", "{plan}");
+            assert_eq!(plan["counts"]["deletes"], 1, "{plan}");
+            let insert = &plan["held"][format!("calendarInsert:{NOTE_A}")];
+            assert_eq!(insert.is_string(), !moved, "{plan}");
+            shipped(root, &publish_reviewed(&plan));
+            let view = shipped(root, VIEW);
+            let id = view["records"][0]["id"].as_str().unwrap();
+            sends_once(root, id, &name_of(root, id));
+            if moved {
+                fs::rename(root.join(TWO), root.join(NOTE_A)).unwrap();
+            } else {
+                put(root, NOTE_A, &new);
+            }
+            let plan = shipped(root, PREVIEW);
+            assert_eq!(plan["held"], json!({}), "{plan}");
+            shipped(root, &publish_reviewed(&plan));
+            let events = &get(root, LEDGER)["events"];
+            assert_eq!(events.as_object().unwrap().len(), 1, "{events}");
+            assert_eq!(events["evt-new"]["relPath"], NOTE_A);
+        }
+    }
+
+    // Holding one move can leave the next one without a free path.
+    #[test]
+    fn a_held_move_holds_the_move_to_its_path() {
+        for free in [true, false] {
+            let stub = Stub::new();
+            let mut case = parse(TRACKED);
+            let note = case["notes"][NOTE_A].as_str().unwrap().to_owned();
+            let entry = case["ledger"]["events"]["evt-a"].clone();
+            let paths = [NOTE_A, ONE, TWO];
+            let events = ["evt-a", "evt-b", "evt-c"];
+            case["notes"] = json!({});
+            case["ledger"]["events"] = json!({});
+            for (path, event) in paths.iter().zip(events) {
+                case["ledger"]["events"][event] = entry.clone();
+                case["ledger"]["events"][event]["relPath"] = json!(path);
+            }
+            // The notes of b and c each took the path before their own.
+            for (path, event) in [(NOTE_A, "evt-b"), (ONE, "evt-c")] {
+                case["notes"][path] = json!(note.replace("evt-a", event));
+            }
+            if free {
+                case["ledger"]["events"]
+                    .as_object_mut()
+                    .unwrap()
+                    .remove("evt-a");
+            }
+            let tmp = live(&case, &stub);
+            let root = tmp.path();
+            let before = get(root, LEDGER);
+            let plan = shipped(root, PREVIEW);
+            assert_eq!(plan["actions"], json!([]), "{plan}");
+            let held: Vec<_> = plan["held"].as_object().unwrap().keys().collect();
+            shipped(root, &publish_reviewed(&plan));
+            let after = get(root, LEDGER);
+            if free {
+                assert!(held.is_empty(), "{plan}");
+                assert_eq!(after["events"]["evt-b"]["relPath"], NOTE_A);
+                assert_eq!(after["events"]["evt-c"]["relPath"], ONE);
+            } else {
+                let all = [
+                    "calendarDelete:evt-a",
+                    "calendarEvent:evt-b",
+                    "calendarEvent:evt-c",
+                ];
+                assert_eq!(held, all, "{plan}");
+                assert_eq!(after, before);
+            }
+        }
     }
 
     // It does not matter that no note links the event of the delete, or that the
@@ -9673,9 +9790,37 @@ mod gws_recovery {
             let report = shipped(root, &[DRAIN, &["--", &name]].concat());
             assert_eq!(report["held"]["rival"], json!(why), "{report}");
             not_approved(root, "rival", &[], LINK_STAYS);
+            // Giving it up needs no decision on the events, and the next plan
+            // does not bring it back.
+            let (_ended, given_up) = copy(root);
+            ends(&given_up, "rival", true);
+            let plan = shipped(&given_up, PREVIEW);
+            assert!(
+                plan["held"]["calendarDelete:evt-rival"].is_string(),
+                "{plan}"
+            );
+            let actions = plan["actions"].as_array().unwrap();
+            assert!(actions.iter().all(|a| a["eventId"] != "evt-rival"));
         }
         assert!(stub.calls().is_empty());
-        sends_once(&alone, "rival", &name);
+        let (_once, once) = copy(&alone);
+        sends_once(&once, "rival", &name);
+        stub.mode("server");
+        shipped(&alone, &[DRAIN, &["--", &name]].concat());
+        stub.mode("ok");
+        // The event is gone and the outcome unknown: that settles without a call,
+        // also when the ledger has got the other event since.
+        let mut both = get(&alone, LEDGER);
+        both["events"]["evt-a"] = ledger["events"]["evt-a"].clone();
+        save(&alone, LEDGER, &both);
+        let calls = call_count(&alone);
+        assert!(confirm(&alone, "rival", "evt-rival").is_ok());
+        let named = name_of(&alone, "rival");
+        let settle = [SETTLE_ONLY, &["--", &named]].concat();
+        assert_eq!(shipped(&alone, &settle)["synced"], json!(["rival"]));
+        assert_eq!(call_count(&alone), calls);
+        let events = &get(&alone, LEDGER)["events"];
+        assert!(events["evt-rival"].is_null() && events["evt-a"].is_object());
     }
 
     // The receipt of an update settles on a note that moved. That would take
@@ -9706,9 +9851,221 @@ mod gws_recovery {
         let why = report["held"]["mine"].as_str().unwrap();
         assert!(why.contains(LINK_STAYS) && why.contains(TWO), "{why}");
         assert_eq!(get(root, LEDGER), two);
+        // The view and the plan say the same, and a record that comes after it
+        // settles only with it. Moving the note back does not settle it either.
+        let view = shipped(root, VIEW);
+        assert_eq!(held_reason(&view, "mine").as_deref(), Some(why));
+        assert_eq!(shipped(root, PREVIEW)["held"]["mine"], json!(why));
+        let (_back, back) = copy(root);
+        fs::rename(back.join(TWO), back.join(NOTE_A)).unwrap();
+        for at in [root, &back] {
+            let held = shipped(at, &settle)["held"]["mine"].clone();
+            assert!(held.as_str().unwrap().contains(LINK_STAYS), "{held}");
+            queue_delete(at, "later", "evt-b");
+            viewed_drain(at, &[]);
+            assert!(held_reason(&shipped(at, VIEW), "later").is_some());
+            assert_eq!(get(at, LEDGER), two);
+            fs::remove_file(at.join(record_path("later"))).unwrap();
+        }
         save(root, LEDGER, &one);
         assert_eq!(shipped(root, &settle)["synced"], json!(["mine"]));
         assert_eq!(get(root, LEDGER)["events"]["evt-a"]["relPath"], TWO);
+    }
+
+    // One note with one event, and the text of that note.
+    fn one_event(stub: &Stub) -> (TempDir, String) {
+        let mut case = parse(TRACKED);
+        let note = case["notes"][NOTE_A].as_str().unwrap().to_owned();
+        case["notes"] = json!({(NOTE_A): note});
+        let entry = case["ledger"]["events"]["evt-a"].clone();
+        case["ledger"]["events"] = json!({"evt-a": entry});
+        (live(&case, stub), note)
+    }
+
+    // No volume can say whether two spellings meant one file once it is gone.
+    #[test]
+    fn a_gone_note_counts_under_every_spelling() {
+        let composed = "tasks/active/회의.md";
+        let decomposed = "tasks/active/\u{1112}\u{116c}\u{110b}\u{1174}.md";
+        for (own, other, one) in [
+            (NOTE_A, "tasks/active/A.md", true),
+            (composed, decomposed, true),
+            (NOTE_A, "tasks/active/other.md", false),
+        ] {
+            let stub = Stub::new();
+            let (tmp, _) = one_event(&stub);
+            let root = tmp.path();
+            fs::remove_file(root.join(NOTE_A)).unwrap();
+            let mut two = get(root, LEDGER);
+            two["events"]["evt-a"]["relPath"] = json!(own);
+            two["events"]["evt-rival"] = two["events"]["evt-a"].clone();
+            two["events"]["evt-rival"]["relPath"] = json!(other);
+            save(root, LEDGER, &two);
+            let plan = shipped(root, PREVIEW);
+            assert_eq!(plan["counts"]["deletes"], if one { 0 } else { 2 }, "{plan}");
+            queue_delete(root, "gone", "evt-a");
+            let mut record = get(root, &record_path("gone"));
+            record["taskPath"] = json!(own);
+            save(root, &record_path("gone"), &record);
+            if one {
+                for event in ["evt-a", "evt-rival"] {
+                    let why = plan["held"][format!("calendarDelete:{event}")].as_str();
+                    assert!(why.unwrap().contains(LINK_STAYS), "{plan}");
+                }
+                stays(root, "gone", LINK_STAYS);
+                not_approved(root, "gone", &[], LINK_STAYS);
+            } else {
+                stays(root, "gone", APPROVE);
+            }
+            assert!(stub.calls().is_empty());
+        }
+    }
+
+    // The preview settles the receipt only in memory. On disk the note still has
+    // two events, so the plan neither deletes nor moves the one that is left.
+    #[test]
+    fn a_plan_waits_for_the_receipt_that_takes_the_second_event_out() {
+        for (timed, action) in [(false, "delete"), (true, "patch")] {
+            let stub = Stub::new();
+            let (tmp, note) = one_event(&stub);
+            let root = tmp.path();
+            let mut two = get(root, LEDGER);
+            two["events"]["evt-rival"] = two["events"]["evt-a"].clone();
+            save(root, LEDGER, &two);
+            queue_delete(root, "mine", "evt-rival");
+            let name = name_of(root, "mine");
+            let intent = name.split_once('=').unwrap().1;
+            let receipt = json!({"intent":intent,"result":"evt-rival"});
+            let receipts = json!({"schema":"atask.gws-receipts.v1","receipts":{"mine":receipt}});
+            save(root, RECEIPTS, &receipts);
+            fs::remove_file(root.join(NOTE_A)).unwrap();
+            let changed = match timed {
+                true => note.replacen("title: ", "title: New ", 1),
+                false => note.replacen("---\n", "---\nstatus: cancelled\n", 1),
+            };
+            put(root, TWO, &changed);
+            let plan = shipped(root, PREVIEW);
+            assert_eq!(plan["actions"], json!([]), "{plan}");
+            let key = if timed {
+                "calendarEvent:evt-a"
+            } else {
+                "calendarDelete:evt-a"
+            };
+            let why = plan["held"][key].as_str().unwrap();
+            assert!(why.contains(LINK_STAYS), "{why}");
+            assert!(why.contains("Settle that receipt first"), "{why}");
+            let settle = [SETTLE_ONLY, &["--", &name]].concat();
+            assert_eq!(shipped(root, &settle)["synced"], json!(["mine"]));
+            let plan = shipped(root, PREVIEW);
+            assert_eq!(plan["actions"][0]["action"], action, "{plan}");
+            assert!(plan["held"][key].is_null(), "{plan}");
+            assert!(stub.calls().is_empty());
+        }
+    }
+
+    // The same for a delete that is queued already, also when the other event has
+    // another spelling of the path of the gone note.
+    #[test]
+    fn a_queued_delete_waits_for_the_receipt_that_takes_the_second_event_out() {
+        for other in [NOTE_A, "tasks/active/A.md"] {
+            let stub = Stub::new();
+            let (tmp, _) = one_event(&stub);
+            let root = tmp.path();
+            let mut two = get(root, LEDGER);
+            two["events"]["evt-rival"] = two["events"]["evt-a"].clone();
+            two["events"]["evt-rival"]["relPath"] = json!(other);
+            save(root, LEDGER, &two);
+            queue_delete(root, "mine", "evt-rival");
+            let mut record = get(root, &record_path("mine"));
+            record["taskPath"] = json!(other);
+            save(root, &record_path("mine"), &record);
+            let name = name_of(root, "mine");
+            let intent = name.split_once('=').unwrap().1;
+            let receipt = json!({"intent":intent,"result":"evt-rival"});
+            let receipts = json!({"schema":"atask.gws-receipts.v1","receipts":{"mine":receipt}});
+            save(root, RECEIPTS, &receipts);
+            fs::remove_file(root.join(NOTE_A)).unwrap();
+            queue_delete(root, "queued", "evt-a");
+            let same = if other == NOTE_A {
+                "is not settled"
+            } else {
+                LINK_STAYS
+            };
+            not_approved(root, "queued", &[], same);
+            let view = shipped(root, VIEW);
+            let why = held_reason(&view, "queued").unwrap();
+            assert!(why.contains("is not settled"), "{why}");
+            let settle = [SETTLE_ONLY, &["--", &name]].concat();
+            assert_eq!(shipped(root, &settle)["synced"], json!(["mine"]));
+            let name = approved(root, "queued", &[]);
+            sends_once(root, "queued", &name);
+        }
+    }
+
+    // While the call of an update runs, the person moves the link to another
+    // note. The first note does not get it back, whether the result came at once
+    // or was confirmed later. Without a link before the call it gets the ID only
+    // if no other note has the task by then.
+    #[test]
+    fn a_task_update_does_not_bring_a_moved_link_back() {
+        for (linked, mode) in [(true, "ok"), (true, "server"), (false, "ok")] {
+            let stub = Stub::new();
+            let (tmp, id) = pending("task patch", &stub);
+            let root = tmp.path();
+            let note = fs::read_to_string(root.join(ONE)).unwrap();
+            let lines = note.lines().filter(|l| !l.starts_with("google"));
+            let bare = lines.map(|l| format!("{l}\n")).collect::<String>();
+            assert_ne!(bare, note);
+            put(root, "bare.md", &bare);
+            put(root, "linked.md", &note);
+            if !linked {
+                put(root, ONE, &bare);
+            }
+            let name = approved(root, &id, &[]);
+            let script = fs::read_to_string(stub.bin()).unwrap();
+            let at = |path: &str| root.join(path).display().to_string();
+            let copies = format!(
+                "cp '{}' '{}'\ncp '{}' '{}'\ncase \"$mode\" in",
+                at("linked.md"),
+                at(TWO),
+                at("bare.md"),
+                at(ONE)
+            );
+            fs::write(stub.bin(), script.replacen("case \"$mode\" in", &copies, 1)).unwrap();
+            stub.mode(mode);
+            let report = shipped(root, &[DRAIN, &["--", &name]].concat());
+            stub.mode("ok");
+            let calls = stub.calls().len();
+            if mode == "server" {
+                assert!(report["held"][&id].is_string(), "{report}");
+                assert_eq!(get(root, &record_path(&id))["noteLinked"], true);
+                let task = get(root, &record_path(&id))["googleTaskId"].clone();
+                confirm(root, &id, task.as_str().unwrap()).unwrap();
+                let now = name_of(root, &id);
+                let settle = [SETTLE_ONLY, &["--", &now]].concat();
+                assert_eq!(shipped(root, &settle)["synced"], json!([id]));
+            } else if linked {
+                assert_eq!(report["synced"], json!([id]), "{report}");
+            } else {
+                let why = report["held"][&id].as_str().unwrap();
+                assert!(!why.is_empty(), "{report}");
+                let why = held_reason(&shipped(root, VIEW), &id).unwrap();
+                assert!(why.contains(TWO), "{why}");
+            }
+            assert!(get(root, &record_path(&id))["noteLinked"].is_null());
+            assert_eq!(stub.calls().len(), calls);
+            assert_eq!(fs::read_to_string(root.join(ONE)).unwrap(), bare);
+            assert_eq!(fs::read_to_string(root.join(TWO)).unwrap(), note);
+            if !linked {
+                // With one note again, the ID goes to it.
+                fs::remove_file(root.join(TWO)).unwrap();
+                let now = name_of(root, &id);
+                let settle = [SETTLE_ONLY, &["--", &now]].concat();
+                assert_eq!(shipped(root, &settle)["synced"], json!([id]));
+                let after = fs::read_to_string(root.join(ONE)).unwrap();
+                assert!(after.contains("googleTaskId"), "{after}");
+            }
+        }
     }
 
     // The person took the list out while the call ran, which is newer than the

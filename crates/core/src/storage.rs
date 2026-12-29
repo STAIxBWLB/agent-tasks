@@ -7,6 +7,7 @@ use std::{
     sync::Arc,
 };
 use tempfile::NamedTempFile;
+use unicode_normalization::UnicodeNormalization;
 
 pub struct Workspace {
     pub(crate) root: PathBuf,
@@ -85,6 +86,27 @@ impl Workspace {
             .ok()
             .and_then(|p| p.canonicalize().ok())
             .unwrap_or_else(|| self.root.join(path))
+    }
+
+    /// Whether two paths may name one note. Only the volume knows which spellings
+    /// it takes for the same file, and it cannot tell for a file that is gone.
+    /// Then paths that differ only in case or normalization count as one.
+    pub(crate) fn may_be_one(&self, a: &str, b: &str) -> bool {
+        if a == b || self.identity(a) == self.identity(b) {
+            return true;
+        }
+        let gone = |path: &str| !self.root.join(path).exists();
+        (gone(a) || gone(b)) && self.folded(a) == self.folded(b)
+    }
+
+    // The nearest folder that exists still has one identity.
+    fn folded(&self, path: &str) -> String {
+        let full = self.root.join(path);
+        let known = (full.ancestors())
+            .find_map(|dir| Some((dir.canonicalize().ok()?, full.strip_prefix(dir).ok()?)));
+        let full = known.map_or(full.clone(), |(dir, rest)| dir.join(rest));
+        let lower = full.to_string_lossy().nfd().collect::<String>();
+        lower.to_lowercase().nfd().collect()
     }
 
     /// What a preview would have written to this note before now.
