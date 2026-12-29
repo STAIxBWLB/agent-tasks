@@ -1166,6 +1166,14 @@ pub struct DrainReport {
     called: BTreeSet<String>,
 }
 
+/// The only next step in the report of a live drain that made a call: what it
+/// saw of a record before a later call can be out of date.
+fn after_a_call(id: &str) -> String {
+    format!(
+        "This drain made a provider call, which can change what comes next. Run google drain --dry-run, which shows the next step of record {id}"
+    )
+}
+
 pub(crate) fn settlement_failed(record: &Record, error: &anyhow::Error) -> String {
     format!(
         "receipt saved but local settlement failed: {error:#}. Repair the cause and run {} to finish without another call",
@@ -1385,17 +1393,6 @@ impl Holds {
         }
     }
 
-    // The others still wait in this run, but its approval is used up.
-    fn called(&mut self, id: &str) {
-        for blocker in [&mut self.calendar_insert, &mut self.task_insert] {
-            if let Some((_, why)) = blocker.as_mut().filter(|(first, _)| first == id) {
-                *why = format!(
-                    "insert {id} went first in this drain, whose report says what became of it. Run google drain --dry-run, which shows the next step"
-                );
-            }
-        }
-    }
-
     // Other inserts repeat the reason of the one they wait for, so it has to be
     // the reason shown there: behind a web receipt, one without release steps.
     pub fn share_waits(
@@ -1503,7 +1500,8 @@ impl Holds {
                 && missing.is_none()
                 && web.is_none()
                 && record.approved(sim)
-                && matches!(record.check_replay(ws, sim, ledger, false), Ok(None));
+                && matches!(record.check_replay(ws, sim, ledger, false), Ok(None))
+                && ws.next_step(sim, ledger, record).is_none();
             if goes {
                 approved.push(record);
             } else if unfinished {
@@ -2646,7 +2644,6 @@ impl Workspace {
                 .flatten()
         };
         let mut report = DrainReport::default();
-        let mut uncalled = BTreeSet::new();
         let mut holds = Holds::default();
         // Settle every receipt before reserving notes or considering new calls.
         // A failed settlement remains on disk with its receipt for the next run.
@@ -2667,9 +2664,6 @@ impl Workspace {
                 if let Some(reason) =
                     Unsettled::blocks(&unsettled, self, &sim, &ledger, record, held)
                 {
-                    if !receipts {
-                        uncalled.insert(id.clone());
-                    }
                     report.held.insert(id, reason);
                     unsettled.extend(left(self, &sim, record));
                     continue;
@@ -2710,9 +2704,6 @@ impl Workspace {
                     }
                     Ok(Replay::Apply { receipt, targets }) => (receipt, targets),
                     Err(error) => {
-                        if !receipts {
-                            uncalled.insert(id.clone());
-                        }
                         report.held.insert(id, format!("{error:#}"));
                         unsettled.extend(left(self, &sim, record));
                         continue;
@@ -2742,9 +2733,6 @@ impl Workspace {
                         sim.call(&record.data)
                     };
                     report.called.insert(id.clone());
-                    if sim.live() && !self.preview {
-                        holds.called(&id);
-                    }
                     let result = match called {
                         Ok(Called::Done(id)) => Some(id),
                         Ok(Called::Failed { status, error }) => {
@@ -2756,15 +2744,15 @@ impl Workspace {
                             if error == FAILED || crate::provider::no_effect(&error) {
                                 report.failed.push(id.clone());
                             } else {
-                                // The next step is that of the saved record.
-                                if sim.live() {
-                                    record.save(self)?;
-                                }
                                 // A newly unresolved insert blocks every later
                                 // insert of its kind in this run, as it would
-                                // on the next one. Say how to recover now:
-                                // the next drain would, but may never run.
-                                let reason = match self.next_step(&sim, &ledger, record) {
+                                // on the next one. The fixture says how to
+                                // recover now: the next drain would, but may
+                                // never run.
+                                let next = (!sim.live())
+                                    .then(|| self.next_step(&sim, &ledger, record))
+                                    .flatten();
+                                let reason = match next {
                                     Some(next) => format!("{error}. {next}"),
                                     None => error,
                                 };
@@ -2841,6 +2829,8 @@ impl Workspace {
                             format!(
                                 "a drain would make this call but could not settle its result: {error:#}. Repair that before you name this record"
                             )
+                        } else if sim.live() && report.called.contains(&id) {
+                            format!("receipt saved but local settlement failed: {error:#}")
                         } else {
                             settlement_failed(record, &error)
                         };
@@ -2868,24 +2858,21 @@ impl Workspace {
                 record.save(self)?;
             }
         }
+        let outdated = sim.live() && !self.preview && !report.called.is_empty();
         for record in &records {
-            if let Some(reason) = report.held.get_mut(record.id()) {
-                // A call after it can have left something to wait for, or have
-                // been the one it waits for. Its approval is not offered then.
-                if !report.called.is_empty()
-                    && uncalled.contains(record.id())
-                    && let Some(now) = Unsettled::blocks(
-                        &unsettled,
-                        self,
-                        &sim,
-                        &ledger,
-                        record,
-                        holds.reason(record),
-                    )
-                {
-                    *reason = now;
-                }
-                *reason = (holds.claims).reason(self, &sim, record, std::mem::take(reason));
+            let id = record.id();
+            if let Some(reason) = report.held.get_mut(id) {
+                // A claim is looked for in the full text, which can name its note.
+                let claimed = holds.claims.over(self, &sim, record, reason).is_some();
+                *reason = if claimed || !outdated {
+                    (holds.claims).reason(self, &sim, record, std::mem::take(reason))
+                } else if report.called.contains(id) {
+                    // Its first sentence is the outcome. The others are steps.
+                    let known = reason.split(". ").next().unwrap_or_default();
+                    format!("{known}. {}", after_a_call(id))
+                } else {
+                    after_a_call(id)
+                };
             }
         }
         Ok(report)

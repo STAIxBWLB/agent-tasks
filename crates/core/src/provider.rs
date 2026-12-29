@@ -223,7 +223,7 @@ impl Gws {
             &serde_json::to_vec_pretty(&json!({"schema":SCHEMA,"receipts":self.receipts}))?,
             !self.file.exists(),
         )
-        .context("cannot persist the gws receipt. The call may have taken effect: reconcile before replay")
+        .context("cannot persist the gws receipt, so the call may have taken effect without one. Reconcile before replay")
     }
 
     /// Run one call. A confirmed effect is recorded in memory together with

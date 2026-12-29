@@ -266,7 +266,14 @@ impl Ledger {
         if r["op"] == "calendarDelete" {
             require_parent(ws, path)?;
             let id = r["googleTaskId"].as_str().unwrap();
-            return delete_targets(ws, sim, id, receipt.is_none(), links);
+            // Sending clears the link of an inactive note, and the texts ask to
+            // take it out of a live one. Neither may happen here.
+            let sending = receipt.is_none();
+            let keeps = |path: &str, dest: &str| match sending && sim.live() {
+                true => self.check_insert_path(path, dest, Some(id)),
+                false => Ok(()),
+            };
+            return delete_targets(ws, sim, id, sending, links, keeps);
         }
         let (_, dest) = sim.destination(None)?;
         if let Some(id) = receipt {
@@ -767,6 +774,7 @@ fn delete_targets(
     id: &str,
     sending: bool,
     links: Option<&Links>,
+    keeps: impl Fn(&str, &str) -> Result<()>,
 ) -> Result<Vec<String>> {
     let (_, dest) = sim.destination(None)?;
     let next = match (sending, sim.live()) {
@@ -792,6 +800,7 @@ fn delete_targets(
         {
             continue;
         }
+        keeps(&path, dest)?;
         check_inactive(&doc, &path, sim, id, next)?;
         ws.ensure_unclaimed(&doc)?;
         targets.push(path);
@@ -1187,6 +1196,15 @@ fn plan_sync(
             )),
             _ => wait,
         };
+        // The steps below change the link or lead to a delete of the event.
+        if sim.live()
+            && wait.is_none()
+            && let Some(path) =
+                (paths.iter()).find(|path| after.other_event(path, destination, Some(id)).is_some())
+            && let Err(error) = after.check_insert_path(path, destination, None)
+        {
+            return format!("{error:#}");
+        }
         if paths.len() == 1 {
             return all_day_hold(id, path, sim.live(), queued, unlink, wait.as_deref());
         }
@@ -1218,6 +1236,12 @@ fn plan_sync(
                 && let Some(id) = id
                 && let Err(error) = check_inactive(&doc, &path, sim, &id, UNLINK)
             {
+                let error = match sim.live() {
+                    true => after.check_insert_path(&path, destination, Some(&id)),
+                    false => Ok(()),
+                }
+                .err()
+                .unwrap_or(error);
                 if ledger.0["events"][&id]["calendarId"] == destination
                     && must_hold(&id, all_day(&doc, &path).unwrap_or(false), true)
                 {

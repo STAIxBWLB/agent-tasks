@@ -300,6 +300,17 @@ fn shipped_drain(root: &Path, drain: &[&str], named: &[&str], view: &Value) {
     assert_eq!(report["failed"], json!([]));
     assert_eq!(call_count(root), calls, "a drain without the switch called");
 }
+// Whether a held reason has no step but a new view, or names a claim instead.
+fn points_to_view(held: &Value, id: &Value, called: bool) -> bool {
+    let (held, id) = (held.as_str().unwrap(), id.as_str().unwrap());
+    let pointer = format!(
+        "This drain made a provider call, which can change what comes next. Run google drain --dry-run, which shows the next step of record {id}"
+    );
+    let known = held.strip_suffix(&pointer);
+    known.map_or(held.contains("execution claim"), |known| {
+        known.is_empty() != called && !known.trim_end_matches(". ").contains(". ")
+    })
+}
 // Runs a drain, first with --dry-run, and compares the two for every record.
 fn viewed_drain(root: &Path, named: &[&str]) -> Value {
     viewed(root, DRAIN, named)
@@ -468,6 +479,12 @@ fn viewed(root: &Path, drain: &[&str], named: &[&str]) -> Value {
             outcome,
             "{row} {report}"
         );
+        // After a call a live drain only points to a new view.
+        if live && made > 0 && held.is_string() {
+            let called = row["outcome"] == "send";
+            assert!(points_to_view(held, id, called), "{row} {report}");
+            continue;
+        }
         // Only the drain has a receipt after the call. The view names the same
         // cause, also where that record holds a later one.
         let foreseen = held.as_str().map(|h| {
@@ -4582,13 +4599,19 @@ fn gws_failures_map_to_recognized_states_without_leaking_output() {
         );
         no_secret(root, &text);
 
-        // The first report already says how to recover: its cause, then the
-        // text google retry prints.
+        // The report says what became of the call. How to recover is in the
+        // view, in the words of google retry.
         if !failed {
             let text = refusal(root, &["google", "retry", &id]);
             let steps = text.trim().split_once(": ").unwrap().1;
+            let held = &report["held"][&id];
+            assert!(points_to_view(held, &json!(id), true), "{mode}: {report}");
             let cause = record["lastError"].as_str().unwrap();
-            assert_eq!(report["held"][&id], format!("{cause}. {steps}"), "{mode}");
+            let known = held.as_str().unwrap().split(". ").next().unwrap();
+            assert!(cause.starts_with(known), "{mode}: {report}");
+            let view = run(root, &["google", "drain", "--dry-run"]);
+            let shown = view["records"][0]["reason"].as_str().unwrap();
+            assert!(shown.contains(steps), "{mode}: {shown}\n{steps}");
         }
 
         // Nothing is resent on the next drain: no-effect failures wait for
@@ -4714,13 +4737,9 @@ fn gws_unknown_insert_holds_later_inserts_in_the_same_drain() {
     let report = run(root, DRAIN);
     assert_eq!(report["synced"], json!([]), "{report}");
     assert_eq!(stub.calls().len(), 1, "{report}");
-    let held = report["held"].as_object().unwrap();
-    assert_eq!(held.len(), 2, "{report}");
-    assert!(
-        held.values()
-            .any(|r| r.as_str().unwrap().contains("remains unresolved")),
-        "{report}"
-    );
+    assert_eq!(report["held"].as_object().unwrap().len(), 2, "{report}");
+    let view = run(root, &["google", "drain", "--dry-run"]);
+    assert!(view.to_string().contains("remains unresolved"), "{view}");
     // The next drain still sends nothing.
     assert_eq!(ok(root, DRAIN)["synced"], json!([]));
     assert_eq!(stub.calls().len(), 1);
@@ -5958,9 +5977,12 @@ mod gws_recovery {
             let file = record_path(&id);
             stub.mode("gone");
             let report = run(root, DRAIN);
+            let held = &report["held"][&id];
+            assert!(points_to_view(held, &json!(id), true), "{op}: {report}");
             let sent = stub.calls().len();
+            let shown = held_reason(&run(root, VIEW), &id).unwrap();
             let text = refusal(root, &["google", "retry", "--", &id]);
-            for text in [report["held"][&id].as_str().unwrap(), &text] {
+            for text in [&shown, &text] {
                 assert!(text.contains("so nothing was applied"), "{op}: {text}");
                 assert!(text.contains(&needs_approval(&id)), "{op}: {text}");
                 let place = if op.starts_with("calendar") {
@@ -6479,7 +6501,7 @@ mod gws_recovery {
         for synced in [json!(["c"]), json!([])] {
             let report = viewed_drain(root, &[]);
             assert_eq!(report["synced"], synced, "{report}");
-            let why = report["held"]["b"].as_str().unwrap();
+            let why = held_reason(&run(root, VIEW), "b").unwrap();
             assert!(why.contains("record a has a receipt"), "{why}");
             assert_eq!(stub.calls().len(), 2);
         }
@@ -7236,6 +7258,14 @@ mod gws_recovery {
                 },
             ),
             ("calendar delete", "as it is", true, |_, _| {}),
+            (
+                "calendar delete",
+                "second event of the note",
+                true,
+                |root, _| {
+                    rival(root);
+                },
+            ),
             ("calendar delete", "linked again", false, |root, _| {
                 edit(root, "status: cancelled\n", "");
             }),
@@ -8980,10 +9010,16 @@ mod gws_recovery {
             let name = approved(root, &id, &[]);
             let calls = call_count(root);
             stub.mode("gone");
-            let report = shipped(root, &[DRAIN, &["--", &name]].concat());
-            let held = report["held"][&id].as_str().unwrap();
-            assert!(held.contains("nothing is left to delete"), "{held}");
+            shipped(root, &[DRAIN, &["--", &name]].concat());
+            stays(root, &id, "nothing is left to delete");
             assert_eq!(call_count(root), calls + 1);
+            // Another event of the note does not stop the confirmation.
+            let ledger = get(root, LEDGER);
+            rival(root);
+            stays(root, &id, "nothing is left to delete");
+            let (_outer, copied) = copy(root);
+            confirm(&copied, &id, ODD).unwrap();
+            save(root, LEDGER, &ledger);
             confirm(root, &id, ODD).unwrap();
             let name = name_of(root, &id);
             shipped(root, &["google", "drain", "--settle-only", "--", &name]);
@@ -9217,113 +9253,212 @@ mod gws_recovery {
         }
     }
 
-    // An insert is sent again after an unknown call, and the outcome of the new
-    // call is unknown as well. The other insert then waits for that, no longer
-    // for a call that is approved.
+    // A call can change what the records before and after it need. So the report
+    // only points to the view, whose offer the next command accepts.
     #[test]
-    fn a_waiting_insert_shows_what_became_of_the_call_before_it() {
-        for op in ["calendar insert", "task insert"] {
-            let stub = Stub::new();
-            let (tmp, first) = pending(op, &stub);
-            let root = tmp.path();
-            let mut record = get(root, &record_path(&first));
-            record["status"] = json!("syncing");
-            record["attempts"] = json!(1);
-            record["lastError"] = json!("provider_outcome_unknown: test");
-            save(root, &record_path(&first), &record);
-            let name = approved(root, &first, &["--not-applied"]);
-            let second = "zz-second";
-            put(root, TWO, &fs::read_to_string(root.join(ONE)).unwrap());
-            let waiting = insert_record(op.starts_with("calendar"), second, TWO);
-            save(root, &record_path(second), &waiting);
-            stub.mode("server");
-            let other = name_of(root, second);
-            let report = shipped(root, &[DRAIN, &["--", &name, &other]].concat());
-            assert_eq!(call_count(root), 1, "{op}: {report}");
-            let reason = report["held"][second].as_str().unwrap();
-            assert!(reason.contains(RECOVER), "{op}: {reason}");
-            assert!(!reason.contains("is approved"), "{op}: {reason}");
-            let again = held_reason(&shipped(root, VIEW), second).unwrap();
-            let step = again.split_once(" unresolved. ").unwrap().1;
-            assert!(reason.ends_with(step), "{op}: {reason}\n{again}");
-        }
-    }
-
-    // After a call with a known outcome the other insert still waits for a new
-    // view, but no longer for an approval that is used up.
-    #[test]
-    fn a_waiting_insert_does_not_call_a_used_approval_current() {
-        for op in ["calendar insert", "task insert"] {
-            for (mode, list, second) in [
-                ("ok", "synced", "zz-second"),
-                ("rate", "failed", "zz-second"),
-                // The drain comes to this one before the call.
-                ("ok", "synced", "--a-second"),
-                ("rate", "failed", "--a-second"),
-                ("server", "held", "--a-second"),
-            ] {
-                let stub = Stub::new();
-                let (tmp, first) = pending(op, &stub);
-                assert_eq!(second < first.as_str(), second == "--a-second");
-                let root = tmp.path();
-                let mut record = get(root, &record_path(&first));
-                record["status"] = json!("syncing");
-                record["attempts"] = json!(1);
-                record["lastError"] = json!("provider_outcome_unknown: test");
-                save(root, &record_path(&first), &record);
-                let name = approved(root, &first, &["--not-applied"]);
-                put(root, TWO, &fs::read_to_string(root.join(ONE)).unwrap());
-                let waiting = insert_record(op.starts_with("calendar"), second, TWO);
-                save(root, &record_path(second), &waiting);
-                stub.mode(mode);
-                let other = name_of(root, second);
-                let report = shipped(root, &[DRAIN, &["--", &name, &other]].concat());
-                assert_eq!(call_count(root), 1, "{op}: {report}");
-                let reason = report["held"][second].as_str().unwrap();
-                assert!(!reason.contains("is approved"), "{op}: {reason}");
-                if list == "held" {
-                    assert!(report["held"][&first].is_string(), "{op}: {report}");
-                    assert!(reason.contains(RECOVER), "{op}: {reason}");
-                    continue;
-                }
-                assert_eq!(report[list], json!([first]), "{op}: {report}");
-                assert!(reason.contains("google drain --dry-run"), "{op}: {reason}");
-                stays(root, second, APPROVE);
-            }
-        }
-    }
-
-    // An approval offered to a record is still accepted after the calls that
-    // the same drain made for later records.
-    #[test]
-    fn a_later_call_leaves_no_outdated_offer() {
+    fn a_drain_that_made_a_call_only_points_to_the_view() {
         for op in ["calendar insert", "task insert"] {
             for mode in ["ok", "rate", "server"] {
-                let stub = Stub::new();
-                let (tmp, later) = pending(op, &stub);
-                let root = tmp.path();
-                let first = "--a-first";
-                assert!(first < later.as_str());
-                put(root, TWO, &fs::read_to_string(root.join(ONE)).unwrap());
-                let waiting = insert_record(op.starts_with("calendar"), first, TWO);
-                save(root, &record_path(first), &waiting);
-                let name = approved(root, &later, &[]);
-                let other = name_of(root, first);
-                stub.mode(mode);
-                let report = shipped(root, &[DRAIN, &["--", &name, &other]].concat());
-                assert_eq!(call_count(root), 1, "{op}: {report}");
-                let reason = report["held"][first].as_str().unwrap();
-                let unknown = mode == "server";
-                assert_eq!(reason.contains(APPROVE), !unknown, "{op}: {reason}");
-                assert_eq!(reason.contains(RECOVER), unknown, "{op}: {reason}");
-                stub.mode("ok");
-                if unknown {
-                    not_approved(root, first, &[], "was not approved");
-                } else {
-                    let name = approved(root, first, &[]);
-                    sends_once(root, first, &name);
+                // The drain comes to the second one before the call or after it.
+                for (second, again) in [
+                    ("--a-second", false),
+                    ("--a-second", true),
+                    ("zz-second", true),
+                ] {
+                    let at = format!("{op}, {mode}, {second}, {again}");
+                    let stub = Stub::new();
+                    let (tmp, first) = pending(op, &stub);
+                    assert_eq!(second < first.as_str(), second == "--a-second");
+                    let root = tmp.path();
+                    if again {
+                        let mut record = get(root, &record_path(&first));
+                        record["status"] = json!("syncing");
+                        record["attempts"] = json!(1);
+                        record["lastError"] = json!("provider_outcome_unknown: test");
+                        save(root, &record_path(&first), &record);
+                    }
+                    let stated: &[&str] = if again { &["--not-applied"] } else { &[] };
+                    let name = approved(root, &first, stated);
+                    put(root, TWO, &fs::read_to_string(root.join(ONE)).unwrap());
+                    let waiting = insert_record(op.starts_with("calendar"), second, TWO);
+                    save(root, &record_path(second), &waiting);
+                    stub.mode(mode);
+                    let other = name_of(root, second);
+                    let report = shipped(root, &[DRAIN, &["--", &name, &other]].concat());
+                    assert_eq!(call_count(root), 1, "{at}: {report}");
+                    let points = |id: &str, called| {
+                        assert!(
+                            points_to_view(&report["held"][id], &json!(id), called),
+                            "{at}: {report}"
+                        );
+                    };
+                    points(second, false);
+                    stub.mode("ok");
+                    if mode == "server" {
+                        points(&first, true);
+                        stays(root, &first, RECOVER);
+                        stays(root, second, RECOVER);
+                        not_approved(root, second, &[], "was not approved");
+                    } else {
+                        let list = if mode == "ok" { "synced" } else { "failed" };
+                        assert_eq!(report[list], json!([first]), "{at}: {report}");
+                        stays(root, second, APPROVE);
+                        let name = approved(root, second, &[]);
+                        sends_once(root, second, &name);
+                    }
                 }
             }
+        }
+    }
+
+    // Also where the later call is the delete of the same event, and where the
+    // record that was called is held itself.
+    #[test]
+    fn a_later_call_leaves_no_step_for_an_earlier_record() {
+        let stub = Stub::new();
+        let (tmp, later) = pending("calendar delete", &stub);
+        let root = tmp.path();
+        let first = "--a-first";
+        assert!(first < later.as_str());
+        let mut twin = get(root, &record_path(&later));
+        twin["id"] = json!(first);
+        save(root, &record_path(first), &twin);
+        let names = [name_of(root, first), approved(root, &later, &[])];
+        let drain = [DRAIN, &["--", &names[0], &names[1]]].concat();
+        let report = shipped(root, &drain);
+        assert_eq!(report["synced"], json!([later]), "{report}");
+        let held = &report["held"][first];
+        assert!(points_to_view(held, &json!(first), false), "{report}");
+        let view = shipped(root, &[VIEW, &["--", &names[0]]].concat());
+        assert!(!view.to_string().contains("google approve"), "{view}");
+        not_approved(root, first, &[], "was not approved");
+
+        let stub = Stub::new();
+        let (tmp, first) = pending("calendar insert", &stub);
+        let root = tmp.path();
+        save(
+            root,
+            &record_path("zz-later"),
+            &super::task_delete("zz-later", "task-z"),
+        );
+        let names = [approved(root, &first, &[]), approved(root, "zz-later", &[])];
+        stub.mode("server");
+        let report = shipped(root, &[DRAIN, &["--", &names[0], &names[1]]].concat());
+        assert_eq!(call_count(root), 2, "{report}");
+        for id in [first.as_str(), "zz-later"] {
+            let held = &report["held"][id];
+            assert!(points_to_view(held, &json!(id), true), "{report}");
+        }
+    }
+
+    // While the note names another list no call is made, so the insert that waits
+    // for this one is not told that it is approved.
+    #[test]
+    fn an_approved_insert_with_another_list_is_not_called_approved() {
+        let stub = Stub::new();
+        let (tmp, first) = pending("task insert", &stub);
+        let root = tmp.path();
+        let mut record = get(root, &record_path(&first));
+        record["status"] = json!("syncing");
+        record["attempts"] = json!(1);
+        record["lastError"] = json!("provider_outcome_unknown: test");
+        save(root, &record_path(&first), &record);
+        let name = approved(root, &first, &["--not-applied"]);
+        let note = fs::read_to_string(root.join(ONE)).unwrap();
+        let second = "zz-second";
+        put(root, TWO, &note);
+        save(
+            root,
+            &record_path(second),
+            &insert_record(false, second, TWO),
+        );
+        let waits = || held_reason(&shipped(root, VIEW), second).unwrap();
+        assert!(waits().contains("is approved"), "{}", waits());
+        let named = "---\ngoogleTaskListId: elsewhere\n";
+        put(root, ONE, &note.replacen("---\n", named, 1));
+        assert!(!waits().contains("is approved"), "{}", waits());
+        stays(root, &first, "elsewhere");
+        stays(root, second, &first);
+        // With its list back, the unused approval counts again.
+        put(root, ONE, &note);
+        sends_once(root, &first, &name);
+    }
+
+    // Both events may be right, so a delete that a call would send does not ask
+    // to take the link out, and does not take it out itself.
+    #[test]
+    fn a_delete_with_two_events_for_the_note_keeps_its_link() {
+        let stub = Stub::new();
+        let (template, id) = pending("calendar delete", &stub);
+        for (what, status, time) in [
+            ("cancelled", "status: cancelled\n", "T10:00:00Z"),
+            ("timed", "", "T10:00:00Z"),
+            ("all day", "", ""),
+        ] {
+            let (_outer, root) = copy(template.path());
+            let note = fs::read_to_string(root.join(ONE)).unwrap();
+            let changed = note.replacen("status: cancelled\n", status, 1);
+            let changed = changed.replace("T10:00:00Z", time);
+            assert_eq!(changed == note, what == "cancelled", "{note}");
+            put(&root, ONE, &changed);
+            rival(&root);
+            stays(&root, &id, LINK_STAYS);
+            let plan = shipped(&root, PREVIEW);
+            let texts = plan["held"].as_object().unwrap().values();
+            for why in texts.clone().map(|why| why.as_str().unwrap()) {
+                for step in [
+                    "take the calendar link",
+                    "take its calendar link",
+                    "Reconcile",
+                ] {
+                    assert!(!why.contains(step), "{what}: {why}");
+                }
+            }
+            assert!(plan["held"][&id].as_str().unwrap().contains(LINK_STAYS));
+            not_approved(&root, &id, &[], LINK_STAYS);
+        }
+    }
+
+    // The same holds before a delete is queued: no hold of the plan asks for a
+    // change of the link while the ledger gives the note to two events.
+    #[test]
+    fn a_plan_with_two_events_for_a_note_keeps_its_link() {
+        let path = "tasks/active/a.md";
+        for (what, all_day, twice, ignored) in [
+            ("all day", true, false, false),
+            ("two notes", false, true, false),
+            ("ignored", false, false, true),
+            ("ignored, all day", true, false, true),
+        ] {
+            let stub = Stub::new();
+            let tmp = live(&parse(TRACKED), &stub);
+            let root = tmp.path();
+            let mut note = fs::read_to_string(root.join(path)).unwrap();
+            if all_day {
+                note = note.replace("T10:00:00+09:00", "");
+                note = note.replace("T11:00:00+09:00", "");
+                put(root, path, &note);
+            }
+            if twice {
+                put(root, TWO, &note);
+            }
+            if ignored {
+                put(root, ".maruignore", path);
+            }
+            let held = || {
+                let plan = shipped(root, PREVIEW);
+                let held = plan["held"].as_object().unwrap();
+                let why = held.iter().find(|(key, _)| key.ends_with(":evt-a"));
+                why.unwrap_or_else(|| panic!("{what}: {plan}"))
+                    .1
+                    .to_string()
+            };
+            assert!(!held().contains(LINK_STAYS), "{what}: {}", held());
+            let mut ledger = get(root, LEDGER);
+            ledger["events"]["evt-rival"] = ledger["events"]["evt-a"].clone();
+            save(root, LEDGER, &ledger);
+            assert!(held().contains(LINK_STAYS), "{what}: {}", held());
+            assert!(!held().contains("take "), "{what}: {}", held());
         }
     }
 
@@ -9630,10 +9765,9 @@ mod gws_recovery {
             unconfirmed();
             // The call of the insert itself can be confirmed.
             let name = approved(root, &id, &[]);
-            let report = shipped(root, &[DRAIN, &["--", &name]].concat());
+            shipped(root, &[DRAIN, &["--", &name]].concat());
             assert!(stub.calls().last().unwrap().contains(" insert "));
-            let reason = report["held"][&id].as_str().unwrap();
-            assert!(reason.contains("google confirm"), "{reason}");
+            stays(root, &id, "google confirm");
             stub.mode("ok");
             let name = approved(root, &id, &["--not-applied"]);
             sends_once(root, &id, &name);
@@ -11055,9 +11189,9 @@ fn a_live_drain_sends_the_plain_record_beside_a_ready_web_record() {
     let bytes = fs::read(root.join(record_path("web"))).unwrap();
     let names = [name_of(root, "web"), name_of(root, "plain")];
     let report = viewed_drain(root, &[&names[0], &names[1]]);
-    let why = report["held"]["web"].as_str().unwrap();
-    assert!(why.contains(LEAVE), "{why}");
     assert_eq!(report["synced"], json!(["plain"]), "{report}");
+    let view = ok(root, VIEW).to_string();
+    assert!(view.contains(LEAVE), "{view}");
     assert_eq!(fs::read(root.join(record_path("web"))).unwrap(), bytes);
     let calls = stub.calls();
     assert_eq!(calls.len(), 1, "{calls:?}");
