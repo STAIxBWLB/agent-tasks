@@ -21,7 +21,7 @@ use std::{
 pub(crate) struct Config {
     pub task_management: Settings,
 }
-#[derive(Deserialize)]
+#[derive(Clone, Deserialize)]
 pub(crate) struct Settings {
     pub timezone: Option<String>,
     pub gws_binary: Option<String>,
@@ -29,11 +29,11 @@ pub(crate) struct Settings {
     pub gws_timeout_seconds: Option<u64>,
     pub google: Option<Google>,
 }
-#[derive(Deserialize)]
+#[derive(Clone, Deserialize)]
 pub(crate) struct Google {
     pub calendar: Option<Calendars>,
 }
-#[derive(Deserialize)]
+#[derive(Clone, Deserialize)]
 pub(crate) struct Calendars {
     pub default_calendar: Option<String>,
     #[serde(default)]
@@ -41,7 +41,7 @@ pub(crate) struct Calendars {
     #[serde(default)]
     pub read_only: BTreeMap<String, Calendar>,
 }
-#[derive(Deserialize)]
+#[derive(Clone, Deserialize)]
 pub(crate) struct Calendar {
     pub id: String,
 }
@@ -174,7 +174,10 @@ impl Simulation {
                 .context("cannot read configuration. Restore workspace.config.yaml")?,
         )
         .context("check task_management in workspace.config.yaml")?;
-        let settings = config.task_management;
+        Self::with_gws(ws, lock, config.task_management, write)
+    }
+
+    fn with_gws(ws: &Workspace, lock: File, settings: Settings, write: bool) -> Result<Self> {
         let gws = Gws::open(
             settings.gws_binary.as_deref().unwrap_or_default(),
             settings.gws_timeout_seconds,
@@ -186,6 +189,17 @@ impl Simulation {
             backend: Backend::Gws(gws),
             settings,
         })
+    }
+
+    /// The real client under the same lock, with only the receipts on disk. A
+    /// view holds more: one for every call that it takes as made.
+    pub(crate) fn on_disk(&self, ws: &Workspace) -> Result<Self> {
+        ensure!(self.live(), READ_ONLY);
+        let lock = self
+            ._lock
+            .try_clone()
+            .context("cannot keep the workspace lock")?;
+        Self::with_gws(ws, lock, self.settings.clone(), false)
     }
 
     /// True when calls reach a real client and need a durable marker first.

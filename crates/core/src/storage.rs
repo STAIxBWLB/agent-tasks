@@ -18,6 +18,9 @@ pub struct Workspace {
     /// The checks behind an offered approval run here. A reason they come across
     /// offers none itself, or two records that wait for each other never end.
     pub(crate) nested: bool,
+    /// The links of every note on disk, if a preview has read them all. Only
+    /// the nested checks use it: the preview may have projected other links.
+    pub(crate) links: Option<crate::calendar::Links>,
 }
 
 impl Workspace {
@@ -48,6 +51,7 @@ impl Workspace {
             projected: BTreeMap::new(),
             preview: false,
             nested: false,
+            links: None,
         };
         for name in dirs {
             ensure!(
@@ -65,6 +69,7 @@ impl Workspace {
             projected: BTreeMap::new(),
             preview,
             nested: self.nested,
+            links: None,
         }
     }
 

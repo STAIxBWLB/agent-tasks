@@ -9052,6 +9052,56 @@ mod gws_recovery {
         sends_once(root, "x-call", &name);
     }
 
+    // The view takes an approved call as made. `google approve` runs before it.
+    #[test]
+    fn an_approval_is_offered_beside_an_approved_call() {
+        let stub = Stub::new();
+        let tmp = live(&json!({"notes":{(ONE):TIMED,(TWO):TIMED}}), &stub);
+        let root = tmp.path();
+        for (id, path) in [("x-call", ONE), ("y-call", TWO)] {
+            save(root, &record_path(id), &insert_record(true, id, path));
+        }
+        let x = approved(root, "x-call", &[]);
+        let view = shipped(root, VIEW);
+        assert_eq!(view["records"][0]["id"], "x-call", "{view}");
+        assert_eq!(view["records"][0]["outcome"], "send", "{view}");
+        let reason = held_reason(&view, "y-call").unwrap();
+        assert!(reason.contains(&needs_approval("y-call")), "{reason}");
+        let named = shipped(root, &[VIEW, &["--", &name_of(root, "y-call")]].concat());
+        assert_eq!(held_reason(&named, "y-call").unwrap(), reason);
+
+        let y = approved(root, "y-call", &[]);
+        sends_once(root, "x-call", &x);
+        sends_once(root, "y-call", &y);
+    }
+
+    // The note that keeps the approval away is the step to name.
+    #[test]
+    fn an_unbound_event_names_the_note_that_no_scan_can_read() {
+        let stub = Stub::new();
+        let (tmp, id) = pending("calendar unbound", &stub);
+        let root = tmp.path();
+        let mut record = get(root, &record_path(&id));
+        put(root, ONE, &linked_to(&id_of_event(&record)));
+        for (key, value) in [("status", json!("ready")), ("attempts", json!(0))] {
+            record[key] = value;
+        }
+        record["lastError"] = Value::Null;
+        record.as_object_mut().unwrap().remove("sendApproval");
+        save(root, &record_path(&id), &record);
+        put(root, TWO, "---\ntitle: [\n---\n");
+        let repair = format!("Repair the frontmatter in {TWO:?}");
+        let reason = held_reason(&shipped(root, VIEW), &id).unwrap();
+        assert!(reason.contains(&repair), "{reason}");
+        assert!(!reason.contains(APPROVE), "{reason}");
+        not_approved(root, &id, &[], &repair);
+
+        put(root, TWO, "---\ntitle: Fine\n---\n");
+        stays(root, &id, APPROVE);
+        let name = approved(root, &id, &[]);
+        sends_once(root, &id, &name);
+    }
+
     // An update gives its ID to a note without one, so it needs the same list.
     #[test]
     fn an_update_of_an_unlinked_note_needs_the_list_of_its_task() {
@@ -10611,6 +10661,57 @@ fn calendar_commands_leave_a_web_record_alone() {
         assert!(why.contains(LEAVE), "{id}: {why}");
     }
     assert_eq!(snapshot(root), before);
+}
+
+// The hold of the event may not send around, edit or give up such a record.
+#[cfg(unix)]
+#[test]
+fn the_hold_of_an_event_leaves_its_web_record_alone() {
+    use gws_stub::*;
+    let stub = Stub::new();
+    let own = linked(TIMED, "evt-a");
+    let all_day = own.replace("'2026-07-21T10:00:00Z'", "'2026-07-21'");
+    assert_ne!(own, all_day);
+    for (one, two) in [(&all_day, None), (&own, Some(&own))] {
+        for (op, real) in [
+            ("calendarDelete", false),
+            ("calendarDelete", true),
+            ("calendarUpsert", false),
+            ("calendarUpsert", true),
+        ] {
+            let at = format!("{op}, {real}, {one}");
+            let mut record = web(insert_record(true, "a", ONE));
+            record["op"] = json!(op);
+            record["googleTaskId"] = json!("evt-a");
+            let entry =
+                json!({"calendarId":DEFAULT,"relPath":ONE,"payload":record["calendar"].clone()});
+            let tmp = fixture(&json!({"notes":{(ONE):one},
+                "ledger":{"schema":1,"events":{"evt-a":entry}}}));
+            let root = tmp.path();
+            if real {
+                go_live(root, &stub);
+            }
+            if let Some(two) = two {
+                put(root, TWO, two);
+            }
+            save(root, &record_path("a"), &record);
+            let held = &ok(root, PREVIEW)["held"];
+            let why = held["a"].as_str().unwrap();
+            assert!(why.contains(LEAVE), "{at}: {why}");
+            let why = held["calendarEvent:evt-a"].as_str().unwrap();
+            assert!(why.contains("record a of a web action"), "{at}: {why}");
+            for step in [
+                "Restore",
+                "Keep its",
+                "docs/live-run.md",
+                "take the",
+                "google ",
+            ] {
+                assert!(!why.contains(step), "{at}: {why}");
+            }
+        }
+    }
+    assert!(stub.calls().is_empty());
 }
 
 #[cfg(unix)]

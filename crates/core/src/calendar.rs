@@ -491,14 +491,14 @@ macro_rules! then_send {
 const MOVED_LIVE: &str = then_send!("Reconcile the moved or duplicate note with the queued path");
 
 // `queued`: a change of the event waits for a call. `unlink`: one is its delete,
-// which needs the link gone. `delete`: the step that this delete has itself.
+// which needs the link gone. `wait`: the step of a record that comes first.
 fn all_day_hold(
     id: &str,
     path: &str,
     live: bool,
     queued: bool,
     unlink: bool,
-    delete: Option<&str>,
+    wait: Option<&str>,
 ) -> String {
     let what = if id.is_empty() {
         "an event is queued".to_owned()
@@ -506,7 +506,7 @@ fn all_day_hold(
         format!("event {id} is synced")
     };
     let next = match (live, queued) {
-        (true, _) if delete.is_some() => delete.unwrap_or_default(),
+        _ if wait.is_some() => wait.unwrap_or_default(),
         (true, true) if unlink => then_send!(
             "Restore a time in calendarStart, or for the queued delete take the calendar link out of the note"
         ),
@@ -714,6 +714,12 @@ pub(crate) fn all_note_paths(ws: &Workspace) -> Result<Vec<String>> {
     Ok(paths)
 }
 
+/// The first note, if any, that a check of all notes cannot read.
+pub(crate) fn check_every_note(ws: &Workspace) -> Result<()> {
+    let paths = all_note_paths(ws)?;
+    (paths.iter()).try_for_each(|path| read_note(ws, path).map(drop))
+}
+
 // What a scan can see when all_note_paths refuses the whole of it: a link or an
 // unreadable folder elsewhere does not hide the other notes.
 pub(crate) fn seen_note_paths(ws: &Workspace) -> Vec<String> {
@@ -860,7 +866,7 @@ fn live_owner(
 }
 
 // Every note that names an event, live or not.
-type Links = BTreeMap<String, Vec<String>>;
+pub(crate) type Links = BTreeMap<String, Vec<String>>;
 
 fn readable_note(ws: &Workspace, path: &str) -> Option<Document> {
     let raw = match ws.projected(path) {
@@ -1128,6 +1134,9 @@ fn plan_sync(
             links.entry(id).or_default().push(path);
         }
     }
+    // A step that a hold offers is checked against the notes on disk. Without
+    // every link, that check reads them again.
+    view.links = unreadable.is_none().then(|| links.clone());
     // Choosing an owner among several notes would be a guess, and an all-day
     // note cannot update its event.
     let must_hold =
@@ -1154,17 +1163,28 @@ fn plan_sync(
             r.awaits_confirmation(sim)
                 || sim.live() && (r.nothing_to_delete() || sim.has_receipt(r.id()))
         });
-        let delete = delete.map(|r| {
-            format!(
-                "Its delete waits as record {}. The reason held for that record says what to do with the link",
-                r.id()
-            )
+        // No step for the event may edit or send around one of a web action.
+        let web = pending.iter().find(|r| {
+            r.web_action()
+                && (r.data["googleTaskId"] == id || paths.iter().any(|p| r.data["taskPath"] == *p))
         });
+        let wait = match (web, delete) {
+            (Some(r), _) => Some(format!(
+                "A change of it waits as record {} of a web action. Leave the link and the time as they are, and see the reason held for that record",
+                r.id()
+            )),
+            (None, delete) => delete.map(|r| {
+                format!(
+                    "Its delete waits as record {}. The reason held for that record says what to do with the link",
+                    r.id()
+                )
+            }),
+        };
         if paths.len() == 1 {
-            return all_day_hold(id, path, sim.live(), queued, unlink, delete.as_deref());
+            return all_day_hold(id, path, sim.live(), queued, unlink, wait.as_deref());
         }
-        let next = match &delete {
-            Some(delete) => delete,
+        let next = match &wait {
+            Some(wait) => wait,
             None if paths.iter().any(|p| elsewhere.contains(p)) => {
                 "The notes may name different calendars, so the ID may not mean the same event on each. Leave their links as they are until the person has decided which event belongs to each note"
             }

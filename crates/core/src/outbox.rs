@@ -1,7 +1,7 @@
 //! Offline replay of desktop outbox records. Keep unknown fields on disk.
 use crate::{
     Status, Workspace,
-    calendar::{Ledger, NoteEdit, all_note_paths},
+    calendar::{Ledger, NoteEdit, all_note_paths, check_every_note},
     provider::Called,
     simulation::Simulation,
     storage::atomic,
@@ -601,7 +601,8 @@ impl Record {
     }
 
     /// Shown only when `google approve` accepts the record as it is on disk: a
-    /// view can already have settled a receipt that the command still finds. It
+    /// view can already have settled a receipt that the command still finds, or
+    /// hold one of a call that only the drain would make. It
     /// carries neither `--not-applied` nor `--new-item`: both state something
     /// that only the steps in docs/live-run.md can establish.
     fn approve_command(&self, ws: &Workspace, sim: &Simulation) -> Result<String> {
@@ -611,8 +612,11 @@ impl Record {
                 "Run google drain --dry-run, which shows the next step of record {id}"
             ));
         }
+        let links = ws.links.clone();
         let mut ws = ws.replay(false);
         ws.nested = true;
+        ws.links = links;
+        let sim = &sim.on_disk(&ws)?;
         let ledger = Ledger::load(&ws)?;
         let mut records = ws.records()?;
         let at = (records.iter().position(|r| r.id() == id))
@@ -692,12 +696,17 @@ impl Record {
             if let Err(error) = ledger.check_unbound(ws, sim, &self.data) {
                 return format!("{first}{error:#}");
             }
-            // With the note linked already, only the approval can be left.
-            let next = self.approve_command(ws, sim);
-            return format!(
-                "{first}{COMPARE} call sends them. {LINK}. {}",
-                next.unwrap_or_else(|_| SHOW_NEXT.to_owned())
-            );
+            // With the note linked already, only the approval can be left, or a
+            // note that nothing here has read yet.
+            let next = self.approve_command(ws, sim).unwrap_or_else(|_| {
+                match check_every_note(&ws.replay(false)) {
+                    Ok(()) => SHOW_NEXT.to_owned(),
+                    Err(error) => format!(
+                        "It cannot be approved before every note can be read. Cause: {error:#}. {SHOW_NEXT}"
+                    ),
+                }
+            });
+            return format!("{first}{COMPARE} call sends them. {LINK}. {next}");
         }
         let next = if self.due() {
             "google drain again".to_owned()
@@ -2059,7 +2068,15 @@ impl Workspace {
             now.unchanged(),
             "record {id} changed while it was checked, so it was not approved. Make sure the desktop app is closed, then run google status again"
         );
-        record.save(self)?;
+        if let Err(error) = record.save(self) {
+            // The file is replaced before its folder is synced.
+            ensure!(
+                !record.unchanged(),
+                "record {id} has its approval now, but a power loss may still undo that. Do not run google approve again. Look at sendApproval in its recordFile and run google drain --dry-run -- {}, which shows whether a drain sends it. Cause: {error:#}",
+                record.name()
+            );
+            return Err(error);
+        }
         Ok(record.name())
     }
 
@@ -2381,7 +2398,8 @@ impl Workspace {
             {
                 bail!("{reason}");
             }
-            let targets = ledger.validate_note(self, sim, data, receipt.as_deref(), None)?;
+            let links = self.links.as_ref().filter(|_| self.nested);
+            let targets = ledger.validate_note(self, sim, data, receipt.as_deref(), links)?;
             return Ok(Replay::Apply { receipt, targets });
         }
         if data["op"] == "upsert" {
