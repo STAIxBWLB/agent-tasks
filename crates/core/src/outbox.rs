@@ -513,7 +513,7 @@ impl Record {
         }
         let Err(why) = self.approval() else {
             let replay = checked?;
-            self.check_note_list(ws)?;
+            self.check_note_list(ws, sim)?;
             return Ok(replay);
         };
         let said = self.last_answer(ws, sim);
@@ -541,22 +541,29 @@ impl Record {
 
     /// The person compared the note as it was, and the record does not show
     /// which list that named. Transitions compare the two before every call.
-    fn check_note_list(&self, ws: &Workspace) -> Result<()> {
+    fn check_note_list(&self, ws: &Workspace, sim: &Simulation) -> Result<()> {
         let now = self.note_list(ws);
         let then = self.data[SEND_APPROVAL].get("noteList");
+        if now.as_ref() == then {
+            return Ok(());
+        }
         let named = |list: Option<&Value>| match list.and_then(Value::as_str) {
             Some(list) => format!("task list {list:?}"),
             None => "no task list".to_owned(),
         };
-        ensure!(
-            now.as_ref() == then,
-            "the note at {:?} names {} and named {} when record {} was approved, so nothing was sent. Compare the two lists and follow \"Sending one record\" in docs/live-run.md again from step 4. {GIVE_UP}",
+        // The statement about an earlier call goes with the approval.
+        let next = if self.awaits_confirmation(sim) {
+            self.live_recovery(ws, sim)
+        } else {
+            self.approve_step(ws, sim)
+        };
+        bail!(
+            "the note at {:?} names {} and named {} when record {} was approved, so nothing was sent. Compare the two lists. {next}",
             self.data["taskPath"].as_str().unwrap(),
             named(now.as_ref()),
             named(then),
             self.id()
         );
-        Ok(())
     }
 
     /// What an earlier call left to repair or to wait for, with the real
@@ -2639,6 +2646,7 @@ impl Workspace {
                 .flatten()
         };
         let mut report = DrainReport::default();
+        let mut waiting = BTreeSet::new();
         let mut holds = Holds::default();
         // Settle every receipt before reserving notes or considering new calls.
         // A failed settlement remains on disk with its receipt for the next run.
@@ -2659,6 +2667,9 @@ impl Workspace {
                 if let Some(reason) =
                     Unsettled::blocks(&unsettled, self, &sim, &ledger, record, held)
                 {
+                    if held == Some(reason.as_str()) {
+                        waiting.insert(id.clone());
+                    }
                     report.held.insert(id, reason);
                     unsettled.extend(left(self, &sim, record));
                     continue;
@@ -2856,6 +2867,12 @@ impl Workspace {
         }
         for record in &records {
             if let Some(reason) = report.held.get_mut(record.id()) {
+                // The insert it waits for can have had its call after it.
+                if waiting.contains(record.id())
+                    && let Some(now) = holds.reason(record)
+                {
+                    *reason = now.to_owned();
+                }
                 *reason = (holds.claims).reason(self, &sim, record, std::mem::take(reason));
             }
         }

@@ -7849,11 +7849,12 @@ mod gws_recovery {
             for (saved, calendar, says, never) in [
                 (DEFAULT, "", "waits as record", decide),
                 ("team", "calendarId: other\n", "waits as record", decide),
+                // It is for the note, but atask cannot send it from there.
                 (
                     "other",
                     "",
+                    "which atask does not send",
                     "Reconcile the moved or duplicate note",
-                    "waits as record",
                 ),
                 (
                     "missing",
@@ -7864,7 +7865,7 @@ mod gws_recovery {
                 (
                     "other",
                     "calendarId: other\n",
-                    decide,
+                    "which atask does not send",
                     "Reconcile the moved or duplicate note",
                 ),
                 ("", "", "on one note", "waits as record"),
@@ -9246,9 +9247,17 @@ mod gws_recovery {
     #[test]
     fn a_waiting_insert_does_not_call_a_used_approval_current() {
         for op in ["calendar insert", "task insert"] {
-            for (mode, list) in [("ok", "synced"), ("rate", "failed")] {
+            for (mode, list, second) in [
+                ("ok", "synced", "zz-second"),
+                ("rate", "failed", "zz-second"),
+                // The drain comes to this one before the call.
+                ("ok", "synced", "--a-second"),
+                ("rate", "failed", "--a-second"),
+                ("server", "held", "--a-second"),
+            ] {
                 let stub = Stub::new();
                 let (tmp, first) = pending(op, &stub);
+                assert_eq!(second < first.as_str(), second == "--a-second");
                 let root = tmp.path();
                 let mut record = get(root, &record_path(&first));
                 record["status"] = json!("syncing");
@@ -9256,7 +9265,6 @@ mod gws_recovery {
                 record["lastError"] = json!("provider_outcome_unknown: test");
                 save(root, &record_path(&first), &record);
                 let name = approved(root, &first, &["--not-applied"]);
-                let second = "zz-second";
                 put(root, TWO, &fs::read_to_string(root.join(ONE)).unwrap());
                 let waiting = insert_record(op.starts_with("calendar"), second, TWO);
                 save(root, &record_path(second), &waiting);
@@ -9264,9 +9272,14 @@ mod gws_recovery {
                 let other = name_of(root, second);
                 let report = shipped(root, &[DRAIN, &["--", &name, &other]].concat());
                 assert_eq!(call_count(root), 1, "{op}: {report}");
-                assert_eq!(report[list], json!([first]), "{op}: {report}");
                 let reason = report["held"][second].as_str().unwrap();
                 assert!(!reason.contains("is approved"), "{op}: {reason}");
+                if list == "held" {
+                    assert!(report["held"][&first].is_string(), "{op}: {report}");
+                    assert!(reason.contains(RECOVER), "{op}: {reason}");
+                    continue;
+                }
+                assert_eq!(report[list], json!([first]), "{op}: {report}");
                 assert!(reason.contains("google drain --dry-run"), "{op}: {reason}");
                 stays(root, second, APPROVE);
             }
@@ -9499,6 +9512,7 @@ mod gws_recovery {
             approved(root, &id, &[]);
             put(root, ONE, plain);
             stays(root, &id, "names no task list and named task list");
+            stays(root, &id, APPROVE);
             // The person looks again, and approves the note as it is now.
             let name = approved(root, &id, &[]);
             put(root, ONE, &named);
@@ -9508,6 +9522,26 @@ mod gws_recovery {
                 "names task list \"resolved\" and named no task list",
             );
             put(root, ONE, plain);
+            sends_once(root, &id, &name);
+
+            // What the person said of an earlier call has to be looked at again.
+            let stub = Stub::new();
+            let (tmp, id) = pending(op, &stub);
+            let root = tmp.path();
+            let mut record = get(root, &record_path(&id));
+            record["status"] = json!("syncing");
+            record["attempts"] = json!(1);
+            record["lastError"] = json!("provider_outcome_unknown: test");
+            save(root, &record_path(&id), &record);
+            put(root, ONE, &named);
+            approved(root, &id, &["--not-applied"]);
+            put(root, ONE, plain);
+            stays(root, &id, RECOVER);
+            let row = &shipped(root, VIEW)["records"][0];
+            let why = row["reason"].as_str().unwrap();
+            assert!(why.contains("Compare the two lists. "), "{why}");
+            assert!(!why.contains(APPROVE), "{why}");
+            let name = approved(root, &id, &["--not-applied"]);
             sends_once(root, &id, &name);
         }
     }
@@ -10901,6 +10935,13 @@ fn the_hold_of_an_event_ignores_its_id_on_another_calendar() {
                 assert_eq!(!why.contains(free), counts, "{at}: {why}");
                 let named = why.contains("record a of a web action");
                 assert_eq!(named, counts && from_web, "{at}: {why}");
+                // It cannot be sent from another calendar, so nothing leads there.
+                let unsent = why.contains("waits as record a, which atask does not send");
+                assert_eq!(unsent, dest == FAR && counts && !from_web, "{at}: {why}");
+                if unsent {
+                    assert!(!why.contains("Sending one record"), "{at}: {why}");
+                    assert!(!why.contains("Restore a time"), "{at}: {why}");
+                }
             }
         }
     }

@@ -1158,10 +1158,18 @@ fn plan_sync(
         // No step for the event may edit or send around one of a web action.
         let web = (pending.iter()).find(|r| r.web_action() && concerns(r));
         let held =
-            (pending.iter()).find(|r| r.data["calendarId"].is_string() && names(r) && unsent(r));
+            (pending.iter()).find(|r| r.data["calendarId"].is_string() && concerns(r) && unsent(r));
+        let change = |r: &Record| {
+            if names(r) {
+                "A change of it"
+            } else {
+                "A change for a note that links it"
+            }
+        };
         let wait = match (web, delete) {
             (Some(r), _) => Some(format!(
-                "A change of it waits as record {} of a web action. Leave the link and the time as they are, and see the reason held for that record",
+                "{} waits as record {} of a web action. Leave the link and the time as they are, and see the reason held for that record",
+                change(r),
                 r.id()
             )),
             (None, delete) => delete.map(|r| {
@@ -1173,7 +1181,8 @@ fn plan_sync(
         };
         let wait = match held {
             Some(r) if wait.is_none() => Some(format!(
-                "A change of it waits as record {}, which atask does not send. Leave the link and the time as they are, and see the reason held for that record",
+                "{} waits as record {}, which atask does not send. Leave the link and the time as they are, and see the reason held for that record",
+                change(r),
                 r.id()
             )),
             _ => wait,
