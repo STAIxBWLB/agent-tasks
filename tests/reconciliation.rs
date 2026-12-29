@@ -94,6 +94,7 @@ const UNSENT: &str = "atask changes no event with provider: gws yet, and no appr
 /// Before that, for a saved event ID without a ledger entry.
 const LEAVE_LINKS: &str = "Leave the notes and their calendarEventId links as they are. ";
 
+#[cfg(unix)]
 const NOT_YET: &str = "atask changes no event with provider: gws yet";
 #[cfg(unix)]
 const UNKNOWN: &str =
@@ -1155,6 +1156,7 @@ const ONE: &str = "tasks/active/one.md";
 const TWO: &str = "tasks/active/two.md";
 const MOVED: &str = "tasks/backlog/one.md";
 const TIMED: &str = "---\ntitle: Initial\ncalendarStart: '2026-07-21T10:00:00Z'\n---\n";
+#[cfg(unix)]
 const TASK: &str = "---\ntitle: Initial\nstatus: active\n---\n";
 
 fn pair() -> TempDir {
@@ -8713,6 +8715,55 @@ mod gws_recovery {
         }
     }
 
+    // The queued path and the note spell one file in two ways. The note already
+    // has the returned ID, so it is not another note with the same task.
+    #[test]
+    fn an_insert_settles_when_its_note_is_spelled_another_way() {
+        let stub = Stub::new();
+        let (tmp, id) = pending("task insert", &stub);
+        let root = tmp.path();
+        let queued = ONE.replace(".md", ".MD");
+        if !root.join(&queued).exists() {
+            return; // Only a volume that ignores case has two spellings.
+        }
+        let mut record = get(root, &record_path(&id));
+        record["taskPath"] = json!(queued);
+        record["status"] = json!("authBlocked");
+        record["attempts"] = json!(1);
+        record["lastError"] = json!(MARKERS[0]);
+        save(root, &record_path(&id), &record);
+        let plain = fs::read_to_string(root.join(ONE)).unwrap();
+        put(
+            root,
+            ONE,
+            &plain.replace("title:", "googleTaskId: task-1\ntitle:"),
+        );
+        confirm(root, &id, "task-1").unwrap();
+        let report = viewed_drain(root, &[&name_of(root, &id)]);
+        assert_eq!(report["synced"], json!([id]), "{report}");
+        assert!(stub.calls().is_empty());
+    }
+
+    // Two preparations of one missing note that never landed hold nothing: a
+    // drain drops both, and the calendar plan says the same.
+    #[test]
+    fn preparations_that_never_landed_hold_no_calendar_plan() {
+        let stub = Stub::new();
+        let tmp = live(&json!({"notes":{(ONE):TIMED}}), &stub);
+        let root = tmp.path();
+        for id in ["first", "second"] {
+            let mut record = insert_record(true, id, "tasks/active/gone.md");
+            record["status"] = json!("prepared");
+            save(root, &record_path(id), &record);
+        }
+        let plan = ok(root, PREVIEW);
+        assert_eq!(plan["held"], json!({}), "{plan}");
+        let report = viewed_drain(root, &[]);
+        assert_eq!(report["discarded"], json!(["first", "second"]), "{report}");
+        assert_eq!(ok(root, STATUS), json!([]));
+        assert!(stub.calls().is_empty());
+    }
+
     // Help stays a flag where the ID is missing, and an ID that starts with a
     // hyphen needs the equals sign.
     #[test]
@@ -12070,6 +12121,9 @@ fn gws_holds_the_queued_delete_of_a_note_that_is_live_again() {
 #[cfg(unix)]
 const RECONCILE: &str = "Reconcile the moved or duplicate note with the queued path, then follow \"Sending one record\" in docs/live-run.md to have the queued change sent";
 
+#[cfg(unix)]
+const LINKED_TASK: &str =
+    "---\ntitle: T\nstatus: active\ngoogleTaskId: x\ngoogleTaskListId: list\n---\n";
 // The first live run of docs/live-run.md as people run it, without the switch of
 // these tests, from a workspace that names no provider and has no fixture file.
 #[cfg(unix)]
@@ -12077,7 +12131,7 @@ const RECONCILE: &str = "Reconcile the moved or duplicate note with the queued p
 fn gws_first_live_run_sends_one_approved_task_change_once() {
     use gws_stub::*;
     let stub = Stub::new();
-    let tmp = live(&json!({"notes":{(ONE):TIMED}}), &stub);
+    let tmp = live(&json!({"notes":{(ONE):TIMED,(TWO):LINKED_TASK}}), &stub);
     let root = tmp.path();
     let configured = fs::read_to_string(root.join("workspace.config.yaml")).unwrap();
     let plain: String = configured
@@ -12094,13 +12148,21 @@ fn gws_first_live_run_sends_one_approved_task_change_once() {
     shipped_refused(root, VIEW, "atask-fixture.json");
     put(root, "workspace.config.yaml", &configured);
 
-    // The chosen change, another one and a queued calendar change.
+    // The chosen change, queued as the guide says, another one and a queued
+    // calendar change.
     queue(root);
     let event = pending_for(root, ONE)["id"].as_str().unwrap().to_owned();
-    let (chosen, other) = (
-        queue_unapproved(root, TWO),
-        queue_unapproved(root, "tasks/active/x.md"),
+    let revision = shipped(root, &["show", TWO])["revision"].clone();
+    let revision = revision.as_str().unwrap();
+    shipped(
+        root,
+        &["complete", TWO, "--expected-revision", revision, FIXED_DAY],
     );
+    let status = shipped(root, STATUS);
+    let mut rows = status.as_array().unwrap().iter();
+    let chosen = rows.find(|r| r["op"] == "complete").unwrap()["id"].clone();
+    let chosen = chosen.as_str().unwrap().to_owned();
+    let other = queue_unapproved(root, "tasks/active/x.md");
     let outcomes = |done: &[&String]| {
         let view = shipped(root, VIEW);
         for row in view["records"].as_array().unwrap() {
@@ -12109,7 +12171,7 @@ fn gws_first_live_run_sends_one_approved_task_change_once() {
         }
     };
     outcomes(&[]);
-    // A drain without a name sends nothing, and neither does one for the others.
+    // A drain of all three sends nothing without an approval.
     let report = shipped(root, DRAIN);
     assert_eq!(report["held"].as_object().unwrap().len(), 3, "{report}");
     assert!(stub.calls().is_empty());
@@ -12141,13 +12203,23 @@ fn gws_first_live_run_sends_one_approved_task_change_once() {
         ],
     );
     let name = given["name"].as_str().unwrap();
+    // Without a name nothing is sent, although a record is approved. `cli` would
+    // add the names here.
+    let before = snapshot(root);
+    let mut bare = shipped_cli(root, &["google"]);
+    let out = bare.arg("drain").output().unwrap();
+    assert!(!out.status.success());
+    no_live_send(root, &String::from_utf8_lossy(&out.stderr));
+    assert_eq!(snapshot(root), before);
+    assert!(stub.calls().is_empty());
     let drain = [DRAIN, &["--", name]].concat();
     let report = shipped(root, &drain);
     assert_eq!(report["synced"], json!([chosen]), "{report}");
     assert_eq!(stub.calls().len(), 1);
-    // The item is known now, so the same command names nothing.
-    shipped_refused(root, &drain, "changed since its name was shown");
-    assert_eq!(shipped(root, DRAIN)["synced"], json!([]));
+    // The approval is used up, so the same command sends nothing again.
+    for again in [&drain[..], DRAIN] {
+        assert_eq!(shipped(root, again)["synced"], json!([]));
+    }
     assert_eq!(stub.calls().len(), 1);
     outcomes(&[&chosen]);
     assert!(get(root, &record_path(&other))["sendApproval"].is_null());

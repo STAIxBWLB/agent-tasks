@@ -352,8 +352,10 @@ impl Record {
         if self.data["op"] != "calendarUpsert" || ws.fixture_note(path).is_ok_and(|p| p.is_file()) {
             return None;
         }
-        // With the real client only a record that can still settle needs its note.
+        // With the real client only a record that can still settle needs its
+        // note, or a preparation that a drain may drop.
         if sim.live()
+            && self.data["status"] != "prepared"
             && !sim.has_receipt(self.id())
             && (!self.awaits_confirmation(sim) || ledger.check_tracked(sim, &self.data).is_err())
         {
@@ -1856,8 +1858,10 @@ impl Workspace {
         current: Option<&str>,
         distinct: fn(Option<&str>, Option<&str>) -> bool,
     ) -> Result<()> {
+        // The queued path can spell the name of its file another way.
+        let own = self.identity(path);
         self.each_task_note(|other, doc| {
-            if other == path {
+            if other == path || self.identity(other) == own {
                 return Ok(());
             }
             let doc = doc?;
