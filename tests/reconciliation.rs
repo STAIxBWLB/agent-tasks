@@ -9311,6 +9311,72 @@ mod gws_recovery {
         }
     }
 
+    // A client that never started made no call, so the other record keeps the
+    // step that its view shows.
+    #[test]
+    fn a_client_that_did_not_start_leaves_the_other_steps() {
+        for op in ["calendar insert", "task insert"] {
+            for second in ["--a-second", "zz-second"] {
+                let stub = Stub::new();
+                let (tmp, first) = pending(op, &stub);
+                let root = tmp.path();
+                let name = approved(root, &first, &[]);
+                put(root, TWO, &fs::read_to_string(root.join(ONE)).unwrap());
+                let waiting = insert_record(op.starts_with("calendar"), second, TWO);
+                save(root, &record_path(second), &waiting);
+                let other = name_of(root, second);
+                let allow = |mode| {
+                    let mode = std::os::unix::fs::PermissionsExt::from_mode(mode);
+                    fs::set_permissions(stub.bin(), mode).unwrap();
+                };
+                allow(0o644);
+                let report = shipped(root, &[DRAIN, &["--", &name, &other]].concat());
+                allow(0o755);
+                assert_eq!(call_count(root), 0, "{report}");
+                assert_eq!(report["failed"], json!([first]), "{report}");
+                let why = report["held"][second].as_str().unwrap();
+                assert!(why.contains(APPROVE), "{op}, {second}: {why}");
+                stays(root, second, why);
+                // The approval is used up all the same.
+                stays(root, &first, APPROVE);
+            }
+        }
+    }
+
+    // What stopped the settlement can name a repair. That is for the view.
+    #[test]
+    fn a_result_that_cannot_settle_names_no_repair() {
+        for op in ["calendar insert", "task insert"] {
+            let stub = Stub::new();
+            let (tmp, id) = pending(op, &stub);
+            let root = tmp.path();
+            let name = approved(root, &id, &[]);
+            let note = fs::read_to_string(root.join(ONE)).unwrap();
+            let open = note.rsplit_once("\n---").unwrap().0;
+            put(root, "open.md", open);
+            let script = fs::read_to_string(stub.bin()).unwrap();
+            let copies = format!(
+                "cp '{}' '{}'\ncase \"$mode\" in",
+                root.join("open.md").display(),
+                root.join(ONE).display()
+            );
+            fs::write(stub.bin(), script.replacen("case \"$mode\" in", &copies, 1)).unwrap();
+            let report = shipped(root, &[DRAIN, &["--", &name]].concat());
+            assert_eq!(call_count(root), 1, "{op}: {report}");
+            assert!(
+                points_to_view(&report["held"][&id], &json!(id), true),
+                "{op}: {report}"
+            );
+            let why = report["held"][&id].as_str().unwrap();
+            let known = "receipt saved but local settlement failed. This drain ";
+            assert!(why.starts_with(known), "{op}: {why}");
+            put(root, ONE, &note);
+            let settled = shipped(root, &[DRAIN, &["--", &name]].concat());
+            assert_eq!(settled["synced"], json!([id]), "{op}: {settled}");
+            assert_eq!(call_count(root), 1, "{op}: {settled}");
+        }
+    }
+
     // Also where the later call is the delete of the same event, and where the
     // record that was called is held itself.
     #[test]
@@ -9402,20 +9468,28 @@ mod gws_recovery {
             assert_eq!(changed == note, what == "cancelled", "{note}");
             put(&root, ONE, &changed);
             rival(&root);
-            stays(&root, &id, LINK_STAYS);
-            let plan = shipped(&root, PREVIEW);
-            let texts = plan["held"].as_object().unwrap().values();
-            for why in texts.clone().map(|why| why.as_str().unwrap()) {
-                for step in [
-                    "take the calendar link",
-                    "take its calendar link",
-                    "Reconcile",
-                ] {
-                    assert!(!why.contains(step), "{what}: {why}");
+            // An event on another calendar is one the link could name as well.
+            for calendar in [None, Some("earlier@example.com")] {
+                if let Some(calendar) = calendar {
+                    let mut ledger = get(&root, LEDGER);
+                    ledger["events"]["evt-rival"]["calendarId"] = json!(calendar);
+                    save(&root, LEDGER, &ledger);
                 }
+                stays(&root, &id, LINK_STAYS);
+                let plan = shipped(&root, PREVIEW);
+                let texts = plan["held"].as_object().unwrap().values();
+                for why in texts.clone().map(|why| why.as_str().unwrap()) {
+                    for step in [
+                        "take the calendar link",
+                        "take its calendar link",
+                        "Reconcile",
+                    ] {
+                        assert!(!why.contains(step), "{what}, {calendar:?}: {why}");
+                    }
+                }
+                assert!(plan["held"][&id].as_str().unwrap().contains(LINK_STAYS));
+                not_approved(&root, &id, &[], LINK_STAYS);
             }
-            assert!(plan["held"][&id].as_str().unwrap().contains(LINK_STAYS));
-            not_approved(&root, &id, &[], LINK_STAYS);
         }
     }
 
@@ -9456,9 +9530,14 @@ mod gws_recovery {
             assert!(!held().contains(LINK_STAYS), "{what}: {}", held());
             let mut ledger = get(root, LEDGER);
             ledger["events"]["evt-rival"] = ledger["events"]["evt-a"].clone();
-            save(root, LEDGER, &ledger);
-            assert!(held().contains(LINK_STAYS), "{what}: {}", held());
-            assert!(!held().contains("take "), "{what}: {}", held());
+            for calendar in [None, Some("earlier@example.com")] {
+                if let Some(calendar) = calendar {
+                    ledger["events"]["evt-rival"]["calendarId"] = json!(calendar);
+                }
+                save(root, LEDGER, &ledger);
+                assert!(held().contains(LINK_STAYS), "{what}: {}", held());
+                assert!(!held().contains("take "), "{what}: {}", held());
+            }
         }
     }
 

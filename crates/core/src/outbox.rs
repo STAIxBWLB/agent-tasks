@@ -1161,9 +1161,10 @@ pub struct DrainReport {
     discarded: Vec<String>,
     failed: Vec<String>,
     held: BTreeMap<String, String>,
-    /// Every record a call was made for, also one that was held after it.
+    /// Every record a call was made for, also one that was held after it, with
+    /// what is known of the call. A client that did not start made none.
     #[serde(skip)]
-    called: BTreeSet<String>,
+    called: BTreeMap<String, String>,
 }
 
 /// The only next step in the report of a live drain that made a call: what it
@@ -1174,9 +1175,11 @@ fn after_a_call(id: &str) -> String {
     )
 }
 
+const SETTLEMENT_FAILED: &str = "receipt saved but local settlement failed";
+
 pub(crate) fn settlement_failed(record: &Record, error: &anyhow::Error) -> String {
     format!(
-        "receipt saved but local settlement failed: {error:#}. Repair the cause and run {} to finish without another call",
+        "{SETTLEMENT_FAILED}: {error:#}. Repair the cause and run {} to finish without another call",
         record.settle_command()
     )
 }
@@ -2590,7 +2593,7 @@ impl Workspace {
         let mut report = self.replay(true).drain_locked(sim, named, settle_only)?;
         for view in &mut views {
             view.reason = report.held.remove(&view.id);
-            view.outcome = if report.called.contains(&view.id) {
+            view.outcome = if report.called.contains_key(&view.id) {
                 "send"
             } else if view.reason.is_some() {
                 "hold"
@@ -2732,7 +2735,14 @@ impl Workspace {
                     } else {
                         sim.call(&record.data)
                     };
-                    report.called.insert(id.clone());
+                    let known = match &called {
+                        Ok(Called::Failed { error, .. }) => crate::provider::outcome(error),
+                        // Only a failed settlement holds the record now.
+                        _ => Some(SETTLEMENT_FAILED),
+                    };
+                    if let Some(known) = known {
+                        report.called.insert(id.clone(), known.to_owned());
+                    }
                     let result = match called {
                         Ok(Called::Done(id)) => Some(id),
                         Ok(Called::Failed { status, error }) => {
@@ -2824,13 +2834,11 @@ impl Workspace {
                     };
                     if let Err(error) = settled {
                         // The view made no call, so it has no receipt to finish.
-                        let assumed = self.preview && report.called.contains(&id);
+                        let assumed = self.preview && report.called.contains_key(&id);
                         let reason = if assumed {
                             format!(
                                 "a drain would make this call but could not settle its result: {error:#}. Repair that before you name this record"
                             )
-                        } else if sim.live() && report.called.contains(&id) {
-                            format!("receipt saved but local settlement failed: {error:#}")
                         } else {
                             settlement_failed(record, &error)
                         };
@@ -2866,9 +2874,7 @@ impl Workspace {
                 let claimed = holds.claims.over(self, &sim, record, reason).is_some();
                 *reason = if claimed || !outdated {
                     (holds.claims).reason(self, &sim, record, std::mem::take(reason))
-                } else if report.called.contains(id) {
-                    // Its first sentence is the outcome. The others are steps.
-                    let known = reason.split(". ").next().unwrap_or_default();
+                } else if let Some(known) = report.called.get(id) {
                     format!("{known}. {}", after_a_call(id))
                 } else {
                     after_a_call(id)

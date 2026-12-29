@@ -120,6 +120,13 @@ pub(crate) fn present_wording(error: &str) -> &str {
     at.map_or(error, |i| PRESENT[i])
 }
 
+/// What is known of a call that failed with this value, without its steps, or
+/// None if the client never started. Each value is written here and starts with
+/// that sentence. No text of the client is in it.
+pub(crate) fn outcome(error: &str) -> Option<&str> {
+    (error != NOT_STARTED).then(|| error.split_once(". ").map_or(error, |(known, _)| known))
+}
+
 /// Whether a lastError value is a recognized no-effect failure.
 pub(crate) fn no_effect(error: &str) -> bool {
     matches!(
@@ -1022,6 +1029,34 @@ pub(crate) fn args(r: &Value) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // A report shows this part alone, so it must not ask for anything.
+    #[test]
+    fn the_outcome_of_a_failed_call_has_no_step() {
+        let Called::Failed { error, .. } = unknown(format!("gws did not finish, so {STRAY}"))
+        else {
+            panic!()
+        };
+        for error in [
+            error.as_str(),
+            BAD_REQUEST,
+            RATE_LIMITED,
+            API_DISABLED,
+            SIGN_IN,
+            NOT_FOUND,
+            PERMISSION_DENIED,
+            CALENDAR_SCOPE_DENIED,
+            TASKS_PERMISSION_DENIED,
+        ] {
+            let known = outcome(error).unwrap();
+            for step in [
+                "Check", "Ask", "Sign", "Inspect", "Wait", "Enable", "docs/", "google ",
+            ] {
+                assert!(!known.contains(step), "{known}");
+            }
+        }
+        assert_eq!(outcome(NOT_STARTED), None);
+    }
 
     // An exit seen only after the deadline cannot be told from a late one.
     #[test]
