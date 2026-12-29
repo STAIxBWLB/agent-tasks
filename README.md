@@ -100,9 +100,11 @@ after a move. The same locks, revision checks, execution claims, desktop
 acceptance rules and Today settings apply to both interfaces. Simulation
 and retry can change the local outbox. MCP refuses to drain through a
 configured live client. A later CLI drain can send queued operations on
-the fixture. With `provider: gws` atask calls Google only for the records of a
-plan published with its fingerprint, for one hour and once each, also when the
-plan was published through MCP. `docs/live-run.md` has the steps and approvals.
+the fixture. With `provider: gws` atask calls Google only for a record that a
+person approved, for one hour and one call: each record of a calendar plan
+published with its fingerprint, or one record with `google approve`. MCP gives
+no approval, so it refuses to publish a plan there. `docs/live-run.md` has the
+steps and approvals.
 
 ## Storage boundaries
 

@@ -67,7 +67,7 @@ const SETTLE_AFTER: &str = "then google drain --dry-run --settle-only and google
 
 /// How a hold without a next step ends. It must not name the statement the
 /// command takes, which the person has to check first.
-const GIVE_UP: &str =
+pub(crate) const GIVE_UP: &str =
     "To give this change up instead, follow \"Ending a record\" in docs/live-run.md";
 
 /// Said with every hold of a web record. It must not call the app safe: the app
@@ -286,7 +286,7 @@ impl Record {
         let next = if sim.live() && ledger.unbound(&self.data) && !sim.has_receipt(self.id()) {
             format!(
                 "Its saved event ID has no ledger entry either. {}",
-                self.link_guidance(sim)
+                self.link_guidance(ws, sim, ledger)
             )
         } else if self.awaits_confirmation(sim) {
             "Put the note back at that path and leave it there until this record is confirmed and shows synced, then move it".to_owned()
@@ -464,15 +464,6 @@ impl Record {
         }
     }
 
-    // The way out of a hold that sends. With gws a person approves that call.
-    fn remedy(&self, sim: &Simulation, fixture: impl FnOnce() -> String) -> String {
-        if sim.live() {
-            self.approve_step()
-        } else {
-            fixture()
-        }
-    }
-
     /// Whether the approval on this record still holds for one call, and if so
     /// whether the person stated that an earlier call left nothing.
     fn approval(&self) -> Result<bool, &'static str> {
@@ -497,20 +488,106 @@ impl Record {
     }
 
     /// Every record that needs a call passes here, in a drain, in its view and
-    /// in calendar sync, after the reasons of the record itself. With the real
-    /// client it takes the approval of a person, for one call.
-    pub(crate) fn check_send(&self, sim: &Simulation) -> Result<()> {
-        if sim.sends() {
-            return Ok(());
+    /// in calendar sync. With the real client it takes the approval of a
+    /// person, for one call. `checked` is what the checks of its note and the
+    /// ledger said: an approval is offered only where `google approve` gives it.
+    pub(crate) fn check_send<T>(
+        &self,
+        ws: &Workspace,
+        sim: &Simulation,
+        checked: Result<T>,
+    ) -> Result<T> {
+        if !sim.live() {
+            return checked;
         }
         let Err(why) = self.approval() else {
-            return Ok(());
+            return checked;
         };
-        bail!(
-            "record {} needs a provider call, and atask makes none with provider: gws without a current approval, so it was not sent or changed. {why}. {}",
-            self.id(),
-            self.approve_step()
-        )
+        let said = self.last_answer(ws, sim);
+        match (checked, said) {
+            (Ok(_), Some(said)) => bail!("{said}. {}", self.approve_step()),
+            (Err(error), Some(said)) => bail!("{said}. {error:#}"),
+            (Ok(replay), None) if sim.sends() => Ok(replay),
+            (Ok(_), None) => bail!(
+                "record {} needs a provider call, and atask makes none with provider: gws without a current approval, so it was not sent or changed. {why}. {}",
+                self.id(),
+                self.approve_step()
+            ),
+            (Err(error), None) => Err(error),
+        }
+    }
+
+    /// What an earlier call left to repair or to wait for, with the real
+    /// client and when nothing was applied.
+    fn last_answer(&self, ws: &Workspace, sim: &Simulation) -> Option<String> {
+        let id = self.id();
+        let status = self.data["status"].as_str().unwrap();
+        self.provider_refusal(ws, sim).or_else(|| {
+            (!matches!(status, "ready" | "prepared") && !self.due()).then(|| {
+                format!("record {id} is {status} and has no receipt. Inspect it with google status")
+            })
+        })
+    }
+
+    /// Something at the provider that a person has to repair before any call.
+    fn provider_refusal(&self, ws: &Workspace, sim: &Simulation) -> Option<String> {
+        let r = &self.data;
+        let id = self.id();
+        let error = r["lastError"].as_str().unwrap_or_default();
+        if r["status"] == "prepared" {
+            return None;
+        }
+        if crate::provider::permission_denied(error) {
+            return Some(format!(
+                "the provider refused the request of record {id}, so nothing was applied. lastError in google status names the access to restore first"
+            ));
+        }
+        if error == crate::provider::NOT_FOUND {
+            // An insert has no item yet, and the note of a delete may be
+            // gone or linked to something else by now.
+            let place = if self.calendar() { "calendar" } else { "list" };
+            let (confirm, note) = self.confirm_command();
+            let (target, check, gone) = if self.nothing_to_delete() {
+                let done = match ws.confirmable(sim, self, None) {
+                    Ok(_) => format!(
+                        "set REMOTE_ID to that googleTaskId and run `{confirm}`, {SETTLE_AFTER} {id}{note}"
+                    ),
+                    Err(refusal) => Self::refused(&refusal),
+                };
+                (
+                    format!("the item or its {place}"),
+                    format!(
+                        "the {place} and the googleTaskId, and that the gws login can open the {place}"
+                    ),
+                    format!(
+                        "If all of that is right and only the item is gone, nothing is left to delete: {done}. Otherwise restore what is missing"
+                    ),
+                )
+            } else if self.new_insert() {
+                (
+                    format!("the {place}"),
+                    format!("the {place} and that the gws login can open it"),
+                    "If it is gone for good, reconcile the note by hand".to_owned(),
+                )
+            } else {
+                (
+                    format!("the item or its {place}"),
+                    format!(
+                        "the {place} and the googleTaskId, that the gws login can open them, and that the note still carries that ID"
+                    ),
+                    if r["op"] == "upsert" {
+                        "If only the item is gone for good, the section named next also says how to send the change as a new item"
+                    } else {
+                        "If it is gone for good, reconcile the note by hand"
+                    }
+                    .to_owned(),
+                )
+            };
+            return Some(format!(
+                "the provider did not find {target} for record {id}, so nothing was applied. In google status check {check}. {gone}"
+            ));
+        }
+        None
     }
 
     /// How a record gets sent with the real client. The command carries neither
@@ -572,7 +649,7 @@ impl Record {
 
     // Clearing the ID leaves an ordinary retryNeeded insert, so name the
     // retry step when drain alone would hold it again.
-    fn link_guidance(&self, sim: &Simulation) -> String {
+    fn link_guidance(&self, ws: &Workspace, sim: &Simulation, ledger: &Ledger) -> String {
         const COMPARE: &str = "If the note already carries another calendarEventId, stop: keep the record held and reconcile both events by hand, never replacing that link. Otherwise compare the queued calendar fields with the event and the note as they are now, because the";
         const LINK: &str = "If they still apply, confirm the event belongs to the note, then link it on exactly one live note with calendarEventId";
         if sim.live() {
@@ -586,6 +663,10 @@ impl Record {
             } else {
                 ""
             };
+            // Linking the note to this event could take it from the right one.
+            if let Err(error) = ledger.check_unbound(ws, sim, &self.data) {
+                return format!("{first}{error:#}");
+            }
             return format!(
                 "{first}{COMPARE} call sends them. {LINK}. {}",
                 self.approve_step()
@@ -640,7 +721,11 @@ impl Record {
                 } else {
                     format!(
                         "Reconcile the original note with the outbox. Reset attempts to 0 and clear any error, retry time or receipt only after verifying the change was never sent. {}",
-                        self.remedy(sim, || "Then run google drain again".into())
+                        if sim.live() {
+                            self.approve_step()
+                        } else {
+                            "Then run google drain again".into()
+                        }
                     )
                 }
             );
@@ -661,7 +746,7 @@ impl Record {
         if (sim.live() && ledger.unbound(r)) || self.link_retry(sim, ledger) {
             bail!(
                 "saved event ID on {id} has no ledger entry or verified receipt. {}",
-                self.link_guidance(sim)
+                self.link_guidance(ws, sim, ledger)
             );
         }
         if !retry
@@ -674,7 +759,16 @@ impl Record {
         if self.awaits_confirmation(sim) {
             bail!("{}", self.live_recovery(ws, sim));
         }
-        if self.uncertain(sim) {
+        // Nothing was applied, so only the approval is left, which `check_send`
+        // asks for after every other check.
+        if sim.live() {
+            if !retry {
+                return Ok(None);
+            }
+            if let Some(said) = self.provider_refusal(ws, sim) {
+                bail!("{said}. {}", self.approve_step());
+            }
+        } else if self.uncertain(sim) {
             if self.effect_unrecorded() {
                 bail!(
                     "uncertain or interrupted record {id} has no matching receipt. Reconcile the original fixture and restore its receipt before running google drain"
@@ -691,59 +785,6 @@ impl Record {
                 bail!(
                     "record {id} has an unrecognized lastError and an uncertain outcome. Inspect it with google status. Its saved ID has no ledger binding, so retry cannot release it. Keep lastError in {} and reconcile ownership as docs/outbox-recovery.md Q1 describes before any replay",
                     self.path.display()
-                );
-            }
-            // Only gws saves the next two errors.
-            if crate::provider::permission_denied(error) {
-                bail!(
-                    "the provider refused the request of record {id}, so nothing was applied. lastError in google status names the access to restore first. {}",
-                    self.approve_step()
-                );
-            }
-            if error == crate::provider::NOT_FOUND {
-                // An insert has no item yet, and the note of a delete may be
-                // gone or linked to something else by now.
-                let place = if self.calendar() { "calendar" } else { "list" };
-                let (confirm, note) = self.confirm_command();
-                let (target, check, gone) = if self.nothing_to_delete() {
-                    let done = match ws.confirmable(sim, self, None) {
-                        Ok(_) => format!(
-                            "set REMOTE_ID to that googleTaskId and run `{confirm}`, {SETTLE_AFTER} {id}{note}"
-                        ),
-                        Err(refusal) => Self::refused(&refusal),
-                    };
-                    (
-                        format!("the item or its {place}"),
-                        format!(
-                            "the {place} and the googleTaskId, and that the gws login can open the {place}"
-                        ),
-                        format!(
-                            "If all of that is right and only the item is gone, nothing is left to delete: {done}. Otherwise restore what is missing"
-                        ),
-                    )
-                } else if self.new_insert() {
-                    (
-                        format!("the {place}"),
-                        format!("the {place} and that the gws login can open it"),
-                        "If it is gone for good, reconcile the note by hand".to_owned(),
-                    )
-                } else {
-                    (
-                        format!("the item or its {place}"),
-                        format!(
-                            "the {place} and the googleTaskId, that the gws login can open them, and that the note still carries that ID"
-                        ),
-                        if r["op"] == "upsert" {
-                            "If only the item is gone for good, the section named next also says how to send the change as a new item"
-                        } else {
-                            "If it is gone for good, reconcile the note by hand"
-                        }
-                        .to_owned(),
-                    )
-                };
-                bail!(
-                    "the provider did not find {target} for record {id}, so nothing was applied. In google status check {check}. {gone}. {}",
-                    self.approve_step()
                 );
             }
             bail!(
@@ -771,11 +812,11 @@ impl Record {
             ensure!(
                 status == "ready" || self.due(),
                 "record {id} is {status} and has no receipt. Inspect it with google status. {}",
-                self.remedy(sim, || format!(
+                format_args!(
                     "Verify no effect was committed, then {}run {} and google drain",
                     self.note_check(),
                     self.retry_command()
-                ))
+                )
             );
         }
         Ok(None)
@@ -981,8 +1022,8 @@ impl Unsettled {
                 || record.web_action()
                 || record.uncertain(sim)
                 || record.awaits_confirmation(sim))
-            .then(|| record.check_replay(ws, sim, ledger, false));
-            Some(format!("{:#}", own?.err()?))
+            .then(|| ws.next_step(sim, ledger, record));
+            own?
         });
         Some(match own {
             Some(own) if web.is_some() && record.web_hold(sim).is_none() => {
@@ -1380,7 +1421,7 @@ impl Holds {
                             "Check the receipt and note at {path:?}, then run {} to finish binding",
                             record.settle_command()
                         ),
-                        Ok(None) => record.remedy(sim, || format!(
+                        Ok(None) => ws.next_step(sim, ledger, record).unwrap_or_else(|| format!(
                             "Check the saved task link at {path:?} and rerun google drain after binding"
                         )),
                     }
@@ -1601,6 +1642,7 @@ impl Workspace {
     // With `bind`, the note edit that finishes a completed call. Writes nothing.
     fn task_upsert(
         &self,
+        sim: &Simulation,
         data: &Value,
         result: Option<&str>,
         bind: bool,
@@ -1630,12 +1672,18 @@ impl Workspace {
         // on another one. Linking the two would aim the next change there.
         let list = data["googleTaskListId"].as_str();
         // An update with a saved ID may follow a task whose list has changed.
+        let creates = data["googleTaskId"] == "";
         if !bind
-            && result.is_some()
-            && (current.is_none() || data["googleTaskId"] == "")
+            && (creates && (result.is_some() || sim.live())
+                || result.is_some() && current.is_none())
             && let Some(noted) = current_list.as_deref()
             && task_list(Some(noted)) != task_list(list.map(str::trim))
         {
+            ensure!(
+                result.is_some(),
+                "the note at {path:?} names task list {noted:?}, but the queued change creates the task on {:?}, so nothing was sent. Set the note's googleTaskListId to the list the task belongs on. If that is not the record's list, keep the record held and reconcile both",
+                task_list(list)
+            );
             bail!(
                 "the note at {path:?} names task list {noted:?}, but the call was made on {:?}. If the task is still there, set the note's googleTaskListId to that list and run the same command again. If it was moved or its place is unclear, leave the note and the record as they are and reconcile both",
                 task_list(list)
@@ -1683,11 +1731,9 @@ impl Workspace {
         let r = &record.data;
         record.check_unsettled(self, &sim, &ledger)?;
         if !record.may_have_been_applied(&sim) && !record.nothing_to_delete() {
-            let next = match record.check_replay(self, &sim, &ledger, false) {
-                Err(reason) => {
-                    Claims::read(self).reason(self, &sim, &record, format!("{reason:#}"))
-                }
-                Ok(_) => "Check its original note, then run google drain --dry-run, which shows what a drain does with every record. \"Choosing what a live drain settles\" in docs/live-run.md says which of them a drain may name".into(),
+            let next = match self.next_step(&sim, &ledger, &record) {
+                Some(reason) => Claims::read(self).reason(self, &sim, &record, reason),
+                None => "Check its original note, then run google drain --dry-run, which shows what a drain does with every record. \"Choosing what a live drain settles\" in docs/live-run.md says which of them a drain may name".into(),
             };
             bail!(
                 "record {id} is not held with an unrecorded provider outcome, so it cannot be confirmed. {next}"
@@ -1940,12 +1986,30 @@ impl Workspace {
                 record.data["op"] == "upsert" && !record.new_insert(),
                 "Only an upsert of a saved task can become a new one, and record {id} is none. Nothing was changed. Run the command without it"
             );
+            let refused = |why| {
+                let why = Claims::read(self).reason(self, &sim, record, why);
+                anyhow::anyhow!("record {id} was not approved, because {why}")
+            };
+            // Any command that a later refusal names would carry the intent of
+            // the insert, which is not on disk.
+            if !not_applied && record.awaits_confirmation(&sim) {
+                let why = record.live_recovery(self, &sim);
+                return Err(refused(format!(
+                    "what its earlier call did is not known. {why}"
+                )));
+            }
             let list = task_list(record.data["googleTaskListId"].as_str());
-            if self.task_linked(saved, |noted| task_list(noted) == list) {
-                let why = format!(
-                    "a note still carries the googleTaskId {saved:?} of record {id}. Nothing was changed. If that task is gone for good, take the ID out of the note, then run the same command again"
-                );
-                bail!("{}", Claims::read(self).reason(self, &sim, record, why));
+            for path in all_note_paths(self)? {
+                let doc = self.task_note(&path).with_context(|| {
+                    format!("record {id} was not approved, because {path:?} may link its task. Repair that note first")
+                })?;
+                if text(&doc, "googleTaskId").as_deref() == Some(saved)
+                    && task_list(text(&doc, "googleTaskListId").as_deref()) == list
+                {
+                    return Err(refused(format!(
+                        "a note still carries the googleTaskId {saved:?} of record {id}. Nothing was changed. If that task is gone for good, take the ID out of the note, then run the same command again"
+                    )));
+                }
             }
             record.data["googleTaskId"] = json!("");
         }
@@ -2024,7 +2088,8 @@ impl Workspace {
         ensure!(
             sim.sends(),
             "google retry releases no record with provider: gws, so nothing was changed. {}",
-            record.approve_step()
+            self.next_step(sim, ledger, record)
+                .unwrap_or_else(|| record.approve_step())
         );
         if record.calendar() {
             ledger.authorize(sim, &record.data, None)?;
@@ -2187,7 +2252,7 @@ impl Workspace {
                 format!(
                     "saved event ID on {} at {note:?} has no ledger entry or verified receipt. {}",
                     record.id(),
-                    record.link_guidance(sim)
+                    record.link_guidance(self, sim, ledger)
                 )
             };
             // The queued fields may be older than the event, and only a person
@@ -2211,13 +2276,22 @@ impl Workspace {
         // Dropping a preparation that never landed is not a call. Read the note
         // once: it can change, and two answers could miss both exits.
         let landed = data["status"] != "prepared" || self.prepared_landed(record)?;
-        if receipt.is_none() && landed {
-            // Damage is named before the block, which hides everything else.
-            record.check_payload()?;
-            record.check_task_list()?;
-            record.check_send(sim)?;
+        let calls = receipt.is_none() && landed;
+        let checked = self.check_apply(sim, ledger, record, receipt, landed);
+        if calls {
+            record.check_send(self, sim, checked)
+        } else {
+            checked
         }
-        self.check_apply(sim, ledger, record, receipt, landed)
+    }
+
+    /// What holds this record from a replay of its own, if anything does.
+    fn next_step(&self, sim: &Simulation, ledger: &Ledger, record: &Record) -> Option<String> {
+        let held = match record.check_replay(self, sim, ledger, false) {
+            Ok(_) if sim.live() => self.preflight(sim, ledger, record).err(),
+            checked => checked.err(),
+        };
+        held.map(|error| format!("{error:#}"))
     }
 
     /// The checks of one replay on the note and the ledger. With a receipt they
@@ -2253,7 +2327,7 @@ impl Workspace {
             return Ok(Replay::Apply { receipt, targets });
         }
         if data["op"] == "upsert" {
-            self.task_upsert(data, receipt.as_deref(), false)?;
+            self.task_upsert(sim, data, receipt.as_deref(), false)?;
         } else {
             ensure!(
                 data["googleTaskId"] != "",
@@ -2390,15 +2464,12 @@ impl Workspace {
                     continue;
                 }
                 // The last gate before the client, whatever preflight saw.
-                let replay = self.preflight(&sim, &ledger, record).and_then(|replay| {
-                    if matches!(
-                        replay,
-                        Replay::LinkedPatch(_) | Replay::Apply { receipt: None, .. }
-                    ) {
-                        record.check_send(&sim)?;
+                let replay = match self.preflight(&sim, &ledger, record) {
+                    Ok(replay @ (Replay::LinkedPatch(_) | Replay::Apply { receipt: None, .. })) => {
+                        record.check_send(self, &sim, Ok(replay))
                     }
-                    Ok(replay)
-                });
+                    replay => replay,
+                };
                 let (receipt, targets) = match replay {
                     Ok(Replay::Discard) => {
                         record.discard_unsent(self)?;
@@ -2478,9 +2549,9 @@ impl Workspace {
                                 // insert of its kind in this run, as it would
                                 // on the next one. Say how to recover now:
                                 // the next drain would, but may never run.
-                                let reason = match record.check_replay(self, &sim, &ledger, false) {
-                                    Err(next) => format!("{error}. {next}"),
-                                    Ok(_) => error,
+                                let reason = match self.next_step(&sim, &ledger, record) {
+                                    Some(next) => format!("{error}. {next}"),
+                                    None => error,
                                 };
                                 if record.unfinished_insert(self, &sim, &ledger) {
                                     holds.block_kind(self, &sim, record, &reason);
@@ -2534,7 +2605,7 @@ impl Workspace {
                             ledger.settle(self, &record.data, &remote_id, dest, &targets)
                         })
                     } else if record.data["op"] == "upsert" {
-                        self.task_upsert(&record.data, Some(&remote_id), true)
+                        self.task_upsert(&sim, &record.data, Some(&remote_id), true)
                             .and_then(|edit| {
                                 edit.map_or(Ok(()), |(path, old, new)| {
                                     self.write_note(

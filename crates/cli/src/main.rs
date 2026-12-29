@@ -170,6 +170,7 @@ enum GoogleCommand {
     /// Allow one gws call for a record, as a person's decision.
     ///
     /// Makes no call itself: a drain that names the record within an hour does.
+    /// That drain does not wait for the time of an automatic retry.
     /// "Sending one record" in docs/live-run.md says what to check first.
     #[command(verbatim_doc_comment)]
     Approve {

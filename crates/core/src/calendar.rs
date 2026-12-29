@@ -1,7 +1,7 @@
 //! Plan from a complete synthetic note scan. Only simulation enqueues work.
 use crate::{
     Workspace,
-    outbox::{Claims, Holds, Record, Replay, SEND_APPROVAL, Unsettled, settlement_failed},
+    outbox::{Claims, GIVE_UP, Holds, Record, Replay, SEND_APPROVAL, Unsettled, settlement_failed},
     simulation::Simulation,
     storage::atomic,
     text,
@@ -170,6 +170,17 @@ impl Ledger {
         Ok(dest)
     }
 
+    /// Refuses an event without a ledger entry whose note has another event.
+    pub fn check_unbound(&self, ws: &Workspace, sim: &Simulation, r: &Value) -> Result<()> {
+        let dest = Self::destination(sim, r)?;
+        let id = r["googleTaskId"].as_str().unwrap();
+        let owner = live_owner(ws, sim, id, dest, false);
+        let path = owner
+            .as_deref()
+            .unwrap_or_else(|_| r["taskPath"].as_str().unwrap());
+        self.check_insert_path(path, dest, Some(id))
+    }
+
     // Resolve without writing. Only drain can adopt a pending event.
     pub fn confirmed_owner(&self, ws: &Workspace, sim: &Simulation, r: &Value) -> Result<String> {
         let dest = Self::destination(sim, r)?;
@@ -181,7 +192,10 @@ impl Ledger {
     }
 
     // The operator confirmed the existing insert by linking it. Preserve
-    // that binding even if the subsequent PATCH needs another retry.
+    // that binding even if the subsequent PATCH needs another retry. With gws
+    // the event does not have the queued values until that PATCH is done, and
+    // a record can be ended, so the entry names none until it settles. The
+    // desktop reads these four fields.
     pub fn adopt_confirmed(
         &mut self,
         ws: &Workspace,
@@ -190,11 +204,12 @@ impl Ledger {
         owner: &str,
     ) -> Result<()> {
         let (_, dest) = sim.destination(None)?;
+        let unknown = json!({"summary":"","startIso":"","endIso":"","timeZone":""});
         self.bind(
             r["googleTaskId"].as_str().unwrap(),
             owner,
             dest,
-            &r["calendar"],
+            if sim.live() { &unknown } else { &r["calendar"] },
         );
         self.save(ws)
     }
@@ -223,7 +238,15 @@ impl Ledger {
         }
         ensure!(
             !id.is_empty() && entry["calendarId"] == dest,
-            "calendar event is not ledger-owned at the default destination. Inspect calendar sync --dry-run"
+            "calendar event is not ledger-owned at the default destination. {}",
+            if sim.live() {
+                format!(
+                    "atask does not send record {}. {GIVE_UP}",
+                    r["id"].as_str().unwrap_or_default()
+                )
+            } else {
+                "Inspect calendar sync --dry-run".into()
+            }
         );
         ensure!(
             entry["relPath"] == r["taskPath"],
@@ -304,7 +327,7 @@ impl Ledger {
         );
         // The queued times are stale. A verified receipt still settles locally.
         if receipt.is_none() && !cancelled(&doc) && all_day(&doc, path)? {
-            anyhow::bail!(all_day_hold(original, path, sim.live(), true, None));
+            anyhow::bail!(all_day_hold(original, path, sim.live(), true, false, None));
         }
         // An upsert may fill missing links only on its original note.
         Ok(vec![path.to_owned()])
@@ -457,8 +480,16 @@ macro_rules! then_send {
 }
 const MOVED_LIVE: &str = then_send!("Reconcile the moved or duplicate note with the queued path");
 
-// `queued`: a change of the event waits for a call.
-fn all_day_hold(id: &str, path: &str, live: bool, queued: bool, delete: Option<&str>) -> String {
+// `queued`: a change of the event waits for a call. `unlink`: one is its delete,
+// which needs the link gone. `delete`: the step that this delete has itself.
+fn all_day_hold(
+    id: &str,
+    path: &str,
+    live: bool,
+    queued: bool,
+    unlink: bool,
+    delete: Option<&str>,
+) -> String {
     let what = if id.is_empty() {
         "an event is queued".to_owned()
     } else {
@@ -466,9 +497,10 @@ fn all_day_hold(id: &str, path: &str, live: bool, queued: bool, delete: Option<&
     };
     let next = match (live, queued) {
         (true, _) if delete.is_some() => delete.unwrap_or_default(),
-        (true, true) => then_send!(
-            "Restore a time in calendarStart, or for a queued delete take the calendar link out of the note"
+        (true, true) if unlink => then_send!(
+            "Restore a time in calendarStart, or for the queued delete take the calendar link out of the note"
         ),
+        (true, true) => then_send!("Restore a time in calendarStart"),
         (true, false) => {
             "Restore a time in calendarStart. To delete the event instead, set status: cancelled and keep the note at this path. Then publish that delete from a reviewed plan as docs/live-run.md describes"
         }
@@ -1009,10 +1041,7 @@ fn plan_sync(
                     .reasons
                     .insert(record.id().into(), format!("{error:#}"));
             }
-        } else if let Err(error) = record
-            .check_replay(&view, sim, &after, false)
-            .and_then(|_| record.check_send(sim))
-        {
+        } else if let Err(error) = record.check_replay(&view, sim, &after, false) {
             holds
                 .reasons
                 .entry(record.id().into())
@@ -1102,13 +1131,18 @@ fn plan_sync(
         });
         // A delete that is confirmed, or only needs to be, wants the link gone.
         // Only its own hold knows the step.
-        let delete = pending.iter().find(|r| {
-            (r.awaits_confirmation(sim)
-                || sim.live() && (r.nothing_to_delete() || sim.has_receipt(r.id())))
-                && r.data["op"] == "calendarDelete"
-                && r.data["googleTaskId"] == id
-                && (r.data["calendarId"].as_str())
-                    .is_some_and(|c| sim.same_calendar(Some(destination), c))
+        let deletes = || {
+            pending.iter().filter(|r| {
+                r.data["op"] == "calendarDelete"
+                    && r.data["googleTaskId"] == id
+                    && (r.data["calendarId"].as_str())
+                        .is_some_and(|c| sim.same_calendar(Some(destination), c))
+            })
+        };
+        let unlink = deletes().next().is_some();
+        let delete = deletes().find(|r| {
+            r.awaits_confirmation(sim)
+                || sim.live() && (r.nothing_to_delete() || sim.has_receipt(r.id()))
         });
         let delete = delete.map(|r| {
             format!(
@@ -1117,7 +1151,7 @@ fn plan_sync(
             )
         });
         if paths.len() == 1 {
-            return all_day_hold(id, path, sim.live(), queued, delete.as_deref());
+            return all_day_hold(id, path, sim.live(), queued, unlink, delete.as_deref());
         }
         let next = match &delete {
             Some(delete) => delete,
@@ -1278,7 +1312,7 @@ fn plan_sync(
         let checked = after
             .authorize(sim, r, None)
             .and_then(|()| after.validate_note(&view, sim, r, None, links));
-        if let Err(error) = checked {
+        if let Err(error) = record.check_send(&view, sim, checked) {
             holds
                 .reasons
                 .entry(record.id().into())
@@ -1375,6 +1409,17 @@ fn plan_sync(
 }
 
 impl Workspace {
+    /// `calendar_sync` for MCP. No MCP tool gives an approval, and publishing a
+    /// plan with the real client approves every record in it.
+    pub fn calendar_sync_fixture(
+        &self,
+        requested: Option<&str>,
+        simulate: bool,
+        reviewed: Option<&str>,
+    ) -> Result<CalendarPlan> {
+        self.sync_calendar(requested, simulate, reviewed, true)
+    }
+
     /// `reviewed` is the fingerprint of the preview a person approved.
     pub fn calendar_sync(
         &self,
@@ -1382,11 +1427,25 @@ impl Workspace {
         simulate: bool,
         reviewed: Option<&str>,
     ) -> Result<CalendarPlan> {
+        self.sync_calendar(requested, simulate, reviewed, false)
+    }
+
+    fn sync_calendar(
+        &self,
+        requested: Option<&str>,
+        simulate: bool,
+        reviewed: Option<&str>,
+        fixture: bool,
+    ) -> Result<CalendarPlan> {
         ensure!(
             simulate || reviewed.is_none(),
             "a preview does not check a plan. Leave plan out to preview, or pass it with simulate to publish what you reviewed"
         );
         let sim = Simulation::open(self, simulate)?;
+        ensure!(
+            !(fixture && simulate && sim.live()),
+            "MCP publishes a calendar plan only on an offline fixture, so nothing was queued. With provider: gws a person publishes the plan they reviewed, as docs/live-run.md describes"
+        );
         let (_, dest) = sim.destination(requested)?;
         let mut ledger = Ledger::load(self)?;
         let records = self.records()?;
