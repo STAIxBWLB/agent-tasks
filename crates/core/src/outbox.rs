@@ -704,7 +704,7 @@ impl Record {
         if self.new_insert() || self.data["op"] == "calendarUpsert" {
             "check that its original note is at the record's taskPath (put it back if it moved; if another note is there, keep the record held), "
         } else if self.data["op"] == "upsert" {
-            "check that its note carries the record's googleTaskId (look for the original note, which may have moved, and put it back at the record's taskPath; if another note is there, keep the record held; add the ID, and the record's googleTaskListId if it has one, to the original only if no note carries that ID and it has none; if it has a different one, or another note carries the ID, stop and reconcile both), "
+            "check that its note carries the record's googleTaskId (look for the original note, which may have moved, and put it back at the record's taskPath; if another note is there, keep the record held; add the ID, and the record's googleTaskListId if it has one, to the original only if no note carries that ID and it has none and names no list or the record's, @default when that has none; if it has a different ID or list, or another note carries the ID, stop and reconcile both), "
         } else {
             ""
         }
@@ -1518,7 +1518,7 @@ impl Holds {
                     && !sim.has_receipt(id)
                 {
                     format!(
-                        "saved task ID {} has no live link or receipt. Restore the matching receipt and run google drain. Without one, find the original note and put it back at {path:?} if it moved. If it has no googleTaskId and no other note carries this ID, put the ID back on it, with the record's googleTaskListId if it has one, and run {}. If it has a different ID, or another note carries this one or is at that path, stop: keep the record held and reconcile both",
+                        "saved task ID {} has no live link or receipt. Restore the matching receipt and run google drain. Without one, find the original note and put it back at {path:?} if it moved. If it has no googleTaskId, names no list or the record's (@default when that has none) and no other note carries this ID, put the ID back on it, with the record's googleTaskListId if it has one, and run {}. If it has a different ID or list, or another note carries this one or is at that path, stop: keep the record held and reconcile both",
                         r["googleTaskId"],
                         record.retry_command()
                     )
@@ -2646,7 +2646,7 @@ impl Workspace {
                 .flatten()
         };
         let mut report = DrainReport::default();
-        let mut waiting = BTreeSet::new();
+        let mut uncalled = BTreeSet::new();
         let mut holds = Holds::default();
         // Settle every receipt before reserving notes or considering new calls.
         // A failed settlement remains on disk with its receipt for the next run.
@@ -2667,8 +2667,8 @@ impl Workspace {
                 if let Some(reason) =
                     Unsettled::blocks(&unsettled, self, &sim, &ledger, record, held)
                 {
-                    if held == Some(reason.as_str()) {
-                        waiting.insert(id.clone());
+                    if !receipts {
+                        uncalled.insert(id.clone());
                     }
                     report.held.insert(id, reason);
                     unsettled.extend(left(self, &sim, record));
@@ -2710,6 +2710,9 @@ impl Workspace {
                     }
                     Ok(Replay::Apply { receipt, targets }) => (receipt, targets),
                     Err(error) => {
+                        if !receipts {
+                            uncalled.insert(id.clone());
+                        }
                         report.held.insert(id, format!("{error:#}"));
                         unsettled.extend(left(self, &sim, record));
                         continue;
@@ -2867,11 +2870,20 @@ impl Workspace {
         }
         for record in &records {
             if let Some(reason) = report.held.get_mut(record.id()) {
-                // The insert it waits for can have had its call after it.
-                if waiting.contains(record.id())
-                    && let Some(now) = holds.reason(record)
+                // A call after it can have left something to wait for, or have
+                // been the one it waits for. Its approval is not offered then.
+                if !report.called.is_empty()
+                    && uncalled.contains(record.id())
+                    && let Some(now) = Unsettled::blocks(
+                        &unsettled,
+                        self,
+                        &sim,
+                        &ledger,
+                        record,
+                        holds.reason(record),
+                    )
                 {
-                    *reason = now.to_owned();
+                    *reason = now;
                 }
                 *reason = (holds.claims).reason(self, &sim, record, std::mem::take(reason));
             }

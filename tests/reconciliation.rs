@@ -8779,11 +8779,18 @@ mod gws_recovery {
     }
     // Held in the view and the drain, for the same reason, without a change.
     fn stays(root: &Path, id: &str, why: &str) {
-        let before = snapshot(root);
+        let (before, calls) = (snapshot(root), call_count(root));
         let name = name_of(root, id);
         let view = shipped(root, &[VIEW, &["--", &name]].concat());
+        assert_eq!(call_count(root), calls, "the view called the provider");
         let report = shipped(root, &[DRAIN, &["--", &name]].concat());
+        assert_eq!(call_count(root), calls, "{report}");
+        assert_eq!(view["records"].as_array().unwrap().len(), 1, "{view}");
         let row = &view["records"][0];
+        assert_eq!(row["id"], id);
+        let saved = root.join(RECEIPTS).exists().then(|| get(root, RECEIPTS));
+        let receipt = saved.is_some_and(|s| s["receipts"].get(id).is_some());
+        assert_eq!(row["receipt"], receipt, "{row}");
         assert_eq!(row["outcome"], "hold", "{row}");
         assert_eq!(row["reason"], report["held"][id], "{report}");
         assert!(row["reason"].as_str().unwrap().contains(why), "{row}");
@@ -9282,6 +9289,40 @@ mod gws_recovery {
                 assert_eq!(report[list], json!([first]), "{op}: {report}");
                 assert!(reason.contains("google drain --dry-run"), "{op}: {reason}");
                 stays(root, second, APPROVE);
+            }
+        }
+    }
+
+    // An approval offered to a record is still accepted after the calls that
+    // the same drain made for later records.
+    #[test]
+    fn a_later_call_leaves_no_outdated_offer() {
+        for op in ["calendar insert", "task insert"] {
+            for mode in ["ok", "rate", "server"] {
+                let stub = Stub::new();
+                let (tmp, later) = pending(op, &stub);
+                let root = tmp.path();
+                let first = "--a-first";
+                assert!(first < later.as_str());
+                put(root, TWO, &fs::read_to_string(root.join(ONE)).unwrap());
+                let waiting = insert_record(op.starts_with("calendar"), first, TWO);
+                save(root, &record_path(first), &waiting);
+                let name = approved(root, &later, &[]);
+                let other = name_of(root, first);
+                stub.mode(mode);
+                let report = shipped(root, &[DRAIN, &["--", &name, &other]].concat());
+                assert_eq!(call_count(root), 1, "{op}: {report}");
+                let reason = report["held"][first].as_str().unwrap();
+                let unknown = mode == "server";
+                assert_eq!(reason.contains(APPROVE), !unknown, "{op}: {reason}");
+                assert_eq!(reason.contains(RECOVER), unknown, "{op}: {reason}");
+                stub.mode("ok");
+                if unknown {
+                    not_approved(root, first, &[], "was not approved");
+                } else {
+                    let name = approved(root, first, &[]);
+                    sends_once(root, first, &name);
+                }
             }
         }
     }
