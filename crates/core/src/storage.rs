@@ -15,6 +15,9 @@ pub struct Workspace {
     projected: BTreeMap<PathBuf, String>,
     /// A preview runs the code that writes, and nothing it saves reaches disk.
     pub(crate) preview: bool,
+    /// The checks behind an offered approval run here. A reason they come across
+    /// offers none itself, or two records that wait for each other never end.
+    pub(crate) nested: bool,
 }
 
 impl Workspace {
@@ -44,6 +47,7 @@ impl Workspace {
             })?,
             projected: BTreeMap::new(),
             preview: false,
+            nested: false,
         };
         for name in dirs {
             ensure!(
@@ -60,6 +64,7 @@ impl Workspace {
             root: self.root.clone(),
             projected: BTreeMap::new(),
             preview,
+            nested: self.nested,
         }
     }
 

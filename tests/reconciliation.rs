@@ -85,6 +85,9 @@ fn snapshot(root: &Path) -> BTreeMap<PathBuf, Vec<u8>> {
 const LIVE_SEND: &str = "ATASK_TEST_LIVE_SEND";
 // The part of the block's text that no other hold has.
 const APPROVE: &str = " google approve --intent ";
+// What stands there while something else has to be repaired first.
+const SHOW_NEXT: &str = "Then run google drain --dry-run again, which shows the next step.";
+const NO_APPROVAL: &str = "As it is now, it cannot be approved, because ";
 #[cfg(unix)]
 const BLOCKED: &str = "atask makes none with provider: gws without a current approval";
 fn cli(root: &Path, args: &[&str]) -> Command {
@@ -141,6 +144,9 @@ fn no_live_send(root: &Path, text: &str) {
         "original event link",
         "in the Maru desktop app",
     ];
+    // A step can also stand before a view, because the record it makes due is
+    // then held until it has its approval.
+    let shown = text.contains(SHOW_NEXT);
     // Only these two drains send nothing. `google drain -- NAME` does send.
     let text = &["--dry-run", "--settle-only"]
         .iter()
@@ -153,7 +159,7 @@ fn no_live_send(root: &Path, text: &str) {
         for step in STEPS {
             let command = step.starts_with("google ");
             assert!(
-                !text.contains(step) || !command && approval,
+                !text.contains(step) || !command && (approval || shown),
                 "leads to a live send: {text}"
             );
         }
@@ -260,15 +266,25 @@ fn shipped_drain(root: &Path, drain: &[&str], named: &[&str], view: &Value) {
         let reason = &row["reason"];
         if sent["outcome"] == "send" {
             assert_eq!(row["outcome"], "hold", "{row}");
-            assert!(reason.as_str().unwrap().contains(APPROVE), "{row}");
+            // An earlier receipt that the view settles first is still there.
+            let reason = reason.as_str().unwrap();
+            assert!(
+                reason.contains(APPROVE) || reason.contains(NO_APPROVAL),
+                "{row}"
+            );
         } else {
             assert_eq!(row["outcome"], sent["outcome"], "{row} {sent}");
         }
-        assert_eq!(
-            report["held"][row["id"].as_str().unwrap()],
-            *reason,
-            "{row}"
-        );
+        // Only the drain saves an earlier settlement, and `google approve` goes
+        // by what is saved. The rest of the two texts is the same.
+        let said = report["held"][row["id"].as_str().unwrap()].as_str();
+        let cause = reason.as_str().and_then(|r| r.split_once(NO_APPROVAL));
+        match (said, cause) {
+            (Some(said), Some((cause, _))) if report["synced"] != json!([]) => {
+                assert!(said.starts_with(cause), "{row} {said}");
+            }
+            _ => assert_eq!(said, reason.as_str(), "{row}"),
+        }
     }
     for id in report["held"].as_object().unwrap().keys() {
         let path = copy.join(record_path(id));
@@ -6663,7 +6679,7 @@ mod gws_recovery {
         assert!(report["held"][&first].is_string(), "{report}");
         let why = report["held"]["second"].as_str().unwrap();
         assert!(why.contains("has no ledger entry"), "{why}");
-        assert!(why.contains(&needs_approval("second")), "{why}");
+        assert!(why.contains(SHOW_NEXT), "{why}");
         assert_eq!(get(root, &record_path("second")), retry);
         assert_eq!(stub.calls().len(), sent);
         assert!(!root.join(LEDGER).exists());
@@ -8180,9 +8196,14 @@ mod gws_recovery {
                 let claimed = ledger == &taken;
                 for text in [why, &retry] {
                     assert!(!text.contains("google confirm"), "{at}: {text}");
-                    for step in ["never replacing that link", &needs_approval(&id)] {
-                        assert_eq!(text.contains(step), !claimed, "{at}: {text}");
-                    }
+                    let link = "never replacing that link";
+                    assert_eq!(text.contains(link), !claimed, "{at}: {text}");
+                    let approval = text.contains(&needs_approval(&id));
+                    let next = approval || text.contains(SHOW_NEXT);
+                    assert_eq!(next, !claimed, "{at}: {text}");
+                    // Exactly one live note links it.
+                    let free = one == own && two.is_none() && !claimed;
+                    assert_eq!(approval, free, "{at}: {text}");
                     let event = "already has a ledger event: \"evt-other\"";
                     assert_eq!(text.contains(event), claimed, "{at}: {text}");
                     // A failed write-back also names the live check.
@@ -8276,7 +8297,7 @@ mod gws_recovery {
     // A saved ID without a ledger entry cannot be confirmed, so nothing asks
     // for the note or for a confirmation.
     #[test]
-    fn a_missing_note_of_an_unbound_update_only_needs_approval() {
+    fn a_missing_note_of_an_unbound_update_asks_for_no_note() {
         let stub = Stub::new();
         let (tmp, id) = pending("calendar unbound", &stub);
         let root = tmp.path();
@@ -8288,7 +8309,7 @@ mod gws_recovery {
         fs::remove_file(root.join(ONE)).unwrap();
         let report = held(root, &id, "has no ledger entry");
         let why = report["held"][&id].as_str().unwrap();
-        assert!(why.contains(&needs_approval(&id)), "{why}");
+        assert!(why.contains(SHOW_NEXT), "{why}");
         for step in ["Put the note back", "google confirm"] {
             assert!(!why.contains(step), "{step}: {why}");
         }
@@ -8948,6 +8969,109 @@ mod gws_recovery {
         }
     }
 
+    // The first of those saves alone: the note stays where it was, and the
+    // ledger cannot be written.
+    #[test]
+    fn an_approval_is_gone_before_the_ledger_is_saved() {
+        use std::os::unix::fs::PermissionsExt;
+        for unknown in [false, true] {
+            let stub = Stub::new();
+            let (tmp, id) = pending("calendar unbound", &stub);
+            let root = tmp.path();
+            let file = record_path(&id);
+            let mut options: &[&str] = &[];
+            if unknown {
+                let mut record = get(root, &file);
+                record["status"] = json!("syncing");
+                record["attempts"] = json!(1);
+                record["lastError"] = json!(MARKERS[0]);
+                save(root, &file, &record);
+                options = &["--not-applied"];
+            }
+            let name = approved(root, &id, options);
+            let mut record = get(root, &file);
+            assert_eq!(record["taskPath"], ONE);
+            let ledger = root.join(LEDGER).exists().then(|| get(root, LEDGER));
+            let calls = call_count(root);
+
+            let today = root.join(".maru/today");
+            let set = |mode| fs::set_permissions(&today, fs::Permissions::from_mode(mode)).unwrap();
+            set(0o555);
+            let writable = fs::write(today.join("probe"), "").is_ok();
+            let out = shipped_cli(root, &[DRAIN, &["--", &name]].concat()).output();
+            set(0o755);
+            if writable {
+                return; // Root writes everywhere.
+            }
+            assert!(!out.unwrap().status.success());
+
+            record.as_object_mut().unwrap().remove("sendApproval");
+            assert_eq!(get(root, &file), record);
+            let after = root.join(LEDGER).exists().then(|| get(root, LEDGER));
+            assert_eq!(after, ledger);
+            assert_eq!(call_count(root), calls);
+            stays(root, &id, if unknown { RECOVER } else { APPROVE });
+            let name = approved(root, &id, options);
+            sends_once(root, &id, &name);
+        }
+    }
+
+    // What `google approve` would refuse is the step to name first.
+    #[test]
+    fn an_approval_is_offered_only_after_the_receipts_before_it() {
+        let stub = Stub::new();
+        let tmp = live(&json!({"notes":{(ONE):TIMED,(TWO):TIMED}}), &stub);
+        let root = tmp.path();
+        for (id, path) in [("x-call", ONE), ("y-receipt", TWO)] {
+            save(root, &record_path(id), &insert_record(true, id, path));
+        }
+        let y = name_of(root, "y-receipt");
+        let intent = y.split_once('=').unwrap().1;
+        save(
+            root,
+            RECEIPTS,
+            &json!({"schema":"atask.gws-receipts.v1","receipts":{"y-receipt":{"intent":intent,"result":"evt-y"}}}),
+        );
+        let settle = format!("google drain --settle-only -- {y}");
+        let x = name_of(root, "x-call");
+        // Named with the receipt, the insert comes after its settlement, which
+        // only the drain saves.
+        for (names, says) in [(vec![&x], ""), (vec![&x, &y], NO_APPROVAL)] {
+            let names: Vec<_> = names.into_iter().map(String::as_str).collect();
+            let view = shipped(root, &[VIEW, &["--"], &names].concat());
+            let reason = held_reason(&view, "x-call").unwrap();
+            assert!(reason.contains(says), "{reason}");
+            assert!(reason.contains(&settle), "{reason}");
+            assert!(!reason.contains(APPROVE), "{reason}");
+        }
+        not_approved(root, "x-call", &[], &settle);
+
+        shipped(root, &["google", "drain", "--settle-only", "--", &y]);
+        stays(root, "x-call", APPROVE);
+        let name = approved(root, "x-call", &[]);
+        sends_once(root, "x-call", &name);
+    }
+
+    // An update gives its ID to a note without one, so it needs the same list.
+    #[test]
+    fn an_update_of_an_unlinked_note_needs_the_list_of_its_task() {
+        let stub = Stub::new();
+        let (tmp, id) = pending("task patch", &stub);
+        let root = tmp.path();
+        let named = |list: &str| {
+            format!("---\ngoogleTaskListId: {list}\ntitle: Initial\nstatus: active\n---\n")
+        };
+        put(root, ONE, &named("resolved"));
+        let name = approved(root, &id, &[]);
+        put(root, ONE, &named("elsewhere"));
+        stays(root, &id, "names task list \"elsewhere\"");
+        not_approved(root, &id, &[], "names task list \"elsewhere\"");
+        put(root, ONE, &named("resolved"));
+        sends_once(root, &id, &name);
+        let note = fs::read_to_string(root.join(ONE)).unwrap();
+        assert!(note.contains(&id_of_event(&get(root, &record_path(&id)))));
+    }
+
     // Each of two inserts with an unknown outcome waits for the other, so only
     // ending or confirming one lets the other be sent.
     #[test]
@@ -8973,11 +9097,6 @@ mod gws_recovery {
     // `google approve` refuses is named before it, in every view.
     #[test]
     fn an_offered_approval_is_accepted() {
-        const REPAIR: [&str; 3] = [
-            "Put the note back",
-            "then link it on exactly one live note",
-            "restore what is missing",
-        ];
         type Break = (&'static str, fn(&Path));
         let breaks: [Break; 7] = [
             ("nothing", |_| {}),
@@ -9007,7 +9126,7 @@ mod gws_recovery {
                 put(root, ONE, &note.replace(ODD, "someone-else"));
             }),
         ];
-        let mut offered = 0;
+        let mut offered = [0, 0];
         for op in KINDS {
             for earlier in ["", "rate", "denied", "gone"] {
                 let stub = Stub::new();
@@ -9027,16 +9146,21 @@ mod gws_recovery {
                     let row = &view["records"][0];
                     assert_eq!(row["outcome"], "hold", "{at}: {row}");
                     let drain = row["reason"].as_str().unwrap().to_owned();
-                    let plan = cli(&root, PREVIEW).output().unwrap();
-                    let plan = serde_json::from_slice(&plan.stdout).unwrap_or(Value::Null);
-                    let calendar = held_reason(&plan, &id).unwrap_or_default();
-                    for reason in [drain, calendar] {
-                        if !reason.contains(APPROVE) || REPAIR.iter().any(|r| reason.contains(r)) {
+                    let calendar = held_reason(&shipped(&root, PREVIEW), &id);
+                    assert_eq!(calendar.is_some(), op.starts_with("calendar"), "{at}");
+                    // The command as each of the two texts prints it.
+                    for (view, reason) in [Some(drain), calendar].into_iter().enumerate() {
+                        let reason = reason.unwrap_or_default();
+                        let Some((_, command)) = reason.split_once("' google approve ") else {
+                            assert!(!reason.contains("google approve"), "{at}: {reason}");
                             continue;
-                        }
-                        offered += 1;
-                        let args = approve_args(&root, &id, &[]);
-                        let args: Vec<_> = args.iter().map(String::as_str).collect();
+                        };
+                        offered[view] += 1;
+                        let command = command.split_once('`').unwrap().0;
+                        let args: Vec<_> = ["google", "approve"]
+                            .into_iter()
+                            .chain(command.split(' '))
+                            .collect();
                         let (_outer, root) = copy(&root);
                         let out = shipped_cli(&root, &args).output().unwrap();
                         let error = String::from_utf8_lossy(&out.stderr);
@@ -9045,7 +9169,8 @@ mod gws_recovery {
                 }
             }
         }
-        assert!(offered > 2 * KINDS.len(), "{offered}");
+        assert!(offered[0] > 2 * KINDS.len(), "{offered:?}");
+        assert!(offered[1] > KINDS.len(), "{offered:?}");
     }
 
     // The ledger has another event for the note.
@@ -9063,7 +9188,13 @@ mod gws_recovery {
     // says to link one or how to send.
     #[test]
     fn an_unbound_event_of_a_note_with_another_event_waits_for_the_person() {
-        for linked in [false, true] {
+        // Also the event on a calendar that was the destination before.
+        for (linked, calendar) in [
+            (false, DEFAULT),
+            (true, DEFAULT),
+            (false, "earlier@calendar.example.invalid"),
+            (true, "earlier@calendar.example.invalid"),
+        ] {
             for unknown in [false, true] {
                 let stub = Stub::new();
                 let (tmp, id) = pending("calendar unbound", &stub);
@@ -9072,6 +9203,9 @@ mod gws_recovery {
                 if !linked {
                     put(root, ONE, TIMED);
                 }
+                let mut ledger = get(root, LEDGER);
+                ledger["events"]["evt-rival"]["calendarId"] = json!(calendar);
+                save(root, LEDGER, &ledger);
                 let mut record = get(root, &record_path(&id));
                 if unknown {
                     record["status"] = json!("syncing");
@@ -9086,7 +9220,7 @@ mod gws_recovery {
                 );
                 for report in [shipped(root, VIEW), shipped(root, PREVIEW)] {
                     let why = held_reason(&report, &id).unwrap();
-                    let other = format!("\"evt-rival\" on calendar \"{DEFAULT}\"");
+                    let other = format!("\"evt-rival\" on calendar \"{calendar}\"");
                     assert!(why.contains(&other), "{why}");
                     assert!(!why.contains(APPROVE), "{why}");
                     assert!(!why.contains("then link it"), "{why}");
@@ -9100,7 +9234,7 @@ mod gws_recovery {
     // atask sends no change of an event that its ledger does not have.
     #[test]
     fn a_delete_without_a_ledger_entry_can_only_be_ended() {
-        for earlier in ["", "rate", "denied"] {
+        for earlier in ["", "rate", "denied", "gone"] {
             let stub = Stub::new();
             let (tmp, id) = pending("calendar delete", &stub);
             let root = tmp.path();
@@ -9119,6 +9253,12 @@ mod gws_recovery {
                 assert!(why.contains("Ending a record"), "{earlier}: {why}");
                 assert!(!why.contains(APPROVE), "{earlier}: {why}");
             }
+            let retry = shipped_cli(root, &["google", "retry", "--", &id]).output();
+            let error = String::from_utf8(retry.unwrap().stderr).unwrap();
+            // A record that no call has touched has nothing to retry.
+            let step = ["cannot be retried", "Ending a record"][usize::from(!earlier.is_empty())];
+            assert!(error.contains(step), "{earlier}: {error}");
+            assert!(!error.contains(APPROVE), "{earlier}: {error}");
             not_approved(root, &id, &[], "Ending a record");
             ends(root, &id, true);
         }
@@ -9192,6 +9332,22 @@ mod gws_recovery {
         let options = ["--not-applied", "--new-item"];
         put(root, TWO, "---\ntitle: [\n---\n");
         not_approved(root, &id, &options, TWO);
+        // One that can be read but not used can have a claim, which comes first.
+        put(root, TWO, "---\ntaskId: t2\ngoogleTaskId: [x]\n---\n");
+        not_approved(root, &id, &options, "Repair that note first");
+        const CLAIM: &str = ".maru/task-execution/t2.json";
+        save(
+            root,
+            CLAIM,
+            &json!({"taskId":"t2","taskPath":TWO,"lifecycle":"active"}),
+        );
+        let args = approve_args(root, &id, &options);
+        let args: Vec<_> = args.iter().map(String::as_str).collect();
+        let out = shipped_cli(root, &args).output().unwrap();
+        let error = String::from_utf8(out.stderr).unwrap();
+        assert!(error.contains("execution claim"), "{error}");
+        assert!(!error.contains("Repair"), "{error}");
+        fs::remove_file(root.join(CLAIM)).unwrap();
         fs::remove_file(root.join(TWO)).unwrap();
 
         // The task would go to one list and its ID beside the name of another.

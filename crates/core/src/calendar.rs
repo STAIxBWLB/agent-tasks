@@ -118,15 +118,15 @@ impl Ledger {
         let path = r["taskPath"].as_str().unwrap();
         let dest = Self::destination(sim, r)?;
         let linked = backref(&read_replay_note(ws, path)?);
-        Ok(linked.or_else(|| self.other_event(path, dest, None).map(str::to_owned)))
+        Ok(linked.or_else(|| self.other_event(path, Some(dest), None).map(str::to_owned)))
     }
 
-    // Another event the ledger already has for this note.
-    fn other_event(&self, path: &str, dest: &str, receipt: Option<&str>) -> Option<&str> {
+    // Another event the ledger already has for this note, on one calendar or any.
+    fn other_event(&self, path: &str, dest: Option<&str>, receipt: Option<&str>) -> Option<&str> {
         let mut events = self.0["events"].as_object().unwrap().iter();
         events
             .find(|(event, entry)| {
-                entry["calendarId"] == dest
+                dest.is_none_or(|dest| entry["calendarId"] == dest)
                     && entry["relPath"] == path
                     && Some(event.as_str()) != receipt
             })
@@ -136,7 +136,12 @@ impl Ledger {
     // Any event of the path may be the right one, so no text says which link the
     // note should have. It does not tell what the note links either: a view shows
     // the note as a waiting receipt will leave it, not as it is on disk.
-    fn check_insert_path(&self, path: &str, dest: &str, receipt: Option<&str>) -> Result<()> {
+    fn check_insert_path(
+        &self,
+        path: &str,
+        dest: Option<&str>,
+        receipt: Option<&str>,
+    ) -> Result<()> {
         if self.other_event(path, dest, receipt).is_none() {
             return Ok(());
         }
@@ -170,7 +175,8 @@ impl Ledger {
         Ok(dest)
     }
 
-    /// Refuses an event without a ledger entry whose note has another event.
+    /// Refuses an event without a ledger entry whose note has another event. The
+    /// event of an earlier destination can be the right one, so all count.
     pub fn check_unbound(&self, ws: &Workspace, sim: &Simulation, r: &Value) -> Result<()> {
         let dest = Self::destination(sim, r)?;
         let id = r["googleTaskId"].as_str().unwrap();
@@ -178,7 +184,7 @@ impl Ledger {
         let path = owner
             .as_deref()
             .unwrap_or_else(|_| r["taskPath"].as_str().unwrap());
-        self.check_insert_path(path, dest, Some(id))
+        self.check_insert_path(path, None, Some(id))
     }
 
     // Resolve without writing. Only drain can adopt a pending event.
@@ -186,7 +192,7 @@ impl Ledger {
         let dest = Self::destination(sim, r)?;
         let id = r["googleTaskId"].as_str().unwrap();
         let owner = live_owner(ws, sim, id, dest, false)?;
-        self.check_insert_path(&owner, dest, Some(id))?;
+        self.check_insert_path(&owner, (!sim.live()).then_some(dest), Some(id))?;
         ws.ensure_unclaimed(&read_replay_note(ws, &owner)?)?;
         Ok(owner)
     }
@@ -229,7 +235,11 @@ impl Ledger {
                 return Ok(());
             }
             if id.is_empty() {
-                return self.check_insert_path(r["taskPath"].as_str().unwrap(), dest, receipt);
+                return self.check_insert_path(
+                    r["taskPath"].as_str().unwrap(),
+                    Some(dest),
+                    receipt,
+                );
             }
         }
         let entry = &self.0["events"][id];
@@ -285,7 +295,7 @@ impl Ledger {
                         && (entry["relPath"] == path || entry["relPath"] == target)),
                 "receipt event {id} has a conflicting ledger owner. Reconcile its destination and note path before replay"
             );
-            self.check_insert_path(&target, dest, Some(id))?;
+            self.check_insert_path(&target, Some(dest), Some(id))?;
             if target != path {
                 return Ok(vec![target]);
             }
@@ -1371,7 +1381,7 @@ fn plan_sync(
     }
     actions.retain(|a| {
         if a.action == "insert"
-            && let Err(error) = ledger.check_insert_path(&a.rel_path, destination, None)
+            && let Err(error) = ledger.check_insert_path(&a.rel_path, Some(destination), None)
         {
             holds
                 .reasons
