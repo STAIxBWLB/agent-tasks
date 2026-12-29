@@ -213,7 +213,8 @@ impl Record {
             Some(FAILED | "simulated failure" | "simulated auth failure") => false,
             Some(OLD_FAILURE) => sim.live(),
             Some(e) if crate::provider::no_effect(e) => false,
-            Some(RELEASED_DELETE) => self.data["op"] != "calendarDelete",
+            // Real Google could have applied what came before that retry.
+            Some(RELEASED_DELETE) => sim.live() || self.data["op"] != "calendarDelete",
             _ => true,
         }
     }
@@ -301,7 +302,7 @@ impl Record {
         let live = sim.live() && !sim.has_receipt(self.id());
         if live && !ledger.unbound(&self.data) && ledger.check_tracked(sim, &self.data).is_err() {
             let refusal = Ledger::check_target(sim, &self.data)
-                .and_then(|()| ledger.authorize(sim, &self.data, None));
+                .and_then(|()| ledger.authorize(ws, sim, &self.data, None));
             return refusal.err().map(|error| format!("{error:#}"));
         }
         // A drain cannot finish a record that waits for a person, and could
@@ -1067,6 +1068,18 @@ impl Unsettled {
         if ws.discards(sim, ledger, record) {
             return None;
         }
+        Self::waits(unsettled, ws, sim, ledger, record, held)
+    }
+
+    // The same for a record that is not a preparation to drop.
+    fn waits(
+        unsettled: &[Self],
+        ws: &Workspace,
+        sim: &Simulation,
+        ledger: &Ledger,
+        record: &Record,
+        held: Option<&str>,
+    ) -> Option<String> {
         let held = held.map(str::to_owned);
         if unsettled.is_empty() {
             return held;
@@ -1223,6 +1236,7 @@ pub(crate) struct Claims(Vec<Claim>);
 pub(crate) struct OnDisk {
     claims: OnceLock<Claims>,
     records: OnceLock<Vec<Record>>,
+    pub(crate) ledger: OnceLock<Ledger>,
     tasks: OnceLock<TaskNotes>,
 }
 
@@ -2235,10 +2249,8 @@ impl Workspace {
         let mut holds = Holds::inspect(self, sim, ledger, records);
         holds.share_waits(&unsettled, self, sim, ledger, records);
         let held = holds.reason(record);
-        if let Some(reason) = Unsettled::blocks(&unsettled, self, sim, ledger, record, held) {
-            bail!("{reason}");
-        }
-        match self.preflight(sim, ledger, record)? {
+        let next = self.replay_or_wait(&unsettled, sim, ledger, record, held);
+        match next.map_err(anyhow::Error::msg)?? {
             Replay::Apply { receipt: None, .. } => Ok(()),
             Replay::LinkedPatch(_) => bail!("only the offline fixture sends this record"),
             Replay::Discard => bail!(
@@ -2296,7 +2308,7 @@ impl Workspace {
                 .unwrap_or_else(|| record.approve_step(self, sim))
         );
         if record.calendar() {
-            ledger.authorize(sim, &record.data, None)?;
+            ledger.authorize(self, sim, &record.data, None)?;
         }
         let r = &mut record.data;
         // An imported interruption may have zero attempts. An explicit retry
@@ -2439,6 +2451,27 @@ impl Workspace {
             && matches!(self.preflight(sim, ledger, record), Ok(Replay::Discard))
     }
 
+    /// What a record does now, or why it waits for others. The note of a
+    /// preparation is read once: if its change landed between two readings, the
+    /// record would neither be dropped nor wait.
+    fn replay_or_wait(
+        &self,
+        unsettled: &[Unsettled],
+        sim: &Simulation,
+        ledger: &Ledger,
+        record: &Record,
+        held: Option<&str>,
+    ) -> Result<Result<Replay>, String> {
+        let prepared =
+            (record.data["status"] == "prepared").then(|| self.preflight(sim, ledger, record));
+        if !matches!(prepared, Some(Ok(Replay::Discard)))
+            && let Some(reason) = Unsettled::waits(unsettled, self, sim, ledger, record, held)
+        {
+            return Err(reason);
+        }
+        Ok(prepared.unwrap_or_else(|| self.preflight(sim, ledger, record)))
+    }
+
     pub(crate) fn preflight(
         &self,
         sim: &Simulation,
@@ -2512,7 +2545,7 @@ impl Workspace {
         let data = &record.data;
         self.fixture_note(data["taskPath"].as_str().unwrap())?;
         if record.calendar() {
-            ledger.authorize(sim, data, receipt.as_deref())?;
+            ledger.authorize(self, sim, data, receipt.as_deref())?;
         }
         record.check_payload()?;
         if receipt.is_none() {
@@ -2647,6 +2680,7 @@ impl Workspace {
                 .flatten()
         };
         let mut report = DrainReport::default();
+        let mut not_started = Vec::new();
         let mut holds = Holds::default();
         // Settle every receipt before reserving notes or considering new calls.
         // A failed settlement remains on disk with its receipt for the next run.
@@ -2664,15 +2698,16 @@ impl Workspace {
                 }
                 let id = record.id().to_owned();
                 let held = holds.reason(record);
-                if let Some(reason) =
-                    Unsettled::blocks(&unsettled, self, &sim, &ledger, record, held)
-                {
-                    report.held.insert(id, reason);
-                    unsettled.extend(left(self, &sim, record));
-                    continue;
-                }
+                let next = match self.replay_or_wait(&unsettled, &sim, &ledger, record, held) {
+                    Ok(next) => next,
+                    Err(reason) => {
+                        report.held.insert(id, reason);
+                        unsettled.extend(left(self, &sim, record));
+                        continue;
+                    }
+                };
                 // The last gate before the client, whatever preflight saw.
-                let replay = match self.preflight(&sim, &ledger, record) {
+                let replay = match next {
                     Ok(replay @ (Replay::LinkedPatch(_) | Replay::Apply { receipt: None, .. })) => {
                         record.check_send(self, &sim, Ok(replay))
                     }
@@ -2740,8 +2775,11 @@ impl Workspace {
                         // Only a failed settlement holds the record now.
                         _ => Some(SETTLEMENT_FAILED),
                     };
-                    if let Some(known) = known {
-                        report.called.insert(id.clone(), known.to_owned());
+                    match known {
+                        Some(known) => {
+                            report.called.insert(id.clone(), known.to_owned());
+                        }
+                        None => not_started.push(id.clone()),
                     }
                     let result = match called {
                         Ok(Called::Done(id)) => Some(id),
@@ -2872,7 +2910,14 @@ impl Workspace {
             if let Some(reason) = report.held.get_mut(id) {
                 // A claim is looked for in the full text, which can name its note.
                 let claimed = holds.claims.over(self, &sim, record, reason).is_some();
-                *reason = if claimed || !outdated {
+                let used = not_started
+                    .iter()
+                    .find(|first| reason.contains(&waits_for(first, APPROVED)));
+                *reason = if let Some(first) = used.filter(|_| !claimed && !outdated) {
+                    format!(
+                        "insert {first} came first, but the client could not be started, so nothing was sent and its approval is used up. Run google drain --dry-run, which shows the next step of record {id}"
+                    )
+                } else if claimed || !outdated {
                     (holds.claims).reason(self, &sim, record, std::mem::take(reason))
                 } else if let Some(known) = report.called.get(id) {
                     format!("{known}. {}", after_a_call(id))

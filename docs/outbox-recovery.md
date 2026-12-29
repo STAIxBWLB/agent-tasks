@@ -77,7 +77,8 @@ legacy fixture strings listed under `failure` above. [`Simulation::call`](../cra
 consumes `failOnce` and returns before changing any task or event
 (`simulation.rs:222-235`). Drain records `FAILED` on that path.
 `RELEASED_DELETE` records an explicit calendar delete retry, a separate
-case that still requires the deletion checks.
+case that still requires the deletion checks. With `provider: gws` it does
+not say that nothing was applied, so the outcome counts as unknown.
 
 Maru `6c66d26` has no equivalent allowlist of persisted errors proving
 that nothing was sent. These branches in `src-tauri/src/today_outbox.rs`
