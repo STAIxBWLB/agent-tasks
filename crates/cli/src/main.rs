@@ -45,8 +45,8 @@ enum Command {
     /// Inspect or replay the Google outbox.
     ///
     /// With the default offline fixture this never connects to Google. With
-    /// `provider: gws` in workspace.config.yaml, drain sends only a record that
-    /// has a current approval, and --settle-only sends nothing.
+    /// `provider: gws` in workspace.config.yaml, drain sends only a task
+    /// change with a current approval, and --settle-only sends nothing.
     #[command(verbatim_doc_comment)]
     Google {
         #[command(subcommand)]
@@ -99,8 +99,7 @@ enum Command {
 enum CalendarCommand {
     /// Preview (--dry-run) or enqueue (--simulate) calendar operations.
     ///
-    /// With provider: gws, --simulate needs --plan. Its records can then be
-    /// sent for one hour. docs/live-run.md has the steps.
+    /// With provider: gws only the preview works yet (issue #59).
     #[command(verbatim_doc_comment)]
     Sync {
         #[arg(
@@ -109,7 +108,7 @@ enum CalendarCommand {
             conflicts_with = "simulate"
         )]
         dry_run: bool,
-        /// Enqueue for google drain. With provider: gws only with --plan
+        /// Enqueue for google drain. Refused with provider: gws
         #[arg(long)]
         simulate: bool,
         /// Publish only if the plan still has this --dry-run fingerprint
@@ -167,7 +166,7 @@ enum GoogleCommand {
         #[arg(long, value_name = "ITEM", num_args = 0..=1, default_missing_value = "")]
         remote_id: String,
     },
-    /// Allow one gws call for a record, as a person's decision.
+    /// Allow one gws call for a task change, as a person's decision.
     ///
     /// Makes no call itself: a drain that names the record within an hour does.
     /// That drain does not wait for the time of an automatic retry.

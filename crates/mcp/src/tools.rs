@@ -241,7 +241,7 @@ pub(super) fn call(root: &Path, name: &str, args: &Value) -> Result<Value> {
         }
         "atask_calendar_sync" => {
             let simulate = required("mode")? == "simulate";
-            return Ok(serde_json::to_value(ws.calendar_sync_fixture(
+            return Ok(serde_json::to_value(ws.calendar_sync(
                 destination,
                 simulate,
                 field("plan"),

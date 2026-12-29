@@ -28,7 +28,7 @@ const RELEASED_DELETE: &str = "previous outcome not recorded. Check the fixture 
 /// That a person approved sending this record as it is: its intent, the time and
 /// the reviewed plan. It guards against accidents, it does not prove who did it.
 /// Maru drops the field when it rewrites a record, which only holds the record.
-pub(crate) const SEND_APPROVAL: &str = "sendApproval";
+const SEND_APPROVAL: &str = "sendApproval";
 // Set before the live call of a task update whose note already carried its ID.
 // The receipt can settle much later, so the record has to remember it.
 const NOTE_LINKED: &str = "noteLinked";
@@ -46,6 +46,39 @@ fn distinct_task_lists(a: Option<&str>, b: Option<&str>) -> bool {
 // blank list is not a name and matches nothing.
 fn task_list(list: Option<&str>) -> &str {
     list.unwrap_or("@default")
+}
+
+/// The task list that a note names, null for none.
+fn note_list(doc: &Document) -> Value {
+    json!(text(doc, "googleTaskListId"))
+}
+
+// Whether the note names the task of the record. Another task holds it.
+fn check_task_link(data: &Value, doc: &Document) -> Result<bool> {
+    let current = text(doc, "googleTaskId");
+    ensure!(
+        (current.as_deref()).is_none_or(|id| data["googleTaskId"] == id),
+        "task relinked. Reconcile the existing googleTaskId with the outbox before retrying"
+    );
+    Ok(current.is_some())
+}
+
+// A live call goes to the record's list, so its note may not name another one.
+// A note that has the ID and names no list has its task on the default one.
+fn check_call_list(path: &str, data: &Value, doc: &Document) -> Result<()> {
+    let named = text(doc, "googleTaskListId");
+    let linked = text(doc, "googleTaskId").is_some();
+    let noted = (named.as_deref()).or_else(|| linked.then(|| task_list(None)));
+    let list = task_list(data["googleTaskListId"].as_str().map(str::trim));
+    ensure!(
+        noted.is_none_or(|noted| task_list(Some(noted)) == list),
+        "the note at {path:?} {}, but the queued change is for the task on {list:?}, so nothing was sent. Set the note's googleTaskListId to the list the task belongs on. If that is not the record's list, keep the record held and reconcile both",
+        match &named {
+            Some(named) => format!("names task list {named:?}"),
+            None => format!("names no task list, which means {:?}", task_list(None)),
+        }
+    );
+    Ok(())
 }
 
 #[derive(Clone)]
@@ -79,8 +112,8 @@ const SHOW_NEXT: &str = "Then run google drain --dry-run again, which shows the 
 pub(crate) const GIVE_UP: &str =
     "To give this change up instead, follow \"Ending a record\" in docs/live-run.md";
 
-/// Said wherever a delete of an event is held with the real client.
-pub(crate) const NO_DELETE: &str = "atask deletes no event with provider: gws yet, and no approval changes that (issue #59). Read \"Deleting an event\" in docs/live-run.md";
+/// The one reason for every calendar change with the real client.
+pub(crate) const NOT_YET: &str = "atask changes no event with provider: gws yet, and no approval or option lifts that (issue #59)";
 
 /// Said with every hold of a web record. It must not call the app safe: the app
 /// also sends what atask cannot see (issue #50).
@@ -282,6 +315,16 @@ impl Record {
         sim.live() && self.may_have_been_applied(sim) && !sim.has_receipt(self.id())
     }
 
+    /// A calendar change that atask neither sends with the real client nor can
+    /// settle, so it waits for no other record.
+    pub(crate) fn never_called(&self, sim: &Simulation) -> bool {
+        sim.live()
+            && self.calendar()
+            && !sim.has_receipt(self.id())
+            && !self.awaits_confirmation(sim)
+            && !self.nothing_to_delete()
+    }
+
     // A saved ID without a binding remains unfinished in every unsynced
     // state. Only an empty-ID insert needs evidence of an attempted call.
     fn unfinished_insert(&self, ws: &Workspace, sim: &Simulation, ledger: &Ledger) -> bool {
@@ -309,29 +352,22 @@ impl Record {
         if self.data["op"] != "calendarUpsert" || ws.fixture_note(path).is_ok_and(|p| p.is_file()) {
             return None;
         }
-        // Such a record is never sent or confirmed, so its note does not matter.
-        let live = sim.live() && !sim.has_receipt(self.id());
-        if live && !ledger.unbound(&self.data) && ledger.check_tracked(sim, &self.data).is_err() {
-            let refusal = Ledger::check_target(sim, &self.data)
-                .and_then(|()| ledger.authorize(ws, sim, &self.data, None));
-            return refusal.err().map(|error| format!("{error:#}"));
+        // With the real client only a record that can still settle needs its note.
+        if sim.live()
+            && !sim.has_receipt(self.id())
+            && (!self.awaits_confirmation(sim) || ledger.check_tracked(sim, &self.data).is_err())
+        {
+            return None;
         }
         // A drain cannot finish a record that waits for a person, and could
         // send others. A confirmation needs the note until it settles.
-        let next = if live && ledger.unbound(&self.data) {
-            format!(
-                "Its saved event ID has no ledger entry either. {}",
-                self.link_retry_guidance(sim)
-            )
-        } else if self.awaits_confirmation(sim) {
+        let next = if self.awaits_confirmation(sim) {
             "Put the note back at that path and leave it there until this record is confirmed and shows synced, then move it".to_owned()
         } else if sim.has_receipt(self.id()) {
             format!(
                 "Put the note back at that path. {}. Then move it again",
                 self.settle_step()
             )
-        } else if sim.live() {
-            format!("Put the note back at that path. {SHOW_NEXT}")
         } else {
             "Put the note back at that path, run google drain, then move it again".to_owned()
         };
@@ -500,8 +536,8 @@ impl Record {
             .as_str()
             .and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok())
             .map(|t| Utc::now().signed_duration_since(t));
-        if self.data["op"] == "calendarDelete" {
-            Err("atask sends no delete of an event")
+        if self.calendar() {
+            Err("atask sends no calendar change")
         } else if approval.is_null() {
             Err("It has none")
         } else if approval["intent"] != crate::simulation::intent(&self.data) {
@@ -530,21 +566,23 @@ impl Record {
         if !sim.live() {
             return checked;
         }
-        // Whatever the note and the ledger say. A delete that is confirmed or has
-        // a receipt needs no call and does not get here.
-        if self.data["op"] == "calendarDelete" {
-            let said = self
-                .provider_refusal(ws, sim)
+        // Whatever the note, the ledger and the switch of the tests say. A record
+        // that is confirmed or has a receipt needs no call and does not get here.
+        if self.calendar() {
+            // Only this one can still be confirmed.
+            let said = (self.nothing_to_delete())
+                .then(|| self.provider_refusal(ws, sim))
+                .flatten()
                 .map(|said| format!("{said}. "));
             bail!(
-                "{}record {} was not sent. {NO_DELETE}. {GIVE_UP}",
+                "{}record {} was not sent. {NOT_YET}. {GIVE_UP}",
                 said.unwrap_or_default(),
                 self.id()
             );
         }
         let Err(why) = self.approval() else {
             let replay = checked?;
-            self.check_note_list(ws, sim)?;
+            self.check_note_list(ws, sim, self.note_list(ws))?;
             return Ok(replay);
         };
         let said = self.last_answer(ws, sim);
@@ -567,13 +605,12 @@ impl Record {
             return None;
         }
         let note = ws.task_note(self.data["taskPath"].as_str()?).ok()?;
-        Some(json!(text(&note, "googleTaskListId")))
+        Some(note_list(&note))
     }
 
     /// The person compared the note as it was, and the record does not show
     /// which list that named. Transitions compare the two before every call.
-    fn check_note_list(&self, ws: &Workspace, sim: &Simulation) -> Result<()> {
-        let now = self.note_list(ws);
+    fn check_note_list(&self, ws: &Workspace, sim: &Simulation, now: Option<Value>) -> Result<()> {
         let then = self.data[SEND_APPROVAL].get("noteList");
         if now.as_ref() == then {
             return Ok(());
@@ -675,6 +712,9 @@ impl Record {
 
     /// How a record gets sent with the real client, when nothing else keeps it.
     fn approve_step(&self, ws: &Workspace, sim: &Simulation) -> String {
+        if self.calendar() {
+            return format!("{NOT_YET}. {GIVE_UP}");
+        }
         self.approve_command(ws, sim)
             .unwrap_or_else(|why| format!("As it is now, it cannot be approved, because {why:#}"))
     }
@@ -696,7 +736,6 @@ impl Record {
         ws.nested = true;
         // A view writes nothing, so what one check reads is there for the next.
         if view.preview {
-            ws.links = view.links.clone();
             ws.on_disk = view.on_disk.clone();
         }
         let sim = &sim.on_disk(&ws)?;
@@ -776,7 +815,7 @@ impl Record {
                 ""
             };
             return format!(
-                "{unknown}atask does not send it with provider: gws, whatever the notes link to (issue #59). Leave the notes and their calendarEventId links as they are. {GIVE_UP}"
+                "{unknown}Leave the notes and their calendarEventId links as they are. {NOT_YET}. {GIVE_UP}"
             );
         }
         let next = if self.due() {
@@ -1266,7 +1305,6 @@ pub(crate) struct Claims(Vec<Claim>);
 pub(crate) struct OnDisk {
     claims: OnceLock<Claims>,
     records: OnceLock<Vec<Record>>,
-    pub(crate) ledger: OnceLock<Ledger>,
     tasks: OnceLock<TaskNotes>,
 }
 
@@ -1704,12 +1742,13 @@ impl Workspace {
                     FAILED | RELEASED_DELETE if sim.live() => e.split_once(". ").unwrap().0,
                     _ => crate::provider::present_wording(e),
                 });
-                // No approval lets a delete of an event be sent again.
+                // No approval lets a calendar change be sent again.
                 let error = error.map(|e| {
-                    let never = sim.live() && v["op"] == "calendarDelete";
+                    let never = sim.live()
+                        && matches!(v["op"].as_str(), Some("calendarUpsert" | "calendarDelete"));
                     match e.split_once(". ") {
                         Some((cause, _)) if never && crate::provider::no_effect(e) => {
-                            format!("{cause}. Nothing was applied. {NO_DELETE}")
+                            format!("{cause}. Nothing was applied. {NOT_YET}")
                         }
                         _ => e.to_owned(),
                     }
@@ -1838,14 +1877,22 @@ impl Workspace {
         })
     }
 
-    // Whether the note of a task update names its task already.
-    fn carries_task(&self, data: &Value) -> Result<bool> {
-        let id = data["googleTaskId"].as_str().unwrap();
-        if data["op"] != "upsert" || id.is_empty() {
+    // Whether the note of a task update names its task already. The note can
+    // change while the other notes are read, so this last reading before the call
+    // is checked as a whole: its task, its list and the approval.
+    fn carries_task(&self, sim: &Simulation, record: &Record) -> Result<bool> {
+        let data = &record.data;
+        if data["op"] != "upsert" {
             return Ok(false);
         }
-        let doc = self.task_note(data["taskPath"].as_str().unwrap())?;
-        Ok(text(&doc, "googleTaskId").as_deref() == Some(id))
+        let path = data["taskPath"].as_str().unwrap();
+        let doc = self.task_note(path)?;
+        let linked = check_task_link(data, &doc)?;
+        check_call_list(path, data, &doc)?;
+        if record.approval().is_ok() {
+            record.check_note_list(self, sim, Some(note_list(&doc)))?;
+        }
+        Ok(linked)
     }
 
     // With `bind`, the note edit that finishes a completed call. Writes nothing.
@@ -1901,22 +1948,13 @@ impl Workspace {
             None => sim.live(),
             Some(_) => links && (!bind || sim.live()),
         };
-        // A note that has the ID and names no list has its task on the default one.
-        let noted = (current_list.as_deref())
-            .or_else(|| (result.is_none() && current.is_some()).then(|| task_list(None)));
+        if checked && result.is_none() {
+            check_call_list(path, data, &doc)?;
+        }
         if checked
-            && let Some(noted) = noted
+            && let Some(noted) = &current_list
             && task_list(Some(noted)) != task_list(list.map(str::trim))
         {
-            ensure!(
-                result.is_some(),
-                "the note at {path:?} {}, but the queued change is for the task on {:?}, so nothing was sent. Set the note's googleTaskListId to the list the task belongs on. If that is not the record's list, keep the record held and reconcile both",
-                match current_list {
-                    Some(_) => format!("names task list {noted:?}"),
-                    None => format!("names no task list, which means {noted:?}"),
-                },
-                task_list(list)
-            );
             bail!(
                 "the note at {path:?} names task list {noted:?}, but the call was made on {:?}. If the task is still there, set the note's googleTaskListId to that list and run the same command again. If it was moved or its place is unclear, leave the note and the record as they are and reconcile both",
                 task_list(list)
@@ -2373,7 +2411,7 @@ impl Workspace {
                 .unwrap_or_else(|| record.approve_step(self, sim))
         );
         if record.calendar() {
-            ledger.authorize(self, sim, &record.data, None)?;
+            ledger.authorize(sim, &record.data, None)?;
         }
         let r = &mut record.data;
         // An imported interruption may have zero attempts. An explicit retry
@@ -2527,9 +2565,11 @@ impl Workspace {
         record: &Record,
         held: Option<&str>,
     ) -> Result<Result<Replay>, String> {
-        let prepared =
-            (record.data["status"] == "prepared").then(|| self.preflight(sim, ledger, record));
-        if !matches!(prepared, Some(Ok(Replay::Discard)))
+        let never = record.never_called(sim);
+        let prepared = (never || record.data["status"] == "prepared")
+            .then(|| self.preflight(sim, ledger, record));
+        if !never
+            && !matches!(prepared, Some(Ok(Replay::Discard)))
             && let Some(reason) = Unsettled::waits(unsettled, self, sim, ledger, record, held)
         {
             return Err(reason);
@@ -2609,27 +2649,24 @@ impl Workspace {
     ) -> Result<Replay> {
         let data = &record.data;
         self.fixture_note(data["taskPath"].as_str().unwrap())?;
+        // It is dropped without a call, whatever the ledger has.
+        if !landed {
+            return Ok(Replay::Discard);
+        }
         if record.calendar() {
-            ledger.authorize(self, sim, data, receipt.as_deref())?;
+            ledger.authorize(sim, data, receipt.as_deref())?;
         }
         record.check_payload()?;
         if receipt.is_none() {
             record.check_task_list()?;
         }
-        if !landed {
-            return Ok(Replay::Discard);
-        }
         if record.calendar() {
-            if receipt.is_none() {
-                Ledger::check_target(sim, data)?;
-            }
             if receipt.is_none()
                 && let Some(reason) = record.missing_calendar_note(self, sim, ledger)
             {
                 bail!("{reason}");
             }
-            let links = self.links.as_ref().filter(|_| self.nested);
-            let targets = ledger.validate_note(self, sim, data, receipt.as_deref(), links)?;
+            let targets = ledger.validate_note(self, sim, data, receipt.as_deref(), None)?;
             return Ok(Replay::Apply { receipt, targets });
         }
         if data["op"] == "upsert" {
@@ -2747,6 +2784,7 @@ impl Workspace {
         let mut report = DrainReport::default();
         let mut not_started = Vec::new();
         let mut holds = Holds::default();
+        let mut changed: Option<String> = None;
         // Settle every receipt before reserving notes or considering new calls.
         // A failed settlement remains on disk with its receipt for the next run.
         for receipts in [true, false] {
@@ -2785,8 +2823,18 @@ impl Workspace {
                     let reason = format!(
                         "record {id} changed during this drain, so it was not sent or changed. Run google drain --dry-run, which shows its next step"
                     );
+                    changed.get_or_insert_with(|| id.clone());
                     report.held.insert(id, reason);
                     unsettled.extend(left(self, &sim, record));
+                    continue;
+                }
+                // What changed can be an outcome that holds the calls after it.
+                if let (Some(first), Ok(Replay::Apply { receipt: None, .. })) = (&changed, &replay)
+                {
+                    let reason = format!(
+                        "record {first} changed during this drain, so no record after it was sent. Run google drain --dry-run, which shows the next step of this one"
+                    );
+                    report.held.insert(id, reason);
                     continue;
                 }
                 let (receipt, targets) = match replay {
@@ -2831,7 +2879,7 @@ impl Workspace {
                     // evidence of the attempt first, so a crash during the
                     // call is held as an unknown outcome, never resent.
                     if sim.live() {
-                        let linked = match self.carries_task(&record.data) {
+                        let linked = match self.carries_task(&sim, record) {
                             Ok(linked) => linked,
                             Err(error) => {
                                 report.held.insert(id, format!("{error:#}"));
@@ -2941,14 +2989,6 @@ impl Workspace {
                 if let Some(remote_id) = result {
                     let settled = if record.calendar() {
                         sim.destination(None).and_then(|(_, dest)| {
-                            // Another note can get the event while the call runs.
-                            let made = sim.live() && record.data["googleTaskId"] == "";
-                            let targets = if made && !receipts {
-                                let id = Some(remote_id.as_str());
-                                ledger.validate_note(self, &sim, &record.data, id, None)?
-                            } else {
-                                targets
-                            };
                             ledger.settle(self, &record.data, &remote_id, dest, &targets)
                         })
                     } else if record.data["op"] == "upsert" {
@@ -3105,4 +3145,74 @@ fn a_web_record_is_never_written_or_removed() {
     record.save(&ws).unwrap();
     record.discard_unsent(&ws).unwrap();
     assert!(!path.exists());
+}
+
+// The note can get the ID of the task while the other notes are read. Then its
+// missing list means the default one, and the call would go to another list.
+#[test]
+fn the_last_reading_before_a_call_checks_the_link_and_the_list() {
+    const FIXTURE: &str = r#"{"schema":"atask.fake.v1"}"#;
+    let dir = tempfile::tempdir().unwrap();
+    for name in [".maru", "tasks"] {
+        fs::create_dir(dir.path().join(name)).unwrap();
+    }
+    fs::write(dir.path().join(".maru/atask.lock"), "").unwrap();
+    for (file, text) in [
+        ("atask-fixture.json", FIXTURE),
+        (
+            "workspace.config.yaml",
+            "task_management:\n  gws_binary: fake-gws\n",
+        ),
+    ] {
+        fs::write(dir.path().join(file), text).unwrap();
+    }
+    let ws = Workspace::open_fixture(dir.path()).unwrap();
+    let sim = Simulation::open(&ws, true).unwrap();
+    let record = |id: &str, list: &str| Record {
+        path: dir.path().join("task.json"),
+        data: json!({"id":"task","op":"upsert","status":"ready","taskPath":"tasks/a.md",
+            "googleTaskId":id,"googleTaskListId":list}),
+    };
+    for (note, id, list, linked) in [
+        ("title: A", "saved", "work", Some(false)),
+        ("googleTaskId: saved", "saved", "work", None),
+        ("googleTaskId: saved", "saved", "@default", Some(true)),
+        (
+            "googleTaskId: saved\ngoogleTaskListId: work",
+            "saved",
+            "work",
+            Some(true),
+        ),
+        ("googleTaskListId: other", "saved", "work", None),
+        (
+            "googleTaskId: other\ngoogleTaskListId: work",
+            "saved",
+            "work",
+            None,
+        ),
+        ("googleTaskId: other", "", "@default", None),
+        ("title: A", "", "work", Some(false)),
+    ] {
+        fs::write(dir.path().join("tasks/a.md"), format!("---\n{note}\n---\n")).unwrap();
+        let read = ws.carries_task(&sim, &record(id, list));
+        assert_eq!(
+            read.as_ref().ok(),
+            linked.as_ref(),
+            "{note}, {id}: {read:?}"
+        );
+    }
+    // The list that the person approved is part of the same reading.
+    fs::write(
+        dir.path().join("tasks/a.md"),
+        "---\ngoogleTaskListId: work\n---\n",
+    )
+    .unwrap();
+    let mut approved = record("saved", "work");
+    approved.data[SEND_APPROVAL] = json!({
+        "intent": crate::simulation::intent(&approved.data),
+        "approvedAt": Utc::now().to_rfc3339(), "noteList": null,
+    });
+    assert!(approved.approval().is_ok());
+    let error = ws.carries_task(&sim, &approved).unwrap_err().to_string();
+    assert!(error.contains("nothing was sent"), "{error}");
 }

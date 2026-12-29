@@ -19,10 +19,7 @@ pub struct Workspace {
     /// The checks behind an offered approval run here. A reason they come across
     /// offers none itself, or two records that wait for each other never end.
     pub(crate) nested: bool,
-    /// The links of every note on disk, if a preview has read them all. Only
-    /// the nested checks use it: the preview may have projected other links.
-    pub(crate) links: Option<crate::calendar::Links>,
-    /// For the nested checks too. They fill it, and one view shares it.
+    /// Only the nested checks use and fill it, and one view shares it.
     pub(crate) on_disk: Arc<crate::outbox::OnDisk>,
 }
 
@@ -54,7 +51,6 @@ impl Workspace {
             projected: BTreeMap::new(),
             preview: false,
             nested: false,
-            links: None,
             on_disk: Arc::default(),
         };
         for name in dirs {
@@ -73,7 +69,6 @@ impl Workspace {
             projected: BTreeMap::new(),
             preview,
             nested: self.nested,
-            links: None,
             on_disk: Arc::default(),
         }
     }

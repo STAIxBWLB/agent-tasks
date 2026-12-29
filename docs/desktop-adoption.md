@@ -152,8 +152,8 @@ On the offline fixture `atask google drain` sends every row in
 `.maru/today/outbox/` that it finds eligible. With `provider: gws` it takes
 only the rows named on the command line and holds each one that needs a call
 and has no current `sendApproval`, which the app never writes. A person gives a
-row of the app one with `atask google approve`, as "Sending one record" in
-`docs/live-run.md` describes. `atask google drain --dry-run` lists what each
+task row of the app one with `atask google approve`, as "Sending one record" in
+`docs/live-run.md` describes. A calendar row gets none (issue #59). `atask google drain --dry-run` lists what each
 row would do.
 With `--settle-only` it sends nothing on the fixture either. The approval, the
 names, the view, `--settle-only` and the rule for web actions below came

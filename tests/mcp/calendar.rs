@@ -166,8 +166,8 @@ fn uncertain_records_stay_held_and_mcp_cannot_run_a_configured_client() {
     assert!(!root.join(".maru/today/gws-receipts.json").exists());
 }
 
-// Publishing a plan with the real client approves every record in it, and only
-// a person does that. The preview stays available.
+// With the real client atask changes no event yet (issue #59), and no MCP tool
+// gives an approval. The preview stays available.
 #[test]
 fn a_calendar_plan_is_not_published_with_the_real_client() {
     let workspace = fixture();
@@ -188,7 +188,7 @@ fn a_calendar_plan_is_not_published_with_the_real_client() {
     let reviewed = json!({"mode":"simulate","plan":plan["fingerprint"]});
     for args in [json!({"mode":"simulate"}), reviewed] {
         let refusal = server.refused("atask_calendar_sync", args);
-        assert!(refusal.contains("only on an offline fixture"), "{refusal}");
+        assert!(refusal.contains("(issue #59)"), "{refusal}");
     }
     assert!(!root.join(OUTBOX).exists());
 }

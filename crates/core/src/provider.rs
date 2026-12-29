@@ -1030,6 +1030,41 @@ pub(crate) fn args(r: &Value) -> Vec<String> {
 mod tests {
     use super::*;
 
+    // Nothing else covers these arguments while no calendar change is sent with
+    // the real client (issue #59).
+    #[test]
+    fn a_calendar_change_names_its_calendar_and_event() {
+        let times = json!({"summary":"A","startIso":"2026-07-21T10:00:00+09:00",
+            "endIso":"2026-07-21T11:00:00+09:00","timeZone":"Asia/Seoul"});
+        for (op, id, method, params) in [
+            ("calendarUpsert", "", "insert", json!({"calendarId":"cal"})),
+            (
+                "calendarUpsert",
+                "evt",
+                "patch",
+                json!({"calendarId":"cal","eventId":"evt"}),
+            ),
+            (
+                "calendarDelete",
+                "evt",
+                "delete",
+                json!({"calendarId":"cal","eventId":"evt"}),
+            ),
+        ] {
+            let a = args(&json!({"op":op,"googleTaskId":id,"calendarId":"cal","calendar":times}));
+            assert_eq!(a[..4], ["calendar", "events", method, "--params"]);
+            assert_eq!(serde_json::from_str::<Value>(&a[4]).unwrap(), params);
+            let body = a.iter().position(|a| a == "--json").map(|i| &a[i + 1]);
+            assert_eq!(body.is_some(), method != "delete", "{a:?}");
+            if let Some(body) = body {
+                let body: Value = serde_json::from_str(body).unwrap();
+                assert_eq!(body["summary"], "A");
+                assert_eq!(body["start"]["dateTime"], times["startIso"]);
+                assert_eq!(body["end"]["dateTime"], times["endIso"]);
+            }
+        }
+    }
+
     // A report shows this part alone, so it must not ask for anything.
     #[test]
     fn the_outcome_of_a_failed_call_has_no_step() {
