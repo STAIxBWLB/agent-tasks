@@ -9850,6 +9850,26 @@ mod gws_recovery {
         let delete = leave_delete(root, ODD);
         leave_receipt(root, &delete, ODD);
         let template = get(root, &record_path(&id));
+        let row = |report: &Value, id: &str| {
+            let rows = report["records"].as_array().unwrap();
+            rows.iter().find(|row| row["id"] == *id).unwrap().clone()
+        };
+        // One reason in the whole view, the view of the record and every refusal.
+        let one_reason = |at: &str| {
+            let whole = shipped(root, VIEW);
+            assert_eq!(row(&whole, &delete)["outcome"], "settle", "{at}: {whole}");
+            let alone = shipped(root, &[VIEW, &["--", &name_of(root, &id)]].concat());
+            assert_eq!(row(&whole, &id), row(&alone, &id), "{at}");
+            let hold = row(&whole, &id)["reason"].as_str().unwrap().to_owned();
+            // A preparation is never retried or approved.
+            if get(root, &record_path(&id))["status"] != "prepared" {
+                for options in [&[][..], &["--not-applied"], &["--new-item"]] {
+                    not_approved(root, &id, options, &format!("Cause: {hold}"));
+                }
+                shipped_refused(root, &["google", "retry", "--", &id], &hold);
+            }
+            hold
+        };
         for (status, attempts, error) in [
             ("ready", 0, Value::Null),
             ("retryNeeded", 1, Value::Null),
@@ -9865,24 +9885,69 @@ mod gws_recovery {
             record["attempts"] = json!(attempts);
             record["lastError"] = error;
             save(root, &record_path(&id), &record);
-            let row = |report: &Value, id: &str| {
-                let rows = report["records"].as_array().unwrap();
-                rows.iter().find(|row| row["id"] == *id).unwrap().clone()
-            };
-            let whole = shipped(root, VIEW);
-            assert_eq!(row(&whole, &delete)["outcome"], "settle", "{at}: {whole}");
-            let alone = shipped(root, &[VIEW, &["--", &name_of(root, &id)]].concat());
-            assert_eq!(row(&whole, &id), row(&alone, &id), "{at}");
             let hold = format!("record {id} was not sent. {UNSENT}");
-            assert_eq!(row(&whole, &id)["reason"], hold, "{at}");
-            // A preparation is never retried or approved.
-            if status == "prepared" {
-                continue;
-            }
-            for options in [&[][..], &["--not-applied"], &["--new-item"]] {
-                not_approved(root, &id, options, &format!("Cause: {hold}"));
-            }
-            shipped_refused(root, &["google", "retry", "--", &id], &hold);
+            assert_eq!(one_reason(&at), hold, "{at}");
+        }
+        // Nothing can confirm these either, whatever the ledger has: the record
+        // names its calendar by a key, or its event by what is no ID.
+        for (op, status, error, field, value, cause) in [
+            (
+                "calendarUpsert",
+                "syncing",
+                Value::Null,
+                "calendarId",
+                "team",
+                "a key in",
+            ),
+            (
+                "calendarUpsert",
+                "authBlocked",
+                json!(MARKERS[0]),
+                "calendarId",
+                "team",
+                "a key in",
+            ),
+            (
+                "calendarDelete",
+                "syncing",
+                Value::Null,
+                "calendarId",
+                "team",
+                "a key in",
+            ),
+            (
+                "calendarDelete",
+                "authBlocked",
+                json!(GONE),
+                "calendarId",
+                "team",
+                "a key in",
+            ),
+            (
+                "calendarUpsert",
+                "syncing",
+                Value::Null,
+                "googleTaskId",
+                "'x'",
+                "cannot be a Google ID",
+            ),
+        ] {
+            let at = format!("{op}, {status}, {error}, {value}");
+            let mut record = template.clone();
+            record["op"] = json!(op);
+            record["status"] = json!(status);
+            record["attempts"] = json!(1);
+            record["lastError"] = error.clone();
+            record[field] = json!(value);
+            save(root, &record_path(&id), &record);
+            let hold = one_reason(&at);
+            assert!(
+                hold.contains(cause) && !hold.contains("google confirm "),
+                "{at}: {hold}"
+            );
+            let unknown = hold.contains("may or may not have been applied");
+            assert_eq!(unknown, error != json!(GONE), "{at}: {hold}");
+            assert!(hold.contains("Ending a record"), "{at}: {hold}");
         }
     }
 
@@ -10138,6 +10203,13 @@ mod gws_recovery {
             assert_eq!(fs::read_to_string(root.join(TWO)).unwrap(), two, "{op}");
 
             stays(root, &id, &format!("{TWO:?}"));
+            // The guide goes by the flag, because the reason does not name the receipt.
+            let view = shipped(root, &[VIEW, &["--", &name_of(root, &id)]].concat());
+            let row = &view["records"][0];
+            assert_eq!(
+                (&row["outcome"], &row["receipt"]),
+                (&json!("hold"), &json!(true))
+            );
 
             // The note itself can name the item by now, without its list.
             // That is not written either.
@@ -10397,9 +10469,16 @@ mod gws_recovery {
                     // The command as the text prints it.
                     let Some((_, command)) = reason.split_once("' google approve ") else {
                         assert!(!reason.contains("google approve"), "{at}: {reason}");
+                        assert!(!reason.contains("as a new item"), "{at}: {reason}");
                         continue;
                     };
                     offered += 1;
+                    // Said of a section that the text names before it.
+                    let new_item = reason
+                        .split_once("If only the item is gone for good, that section")
+                        .map(|(before, _)| before.contains("\"Sending one record\""));
+                    let replaceable = op == "task patch" && earlier == "gone";
+                    assert_eq!(new_item, replaceable.then_some(true), "{at}: {reason}");
                     let command = command.split_once('`').unwrap().0;
                     let args: Vec<_> = ["google", "approve"]
                         .into_iter()
@@ -12090,6 +12169,12 @@ fn gws_publishes_no_plan() {
         for args in [&reviewed[..], PUBLISH, &named] {
             refused(root, args, NOT_YET);
             shipped_refused(root, args, NOT_YET);
+        }
+        // `cli` adds the reviewed plan to these arguments, and a person may not.
+        for mut bare in [cli(root, &[]), shipped_cli(root, &[])] {
+            let out = bare.args(PUBLISH).output().unwrap();
+            let error = String::from_utf8_lossy(&out.stderr);
+            assert!(!out.status.success() && error.contains(NOT_YET), "{error}");
         }
         assert_eq!(ok(root, PREVIEW), plan);
     }

@@ -304,13 +304,28 @@ impl Record {
     /// confirm or settle, so it waits for no other record. Only a preparation
     /// that never landed goes: a drain drops it. Any other gets `calendar_hold`
     /// before the ledger or a note is looked at, because both can differ with
-    /// the records that a drain settles before it.
-    pub(crate) fn never_called(&self, sim: &Simulation) -> bool {
+    /// the records that a drain settles before it. Whether any other uncertain
+    /// change can be confirmed depends on those two, so its reason does as well.
+    pub(crate) fn decided_alone(&self, sim: &Simulation) -> bool {
         sim.live()
             && self.calendar()
             && !sim.has_receipt(self.id())
-            && !self.awaits_confirmation(sim)
-            && !self.nothing_to_delete()
+            && (!self.awaits_confirmation(sim) && !self.nothing_to_delete()
+                || self.check_identity(sim).is_err())
+    }
+
+    /// What `google confirm` refuses by the record and the settings alone.
+    fn check_identity(&self, sim: &Simulation) -> Result<()> {
+        let saved = self.data["googleTaskId"].as_str().unwrap();
+        ensure!(
+            self.new_insert() || plausible(saved),
+            "record {} holds {saved:?} as its googleTaskId, which cannot be a Google ID, so no remote ID can confirm it. Find the item's real ID at the provider and correct googleTaskId in the record file, then run google status for the new intent",
+            self.id()
+        );
+        if self.calendar() {
+            Ledger::check_calendar(sim, &self.data)?;
+        }
+        Ok(())
     }
 
     // A saved ID without a binding remains unfinished in every unsynced
@@ -560,12 +575,7 @@ impl Record {
         // are not read. A record that is confirmed or has a receipt needs no call
         // and does not get here.
         if self.calendar() {
-            // Only this one can still be confirmed.
-            let said = (self.nothing_to_delete())
-                .then(|| self.provider_refusal(ws, sim))
-                .flatten()
-                .map(|said| format!("{said}. "));
-            bail!("{}{}", said.unwrap_or_default(), self.calendar_hold());
+            bail!("{}", self.calendar_hold(ws, sim));
         }
         let checked = check();
         let Err(why) = self.approval() else {
@@ -587,9 +597,21 @@ impl Record {
         }
     }
 
-    /// What every calendar change that needs a call says with the real client.
-    fn calendar_hold(&self) -> String {
-        format!("record {} was not sent. {NOT_YET}. {GIVE_UP}", self.id())
+    /// What every calendar change that needs a call says with the real client,
+    /// after what is known of an earlier call.
+    fn calendar_hold(&self, ws: &Workspace, sim: &Simulation) -> String {
+        if self.awaits_confirmation(sim) {
+            return self.live_recovery(ws, sim);
+        }
+        let said = (self.nothing_to_delete())
+            .then(|| self.provider_refusal(ws, sim))
+            .flatten()
+            .map(|said| format!("{said}. "));
+        format!(
+            "{}record {} was not sent. {NOT_YET}. {GIVE_UP}",
+            said.unwrap_or_default(),
+            self.id()
+        )
     }
 
     /// The task list that the note of a task upsert names, null for none.
@@ -690,15 +712,16 @@ impl Record {
                         "the {place} and the googleTaskId, that the gws login can open them, and that the note still carries that ID"
                     ),
                     if r["op"] == "upsert" {
-                        "If only the item is gone for good, the section named next also says how to send the change as a new item"
+                        // `approve_command` says what to do then.
+                        String::new()
                     } else {
-                        "If it is gone for good, reconcile the note by hand"
-                    }
-                    .to_owned(),
+                        "If it is gone for good, reconcile the note by hand".to_owned()
+                    },
                 )
             };
             return Some(format!(
-                "the provider did not find {target} for record {id}, so nothing was applied. In google status check {check}. {gone}"
+                "the provider did not find {target} for record {id}, so nothing was applied. In google status check {check}{}{gone}",
+                if gone.is_empty() { "" } else { ". " }
             ));
         }
         None
@@ -747,8 +770,16 @@ impl Record {
         records[at].check_intent(&crate::simulation::intent(&self.data))?;
         ws.approvable(sim, &ledger, &mut records, at, false)?;
         let root = self.root();
+        let gone = self.data["op"] == "upsert"
+            && !self.new_insert()
+            && self.data["lastError"] == crate::provider::NOT_FOUND;
+        let new_item = if gone {
+            ". If only the item is gone for good, that section also says how to send the change as a new item"
+        } else {
+            ""
+        };
         Ok(format!(
-            "To have record {id} sent, first follow \"Sending one record\" in docs/live-run.md. Its approval is `{} google approve --intent {} -- {id}`{}. {GIVE_UP}",
+            "To have record {id} sent, first follow \"Sending one record\" in docs/live-run.md. Its approval is `{} google approve --intent {} -- {id}`{}{new_item}. {GIVE_UP}",
             command(root),
             crate::simulation::intent(&self.data),
             command_note(root)
@@ -850,10 +881,10 @@ impl Record {
             let conflicts = self.preparation_conflicts(sim);
             ensure!(
                 conflicts.is_empty()
-                    || !self.never_called(sim)
+                    || !self.decided_alone(sim)
                     || !ws.prepared_landed(self).is_ok_and(|landed| landed),
                 "{}",
-                self.calendar_hold()
+                self.calendar_hold(ws, sim)
             );
             ensure!(
                 conflicts.is_empty(),
@@ -880,9 +911,9 @@ impl Record {
         // `preflight` holds a preparation once it knows that its change landed.
         // Only the tests release a record, as older versions did.
         ensure!(
-            status == "prepared" || (retry && sim.sends()) || !self.never_called(sim),
+            status == "prepared" || (retry && sim.sends()) || !self.decided_alone(sim),
             "{}",
-            self.calendar_hold()
+            self.calendar_hold(ws, sim)
         );
         if let Some(result) = sim.receipt(r)? {
             ensure!(
@@ -971,6 +1002,17 @@ impl Record {
         }
         Ok(None)
     }
+}
+
+/// Whether this can be an ID of Google. A quoted one is malformed.
+fn plausible(id: &str) -> bool {
+    let quoted = ['"', '\'']
+        .iter()
+        .any(|q| id.starts_with(*q) && id.ends_with(*q));
+    !quoted
+        && id.trim() == id
+        && !id.contains(|c: char| c.is_control() || matches!(c, '\u{2028}' | '\u{2029}'))
+        && id.bytes().any(|b| b.is_ascii_alphanumeric())
 }
 
 /// What is wrong, without the steps after it. A quoted path can hold a period.
@@ -2056,21 +2098,8 @@ impl Workspace {
         let ws = self.replay(false);
         let ledger = Ledger::load(&ws)?;
         let (r, id) = (&record.data, record.id());
-        // A record that already holds a quoted ID is malformed.
-        let plausible = |v: &str| {
-            let quoted = ['"', '\'']
-                .iter()
-                .any(|q| v.starts_with(*q) && v.ends_with(*q));
-            !quoted
-                && v.trim() == v
-                && !v.contains(|c: char| c.is_control() || matches!(c, '\u{2028}' | '\u{2029}'))
-                && v.bytes().any(|b| b.is_ascii_alphanumeric())
-        };
         let saved = r["googleTaskId"].as_str().unwrap();
-        ensure!(
-            record.new_insert() || plausible(saved),
-            "record {id} holds {saved:?} as its googleTaskId, which cannot be a Google ID, so no remote ID can confirm it. Find the item's real ID at the provider and correct googleTaskId in the record file, then run google status for the new intent"
-        );
+        record.check_identity(sim)?;
         if let Some(remote_id) = remote_id {
             ensure!(
                 if record.new_insert() {
@@ -2564,7 +2593,7 @@ impl Workspace {
         record: &Record,
         held: Option<&str>,
     ) -> Result<Result<Replay>, String> {
-        let never = record.never_called(sim);
+        let never = record.decided_alone(sim);
         let prepared = (never || record.data["status"] == "prepared")
             .then(|| self.preflight(sim, ledger, record));
         if !never

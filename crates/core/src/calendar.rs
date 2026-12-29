@@ -95,9 +95,8 @@ impl Ledger {
         self.0["events"].get(id).is_some()
     }
 
-    /// Refuses a change to an event that the ledger does not have on the
-    /// record's calendar. The same ID on another calendar is another event.
-    pub fn check_tracked(&self, sim: &Simulation, r: &Value) -> Result<()> {
+    /// The calendar of this record, unless it can be another one at Google.
+    pub fn check_calendar<'a>(sim: &'a Simulation, r: &Value) -> Result<&'a str> {
         let dest = Self::destination(sim, r)?;
         // Google knows no key of the settings, so with the real client a call may
         // have gone to another calendar than the key stands for.
@@ -107,6 +106,13 @@ impl Ledger {
             r["id"].as_str().unwrap_or_default(),
             r["calendarId"]
         );
+        Ok(dest)
+    }
+
+    /// Refuses a change to an event that the ledger does not have on the
+    /// record's calendar. The same ID on another calendar is another event.
+    pub fn check_tracked(&self, sim: &Simulation, r: &Value) -> Result<()> {
+        let dest = Self::check_calendar(sim, r)?;
         let id = r["googleTaskId"].as_str().unwrap();
         ensure!(
             id.is_empty() || self.0["events"][id]["calendarId"] == dest,
