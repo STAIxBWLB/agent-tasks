@@ -297,12 +297,16 @@ An entry under `held` keeps the desktop app and every scheduled sync stopped ("S
 
 ### A note that links another event
 
-`calendar sync --dry-run` holds two events with this reason when the ledger has one event for the path of a note and the note links another one on the same calendar. Either the link was replaced by hand, or the note of the other event was moved to this path. The ledger is unchanged and nothing is queued, so both choices are still open. Change nothing until the person has decided which event belongs to the note, and until `google drain --dry-run` lists every record as `none`.
+`calendar sync --dry-run` holds two events with this reason when the ledger has one event for the path of a note, on whatever calendar, and the note links another one. Either the link was replaced by hand, or the note of the other event was moved to this path. The ledger is unchanged and nothing is queued, so both choices are still open. Change nothing until the person has decided which event belongs to the note, and until `google drain --dry-run` lists every record as `none`.
 
 - **The old event stays**: undo the change. Put the ID of the old event back as the `calendarEventId` of the note, or move the note back to the path that the ledger has for its event. If the old event had a note of its own at this path, put that note back afterwards.
 - **The other event gets the note**: this is not possible yet, because the ledger keeps the old event for this path until its delete is settled ("Deleting an event" above, issue #59). Leave both held.
 
-If the ledger already has both events for the path, this section does not apply. No command settles such a note yet (issue #59).
+If the ledger already has more than one event for the path, on one calendar or on several, this section does not apply. The reason then names all of them, no change of that note is sent, and no command settles it yet (issue #59).
+
+### After `default_calendar` was changed
+
+A note has at most one event, on whatever calendars. A note whose path has an event on the earlier calendar gets none on the new one: `calendar sync --dry-run` holds it as `calendarInsert:PATH`, or lists it as `skipForeign` while the note still links the event. No approval changes that, and nothing in atask moves an event to another calendar or takes it out of the ledger yet (issue #59). Notes without an event are not affected.
 
 ### Records left by atask 0.2.0
 
@@ -314,7 +318,7 @@ atask 0.2.0 saved two values for loose text in the output of gws, even beside th
 ## Open questions: proposals for the person to decide
 
 1. **Which client and how failures map.** Proposal: drive the `gws` CLI the desktop already uses, with the desktop's argument shape, so both writers produce identical calls. Failures map as in the table above. Only definite rejections (4xx) count as no effect, and everything ambiguous is held. 404/410 stays held rather than being dropped or recreated as the desktop does, until the person confirms it (a delete), has it sent again or ends it.
-2. **How the first run is fenced.** Proposal: a dedicated test calendar first. Point `default_calendar` at a new empty calendar for the whole first run, verify convergence there, then repeat it against the real default calendar with its own approvals. The alternative is a read-only preview against the real default calendar first. That is cheaper but puts the first write directly on the real calendar.
+2. **How the first run is fenced.** Proposal: a dedicated test calendar first. Point `default_calendar` at a new empty calendar for the whole first run, verify convergence there, then repeat it against the real default calendar with its own approvals. The notes of the test run keep their events on the test calendar and get none on the real one ("After `default_calendar` was changed" above), so the test run needs notes that are made for it, or a copy of the workspace. The alternative is a read-only preview against the real default calendar first. That is cheaper but puts the first write directly on the real calendar.
 3. **Where the review record is kept.** Proposal: a comment on issue #19 for each approval. It holds the date, the workspace commit or backup name, the SHA-256 of the saved preview and the counts it showed, and which step is approved. The outputs stay in a private location outside the repository because they contain event summaries. Only their hashes and counts go in the comment.
 
 ## Not covered

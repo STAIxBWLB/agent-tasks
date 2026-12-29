@@ -9838,6 +9838,216 @@ mod gws_recovery {
         assert_eq!(get(root, LEDGER)["events"]["evt-a"]["relPath"], TWO);
     }
 
+    const EARLIER_CALENDAR: &str = "earlier@example.com";
+
+    // Every part of atask that could write to such a note asks the same check,
+    // and the reason names each event with its calendar.
+    #[test]
+    fn a_note_with_an_event_on_any_calendar_gets_no_other_one() {
+        let base = parse(TRACKED);
+        let note = base["notes"][NOTE_A].as_str().unwrap().to_owned();
+        let here = base["ledger"]["events"]["evt-a"].clone();
+        let mut earlier = here.clone();
+        earlier["calendarId"] = json!(EARLIER_CALENDAR);
+        let unlinked = note.replace("calendarEventId: evt-a\n", "");
+        assert_ne!(unlinked, note);
+        let edited = note.replacen("title: ", "title: New ", 1);
+        let relinked = note.replace("evt-a", "evt-c9");
+        let insert = format!("calendarInsert:{NOTE_A}");
+        for (what, text, events, key) in [
+            ("insert", &unlinked, vec![&earlier], insert.as_str()),
+            ("insert", &unlinked, vec![&here], &insert),
+            ("insert", &unlinked, vec![&earlier, &earlier], &insert),
+            ("insert", &unlinked, vec![&here, &earlier], &insert),
+            ("patch", &edited, vec![&here, &here], "calendarEvent:evt-a"),
+            (
+                "patch",
+                &edited,
+                vec![&here, &earlier],
+                "calendarEvent:evt-a",
+            ),
+            ("adopt", &relinked, vec![&earlier], "calendarEvent:evt-c9"),
+            (
+                "adopt",
+                &relinked,
+                vec![&here, &here],
+                "calendarEvent:evt-c9",
+            ),
+            (
+                "adopt",
+                &relinked,
+                vec![&here, &earlier],
+                "calendarEvent:evt-c9",
+            ),
+            (
+                "adopt",
+                &relinked,
+                vec![&earlier, &earlier],
+                "calendarEvent:evt-c9",
+            ),
+            ("none", &note, vec![&here, &earlier], ""),
+        ] {
+            let stub = Stub::new();
+            let mut case = base.clone();
+            case["notes"] = json!({(NOTE_A): text});
+            let owners: serde_json::Map<_, _> = (["evt-a", "evt-rival"].iter().zip(&events))
+                .map(|(id, entry)| (id.to_string(), (*entry).clone()))
+                .collect();
+            case["ledger"]["events"] = json!(owners);
+            let tmp = live(&case, &stub);
+            let root = tmp.path();
+            let ledger = get(root, LEDGER);
+            let plan = shipped(root, PREVIEW);
+            let label = format!("{what}, {} events: {plan}", events.len());
+            // An event of another calendar is listed as such and left alone.
+            let actions = plan["actions"].as_array().unwrap();
+            let foreign = actions.iter().all(|a| a["action"] == "skipForeign");
+            assert!(foreign, "{label}");
+            let names_all = |why: &str| {
+                for (id, entry) in &owners {
+                    assert!(why.contains(id), "{label}");
+                    let calendar = entry["calendarId"].as_str().unwrap();
+                    assert!(why.contains(calendar), "{label}");
+                }
+                assert!(why.contains(LINK_STAYS), "{label}");
+            };
+            if what == "none" {
+                assert_eq!(plan["held"].get("calendarEvent:evt-a"), None, "{label}");
+            } else {
+                let why = plan["held"][key].as_str().expect(&label);
+                names_all(why);
+                // Undoing the change settles only a note with one event.
+                let undo = why.contains("A note that links another event");
+                assert_eq!(undo, what == "adopt" && events.len() == 1, "{label}");
+            }
+            // Publishing the plan queues and changes nothing.
+            shipped(root, &publish_reviewed(&plan));
+            assert_eq!(get(root, LEDGER), ledger, "{label}");
+            assert!(shipped(root, STATUS).as_array().unwrap().is_empty());
+
+            // A record for the note that is there already waits for the same.
+            if matches!(what, "insert" | "patch") {
+                let mut record = insert_record(true, "queued", NOTE_A);
+                record["calendarId"] = here["calendarId"].clone();
+                if what == "patch" {
+                    record["googleTaskId"] = json!("evt-a");
+                }
+                save(root, &record_path("queued"), &record);
+                stays(root, "queued", LINK_STAYS);
+                not_approved(root, "queued", &[], LINK_STAYS);
+                let held = held_reason(&shipped(root, VIEW), "queued").unwrap();
+                names_all(&held);
+                assert_eq!(shipped(root, PREVIEW)["held"]["queued"], json!(held));
+            }
+            assert!(stub.calls().is_empty(), "{label}");
+        }
+    }
+
+    // The second event can come after the approval, or after the call.
+    #[test]
+    #[cfg_attr(not(debug_assertions), ignore = "needs the test switch")]
+    fn an_approved_change_waits_once_its_note_has_two_events() {
+        for op in ["calendar insert", "calendar patch"] {
+            let stub = Stub::new();
+            let (tmp, id) = pending(op, &stub);
+            let root = tmp.path();
+            approved(root, &id, &[]);
+            let ledger = parse(TRACKED)["ledger"].clone();
+            let one = if root.join(LEDGER).exists() {
+                get(root, LEDGER)
+            } else {
+                let mut empty = ledger.clone();
+                empty["events"] = json!({});
+                empty
+            };
+            let calls = call_count(root);
+            for calendar in ["primary", EARLIER_CALENDAR] {
+                let mut two = one.clone();
+                let mut entry = ledger["events"]["evt-a"].clone();
+                entry["relPath"] = json!(ONE);
+                entry["calendarId"] = json!(calendar);
+                two["events"]["evt-rival"] = entry;
+                save(root, LEDGER, &two);
+                stays(root, &id, "evt-rival");
+                assert_eq!(get(root, LEDGER), two);
+            }
+            save(root, LEDGER, &one);
+            assert_eq!(call_count(root), calls, "{op}");
+            sends_once(root, &id, &name_of(root, &id));
+        }
+    }
+
+    // No approval lets a delete of an event be sent, whatever stopped its call.
+    #[test]
+    fn the_status_of_an_event_delete_offers_no_other_call() {
+        let stub = Stub::new();
+        let tmp = live(&parse(TRACKED), &stub);
+        let root = tmp.path();
+        queue_delete(root, "gone", "evt-a");
+        let mut record = get(root, &record_path("gone"));
+        for op in ["calendarDelete", "calendarUpsert"] {
+            record["op"] = json!(op);
+            for error in [
+                "provider rejected the request as invalid. Nothing was applied. Inspect the queued payload in the record file",
+                "provider rate limited. Nothing was applied. Wait for the limit to reset",
+                "provider API disabled. Nothing was applied. Enable the Google Calendar or Tasks API for the gws project and wait a few minutes",
+                "provider login expired. Nothing was applied. Sign in to gws again with the same account",
+                "gws could not be started. Nothing was applied. Check task_management.gws_binary",
+            ] {
+                record["lastError"] = json!(format!(
+                    "{error}. Then follow \"Sending one record\" in docs/live-run.md to send it again"
+                ));
+                save(root, &record_path("gone"), &record);
+                let status = shipped(root, STATUS);
+                let said = status[0]["lastError"].as_str().unwrap();
+                let delete = op == "calendarDelete";
+                assert!(
+                    said.starts_with(error.split_once(". ").unwrap().0),
+                    "{said}"
+                );
+                assert_eq!(said.contains(NO_DELETE), delete, "{said}");
+                assert_eq!(said.contains("send it again"), !delete, "{said}");
+                assert_eq!(said.matches("Nothing was applied").count(), 1, "{said}");
+            }
+        }
+    }
+
+    // What another program writes to a record during an earlier call is kept,
+    // and the approval that was read before it sends nothing.
+    #[test]
+    #[cfg_attr(not(debug_assertions), ignore = "needs the test switch")]
+    fn a_record_that_changed_during_an_earlier_call_is_not_sent() {
+        let stub = Stub::new();
+        let (tmp, first, name) = approved_insert("task insert", &stub);
+        let root = tmp.path();
+        put(root, TWO, "---\ntitle: Second\nstatus: active\n---\n");
+        let second = "second";
+        let file = record_path(second);
+        save(root, &file, &insert_record(false, second, TWO));
+        let other = approved(root, second, &[]);
+        let mut newer = get(root, &file);
+        newer["status"] = json!("retryNeeded");
+        newer["lastError"] = json!("written by another program");
+        newer["attempts"] = json!(1);
+        let newer = serde_json::to_string_pretty(&newer).unwrap();
+        for (name, text) in [
+            ("say", r#"{"id":"made-1"}"#),
+            ("note", newer.as_str()),
+            ("path", root.join(&file).to_str().unwrap()),
+        ] {
+            fs::write(stub.dir.path().join(name), text).unwrap();
+        }
+        stub.mode("meanwhile");
+        let calls = call_count(root);
+        let report = shipped(root, &[DRAIN, &["--", &name, &other]].concat());
+        assert_eq!(call_count(root), calls + 1, "{report}");
+        assert_eq!(report["synced"], json!([first]), "{report}");
+        let why = report["held"][second].as_str().unwrap();
+        assert!(why.contains("google drain --dry-run"), "{why}");
+        assert_eq!(fs::read_to_string(root.join(&file)).unwrap(), newer);
+        stays(root, second, "");
+    }
+
     // One note with one event, and the text of that note.
     fn one_event(stub: &Stub) -> (TempDir, String) {
         let mut case = parse(TRACKED);

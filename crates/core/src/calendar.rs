@@ -121,16 +121,22 @@ impl Ledger {
     ) -> Result<Option<String>> {
         let path = r["taskPath"].as_str().unwrap();
         let dest = Self::destination(sim, r)?;
-        let linked = backref(&read_replay_note(ws, path)?);
-        Ok(linked.or_else(|| {
-            self.other_event(ws, sim, path, Some(dest), None)
-                .map(str::to_owned)
-        }))
+        if let Some(linked) = backref(&read_replay_note(ws, path)?) {
+            return Ok(Some(linked));
+        }
+        let Some(event) = self.other_event(ws, sim, path, Some(dest), None) else {
+            return Ok(None);
+        };
+        if self.0["events"][event]["calendarId"] != dest {
+            self.check_only_event(ws, sim, path, None, None)?;
+        }
+        Ok(Some(event.to_owned()))
     }
 
-    // Another event the ledger already has for this note, on this calendar or,
-    // without one, on any. A link names one event only, so before a link goes
-    // every calendar counts.
+    // Another event the ledger already has for this note. With the real client
+    // every calendar counts, whatever `on` says: a note has one event at most
+    // (issue #52, decision 14). The fixture looks at the calendar `on`, or at
+    // any without one.
     fn other_event(
         &self,
         ws: &Workspace,
@@ -139,6 +145,7 @@ impl Ledger {
         on: Option<&str>,
         receipt: Option<&str>,
     ) -> Option<&str> {
+        let on = on.filter(|_| !sim.live());
         self.events_of(ws, sim, path)
             .find(|(event, entry)| {
                 on.is_none_or(|dest| entry["calendarId"] == dest) && Some(*event) != receipt
@@ -309,6 +316,11 @@ impl Ledger {
             if id.is_empty() {
                 let path = r["taskPath"].as_str().unwrap();
                 return self.check_only_event(ws, sim, path, Some(dest), receipt);
+            }
+            // An event that the ledger does not have is refused below.
+            if sim.live() && self.0["events"][id]["calendarId"] == dest {
+                let path = r["taskPath"].as_str().unwrap();
+                self.check_only_event(ws, sim, path, None, Some(id))?;
             }
         }
         let entry = &self.0["events"][id];
@@ -1475,33 +1487,41 @@ fn plan_sync(
         }
     }
     // Nothing settles a note with two events yet, so a live plan gives no note a
-    // second one: the new event does not get the note. Holding one can leave
-    // another without a free path, so look again.
+    // second one and changes none of the two. Holding one can leave another
+    // without a free path, so look again. An event that comes to a path goes
+    // first: it is held, and not the one that is there.
     while sim.live() {
         let mut planned = after.clone();
-        let mut taken = Vec::new();
+        let (mut taken, mut stays) = (Vec::new(), Vec::new());
         let listed = (actions.iter())
             .filter(|a| matches!(a.action, "adopt" | "patch"))
             .map(|a| (a.event_id.as_ref().unwrap(), &a.rel_path));
         for (id, path) in listed.chain(moved.iter().map(|(id, path)| (id, path))) {
             let entry = &mut planned.0["events"][id];
             let from = entry["relPath"].as_str();
-            if from.is_none_or(|from| view.identity(from) != view.identity(path)) {
-                taken.push((id.clone(), path.clone()));
-            }
+            let comes = from.is_none_or(|from| view.identity(from) != view.identity(path));
+            let list = if comes { &mut taken } else { &mut stays };
+            list.push((id.clone(), path.clone()));
             *entry = json!({"relPath": path, "calendarId": destination});
         }
-        let second = taken.into_iter().find_map(|(id, path)| {
-            let other = planned.other_event(&view, sim, &path, Some(destination), Some(&id))?;
+        let second = taken.into_iter().chain(stays).find_map(|(id, path)| {
+            let other = planned.other_event(&view, sim, &path, None, Some(&id))?;
             let other = other.to_owned();
             Some((id, path, other))
         });
         let Some((id, path, other)) = second else {
             break;
         };
-        let reason = format!(
-            "calendar note {path:?} belongs to event {other:?} in the ledger and links event {id:?} now. Neither event is changed, and the note keeps the first one in the ledger. Leave the link of the note and the ledger as they are until the person has decided which event belongs to the note, then follow \"A note that links another event\" in docs/live-run.md"
-        );
+        // With two events there, undoing the change would settle nothing.
+        let reason = if after.events_of(&view, sim, &path).count() > 1 {
+            let two = after.check_only_event(&view, sim, &path, None, None);
+            format!("{:#}", two.unwrap_err())
+        } else {
+            format!(
+                "calendar note {path:?} belongs to event {other:?} on calendar {} in the ledger and links event {id:?} now. Neither event is changed, and the note keeps the first one in the ledger. Leave the link of the note and the ledger as they are until the person has decided which event belongs to the note, then follow \"A note that links another event\" in docs/live-run.md",
+                planned.0["events"][&other]["calendarId"]
+            )
+        };
         actions.retain(|a| a.event_id.as_ref() != Some(&id));
         let listed = moved.len();
         moved.retain(|(event, _)| *event != id);

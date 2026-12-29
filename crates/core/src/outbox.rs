@@ -1704,6 +1704,16 @@ impl Workspace {
                     FAILED | RELEASED_DELETE if sim.live() => e.split_once(". ").unwrap().0,
                     _ => crate::provider::present_wording(e),
                 });
+                // No approval lets a delete of an event be sent again.
+                let error = error.map(|e| {
+                    let never = sim.live() && v["op"] == "calendarDelete";
+                    match e.split_once(". ") {
+                        Some((cause, _)) if never && crate::provider::no_effect(e) => {
+                            format!("{cause}. Nothing was applied. {NO_DELETE}")
+                        }
+                        _ => e.to_owned(),
+                    }
+                });
                 // The destination and record file are what a held live
                 // record's recovery tells the operator to inspect.
                 json!({
@@ -2768,6 +2778,17 @@ impl Workspace {
                     }
                     replay => replay,
                 };
+                // An earlier call takes time, and another program can write the
+                // file meanwhile. What follows drops the record, sends it or
+                // saves over it.
+                if sim.live() && !self.preview && !record.unchanged() {
+                    let reason = format!(
+                        "record {id} changed during this drain, so it was not sent or changed. Run google drain --dry-run, which shows its next step"
+                    );
+                    report.held.insert(id, reason);
+                    unsettled.extend(left(self, &sim, record));
+                    continue;
+                }
                 let (receipt, targets) = match replay {
                     Ok(Replay::Discard) => {
                         record.discard_unsent(self)?;
