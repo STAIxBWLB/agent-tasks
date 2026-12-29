@@ -301,7 +301,10 @@ impl Record {
     }
 
     /// A calendar change that atask neither sends with the real client nor can
-    /// settle, so it waits for no other record.
+    /// confirm or settle, so it waits for no other record. Only a preparation
+    /// that never landed goes: a drain drops it. Any other gets `calendar_hold`
+    /// before the ledger or a note is looked at, because both can differ with
+    /// the records that a drain settles before it.
     pub(crate) fn never_called(&self, sim: &Simulation) -> bool {
         sim.live()
             && self.calendar()
@@ -562,11 +565,7 @@ impl Record {
                 .then(|| self.provider_refusal(ws, sim))
                 .flatten()
                 .map(|said| format!("{said}. "));
-            bail!(
-                "{}record {} was not sent. {NOT_YET}. {GIVE_UP}",
-                said.unwrap_or_default(),
-                self.id()
-            );
+            bail!("{}{}", said.unwrap_or_default(), self.calendar_hold());
         }
         let checked = check();
         let Err(why) = self.approval() else {
@@ -586,6 +585,11 @@ impl Record {
             ),
             (Err(error), None) => Err(error),
         }
+    }
+
+    /// What every calendar change that needs a call says with the real client.
+    fn calendar_hold(&self) -> String {
+        format!("record {} was not sent. {NOT_YET}. {GIVE_UP}", self.id())
     }
 
     /// The task list that the note of a task upsert names, null for none.
@@ -799,13 +803,9 @@ impl Record {
     // always held (issue #59), so the only way on is to end it.
     fn link_retry_guidance(&self, sim: &Simulation) -> String {
         if sim.live() {
-            let unknown = if self.may_have_been_applied(sim) {
-                "Its gws call may or may not have been applied, and the record cannot be confirmed. "
-            } else {
-                ""
-            };
+            // Only a record that awaits a confirmation gets here.
             return format!(
-                "{unknown}Leave the notes and their calendarEventId links as they are. {NOT_YET}. {GIVE_UP}"
+                "Its gws call may or may not have been applied, and the record cannot be confirmed. Leave the notes and their calendarEventId links as they are. {NOT_YET}. {GIVE_UP}"
             );
         }
         let next = if self.due() {
@@ -849,6 +849,13 @@ impl Record {
             );
             let conflicts = self.preparation_conflicts(sim);
             ensure!(
+                conflicts.is_empty()
+                    || !self.never_called(sim)
+                    || !ws.prepared_landed(self).is_ok_and(|landed| landed),
+                "{}",
+                self.calendar_hold()
+            );
+            ensure!(
                 conflicts.is_empty(),
                 "prepared record {id} has conflicting evidence ({}). {}",
                 conflicts.join(", "),
@@ -870,6 +877,13 @@ impl Record {
             status != "synced",
             "record {id} already synced. Inspect google status"
         );
+        // `preflight` holds a preparation once it knows that its change landed.
+        // Only the tests release a record, as older versions did.
+        ensure!(
+            status == "prepared" || (retry && sim.sends()) || !self.never_called(sim),
+            "{}",
+            self.calendar_hold()
+        );
         if let Some(result) = sim.receipt(r)? {
             ensure!(
                 !retry,
@@ -879,7 +893,7 @@ impl Record {
             return Ok(Some(result));
         }
         let error = r["lastError"].as_str().unwrap_or_default();
-        if (sim.live() && ledger.unbound(r)) || self.link_retry(sim, ledger) {
+        if (self.awaits_confirmation(sim) && ledger.unbound(r)) || self.link_retry(sim, ledger) {
             bail!(
                 "saved event ID on {id} has no ledger entry or verified receipt. {}",
                 self.link_retry_guidance(sim)
@@ -2244,7 +2258,7 @@ impl Workspace {
             let saved = record.data["googleTaskId"].as_str().unwrap_or_default();
             ensure!(
                 record.data["op"] == "upsert" && !record.new_insert(),
-                "Only an upsert of a saved task can become a new one, and record {id} is none. Nothing was changed. Run the command without it"
+                "Only an upsert of a saved task can become a new one, and record {id} is none. Nothing was changed. google drain --dry-run shows its next step"
             );
             let refused = |why| {
                 let why = Claims::read(self).reason(self, &sim, record, why);
@@ -2574,7 +2588,9 @@ impl Workspace {
         if let Some(reason) = record.web_hold(sim) {
             bail!("{reason}");
         }
-        if record.link_retry(sim, ledger) {
+        // With the real client nothing sends this update (issue #59), and
+        // check_replay holds it.
+        if !sim.live() && record.link_retry(sim, ledger) {
             self.fixture_note(note)?;
             let reason = || {
                 format!(
@@ -2583,9 +2599,6 @@ impl Workspace {
                     record.link_retry_guidance(sim)
                 )
             };
-            // The queued fields may be older than the event, and nothing has
-            // compared them (issue #59). No state of its notes changes that.
-            ensure!(!sim.live(), reason());
             let owner = ledger
                 .confirmed_owner(self, sim, data)
                 .with_context(reason)?;

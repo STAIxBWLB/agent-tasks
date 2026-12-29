@@ -6942,8 +6942,7 @@ mod gws_recovery {
         assert_eq!(plan["held"], all_planned(root, &report["held"]));
         assert!(report["held"][&first].is_string(), "{report}");
         let why = report["held"]["second"].as_str().unwrap();
-        assert!(why.contains("has no ledger entry"), "{why}");
-        assert!(why.contains(UNSENT), "{why}");
+        assert_eq!(why, format!("record second was not sent. {UNSENT}"));
         assert_eq!(get(root, &record_path("second")), retry);
         assert_eq!(stub.calls().len(), sent);
         assert!(!root.join(LEDGER).exists());
@@ -8466,8 +8465,11 @@ mod gws_recovery {
                 record["nextRetryAt"] = due;
                 save(root, &record_path(&id), &record);
                 let before = snapshot(root);
-                let report = held(root, &id, "has no ledger entry or verified receipt");
+                let report = held(root, &id, UNSENT);
                 let why = report["held"][&id].as_str().unwrap();
+                // Only what a call may have applied is told apart by the ledger.
+                let unbound = why.contains("has no ledger entry or verified receipt");
+                assert_eq!(unbound, !error.is_null(), "{at}: {why}");
                 // No state of the notes changes that it stays held.
                 for cause in ["duplicate backref", "is inactive", "all-day", "local time"] {
                     assert!(!why.contains(cause), "{at}: {why}");
@@ -8479,7 +8481,10 @@ mod gws_recovery {
                 let shared = plan["held"][&format!("calendarEvent:{event}")].as_str();
                 assert_eq!(shared.is_some(), two.is_some(), "{at}: {plan}");
                 refused(root, &publish_reviewed(&plan), NOT_YET);
-                let retry = refusal(root, &["google", "retry", "--", &id]);
+                let args = ["google", "retry", "--", &id];
+                shipped_refused(root, &args, UNSENT);
+                let retry = shipped_cli(root, &args).output().unwrap().stderr;
+                let retry = String::from_utf8(retry).unwrap();
                 assert_eq!(snapshot(root), before, "{at}");
                 for text in [why, &retry] {
                     assert!(text.contains(UNSENT), "{at}: {text}");
@@ -9160,10 +9165,19 @@ mod gws_recovery {
         // --new-item is for a saved task that no note carries.
         with(&|_| ());
         not_approved(root, &id, &["--new-item"], "a note still carries");
+        // Without the option the last one is refused too: a call may have run.
+        const NONE: &str =
+            "is none. Nothing was changed. google drain --dry-run shows its next step";
         with(&|r| r["op"] = json!("complete"));
-        not_approved(root, &id, &["--new-item"], "Only an upsert of a saved task");
+        not_approved(root, &id, &["--new-item"], NONE);
         with(&|r| r["googleTaskId"] = json!(""));
-        not_approved(root, &id, &["--new-item"], "Only an upsert of a saved task");
+        not_approved(root, &id, &["--new-item"], NONE);
+        with(&|r| {
+            r["googleTaskId"] = json!("");
+            r["status"] = json!("syncing");
+        });
+        not_approved(root, &id, &["--new-item"], NONE);
+        not_approved(root, &id, &[], "Recovering an uncertain live call");
 
         // A receipt settles the record, so there is nothing left to send.
         with(&|_| ());
@@ -9820,6 +9834,55 @@ mod gws_recovery {
                 let why = held_reason(&run(root, VIEW), &id).unwrap();
                 assert_ne!(why, pointer(&id), "{at}");
             }
+        }
+    }
+
+    // A delete that settles first takes the event out of the ledger. The reason
+    // of an update beside it is the same with and without that delete.
+    #[test]
+    fn an_update_has_one_reason_whatever_settles_before_it() {
+        let stub = Stub::new();
+        let (tmp, id) = pending("calendar patch", &stub);
+        let root = tmp.path();
+        let note = fs::read_to_string(root.join(ONE)).unwrap();
+        let cancelled = note.replacen("---\n", "---\nstatus: cancelled\n", 1);
+        put(root, ONE, &cancelled);
+        let delete = leave_delete(root, ODD);
+        leave_receipt(root, &delete, ODD);
+        let template = get(root, &record_path(&id));
+        for (status, attempts, error) in [
+            ("ready", 0, Value::Null),
+            ("retryNeeded", 1, Value::Null),
+            ("retryNeeded", 1, json!("simulated failure")),
+            ("authBlocked", 1, json!("simulated auth failure")),
+            ("authBlocked", 1, json!(GONE)),
+            ("prepared", 0, Value::Null),
+            ("prepared", 1, Value::Null),
+        ] {
+            let at = format!("{status}, {error}");
+            let mut record = template.clone();
+            record["status"] = json!(status);
+            record["attempts"] = json!(attempts);
+            record["lastError"] = error;
+            save(root, &record_path(&id), &record);
+            let row = |report: &Value, id: &str| {
+                let rows = report["records"].as_array().unwrap();
+                rows.iter().find(|row| row["id"] == *id).unwrap().clone()
+            };
+            let whole = shipped(root, VIEW);
+            assert_eq!(row(&whole, &delete)["outcome"], "settle", "{at}: {whole}");
+            let alone = shipped(root, &[VIEW, &["--", &name_of(root, &id)]].concat());
+            assert_eq!(row(&whole, &id), row(&alone, &id), "{at}");
+            let hold = format!("record {id} was not sent. {UNSENT}");
+            assert_eq!(row(&whole, &id)["reason"], hold, "{at}");
+            // A preparation is never retried or approved.
+            if status == "prepared" {
+                continue;
+            }
+            for options in [&[][..], &["--not-applied"], &["--new-item"]] {
+                not_approved(root, &id, options, &format!("Cause: {hold}"));
+            }
+            shipped_refused(root, &["google", "retry", "--", &id], &hold);
         }
     }
 

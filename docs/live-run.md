@@ -103,16 +103,17 @@ The first live run sends one Google Tasks change that a person chose, compared a
 
 Until the write of this run is verified (step 5), `google approve` is only for the one record that step 3 chooses, so that the first live write is always the reviewed one.
 
-1. **Approval: first live preview.** It covers steps 1 and 2, but no drain.
+1. **Approval: first live preview.** It covers steps 1 and 2, but no drain, no recovery and no command that starts gws.
    - Quit the app and pause every scheduled sync, pulls of the workspace included. Change no task in the web app until the run has ended.
    - Do the check under "Checking for unfinished web actions".
    - Back up `workspace.config.yaml` and, if it exists, `.maru/today/`.
    - Set `provider: gws` and the absolute `gws_binary` under `task_management`. Do not run a drain without `provider: gws` here. If the workspace has a fixture file, it works on this same outbox with a fake client and can mark real records as `synced`.
    - Run `google drain --dry-run`. It refuses a `gws_binary` that is not an absolute path to a file. It does not start gws, so it does not check the login.
-   - Go through the records by `outcome`:
+   - Report the `outcome` and the `reason` of every record to the person. This approval ends there for a record that needs more than a look: a settlement, a recovery and an end are steps of their own, each with an approval of its own, and they come before step 3.
+   - Then the person goes through the records by `outcome`:
      - `none`: there is nothing to do.
      - `settle` or `discard`: follow "Choosing what a live drain settles", with an approval of its own.
-     - `hold`: if the record has a `webActionId`, leave it as it is, and the run waits. Otherwise follow its `reason`, or "Recovering an uncertain live call" if the reason names an uncertain call. A task change that only needs an approval can be the one for step 3. Every other one waits until this run is verified, or the person gives it up as in "Ending a record". A calendar change is not sent at all: it stays held, or the person gives it up the same way. If it is a step in the desktop app, or the reason names a desktop execution claim, even a released one, stop as well: keep the app closed, leave the claim and the record as they are, and wait until the person decides.
+     - `hold`: if the record has a `webActionId`, leave it as it is, and the run waits. Otherwise follow its `reason`, or "Recovering an uncertain live call" if the reason names an uncertain call. That recovery starts gws to look at Google, so it is no part of the preview. A task change that only needs an approval can be the one for step 3. Every other one waits until this run is verified, or the person gives it up as in "Ending a record". A calendar change is not sent at all: it stays held, or the person gives it up the same way. If it is a step in the desktop app, or the reason names a desktop execution claim, even a released one, stop as well: keep the app closed, leave the claim and the record as they are, and wait until the person decides.
      - `send`: the record has a current approval, which nothing in this run has given yet. Stop until the person decides.
    - Run the view again. Go on only if every `outcome` is `none` or `hold`, and you know why each `hold` is there.
 2. **Preview of the calendar.** Run `calendar sync --dry-run` and keep the output. It shows what a plan would do and what is held, and nothing in this run publishes it. Compare its values with the notes: a wrong one can be corrected now, before issue #59 lets a plan be published.
