@@ -301,11 +301,12 @@ impl Record {
     }
 
     /// A calendar change that atask neither sends with the real client nor can
-    /// confirm or settle, so it waits for no other record. Only a preparation
-    /// that never landed goes: a drain drops it. Any other gets `calendar_hold`
-    /// before the ledger or a note is looked at, because both can differ with
-    /// the records that a drain settles before it. Whether any other uncertain
-    /// change can be confirmed depends on those two, so its reason does as well.
+    /// confirm or settle, so it waits for no other record. `check_replay` gives
+    /// it `calendar_hold` before the ledger or a note is looked at, because both
+    /// can differ with the records that a drain settles before it. Only a
+    /// prepared insert has its note looked up first: a drain drops one that
+    /// never landed. Whether any other uncertain change can be confirmed depends
+    /// on those two, so its reason does as well.
     pub(crate) fn decided_alone(&self, sim: &Simulation) -> bool {
         sim.live()
             && self.calendar()
@@ -314,7 +315,16 @@ impl Record {
                 || self.check_identity(sim).is_err())
     }
 
-    /// What `google confirm` refuses by the record and the settings alone.
+    /// What `google confirm` refuses whatever its options and the notes.
+    fn check_target(&self, sim: &Simulation, ledger: &Ledger) -> Result<()> {
+        self.check_identity(sim)?;
+        if self.calendar() {
+            ledger.check_tracked(sim, &self.data)?;
+        }
+        Ok(())
+    }
+
+    /// The part of `check_target` that needs only the record and the settings.
     fn check_identity(&self, sim: &Simulation) -> Result<()> {
         let saved = self.data["googleTaskId"].as_str().unwrap();
         ensure!(
@@ -873,19 +883,21 @@ impl Record {
         if let Some(reason) = self.web_hold(sim) {
             bail!("{reason}");
         }
+        // Only the tests release a record, as older versions did.
+        if status != "synced" && !(retry && sim.sends()) && self.decided_alone(sim) {
+            let may_go = status == "prepared" && self.new_insert();
+            ensure!(
+                may_go && !ws.prepared_landed(self).is_ok_and(|landed| landed),
+                "{}",
+                self.calendar_hold(ws, sim)
+            );
+        }
         if status == "prepared" {
             ensure!(
                 !retry,
                 "prepared record {id} cannot be retried. Check the original note and outbox, then run google drain --dry-run, which shows its next step"
             );
             let conflicts = self.preparation_conflicts(sim);
-            ensure!(
-                conflicts.is_empty()
-                    || !self.decided_alone(sim)
-                    || !ws.prepared_landed(self).is_ok_and(|landed| landed),
-                "{}",
-                self.calendar_hold(ws, sim)
-            );
             ensure!(
                 conflicts.is_empty(),
                 "prepared record {id} has conflicting evidence ({}). {}",
@@ -907,13 +919,6 @@ impl Record {
         ensure!(
             status != "synced",
             "record {id} already synced. Inspect google status"
-        );
-        // `preflight` holds a preparation once it knows that its change landed.
-        // Only the tests release a record, as older versions did.
-        ensure!(
-            status == "prepared" || (retry && sim.sends()) || !self.decided_alone(sim),
-            "{}",
-            self.calendar_hold(ws, sim)
         );
         if let Some(result) = sim.receipt(r)? {
             ensure!(
@@ -2053,7 +2058,10 @@ impl Workspace {
                 "record {id} is not held with an unrecorded provider outcome, so it cannot be confirmed. {next}"
             );
         }
-        record.check_intent(expected_intent)?;
+        // A new intent does not help a record that nothing can confirm.
+        if record.check_target(&sim, &ledger).is_ok() {
+            record.check_intent(expected_intent)?;
+        }
         let result = self
             .check_confirmation(&sim, &record, Some(remote_id))
             .with_context(|| {
@@ -2099,7 +2107,8 @@ impl Workspace {
         let ledger = Ledger::load(&ws)?;
         let (r, id) = (&record.data, record.id());
         let saved = r["googleTaskId"].as_str().unwrap();
-        record.check_identity(sim)?;
+        // Before any advice to move the note: nothing settles this one yet.
+        record.check_target(sim, &ledger)?;
         if let Some(remote_id) = remote_id {
             ensure!(
                 if record.new_insert() {
@@ -2109,10 +2118,6 @@ impl Workspace {
                 },
                 "remote ID for {id} must be the ID of the item this record created, or exactly its saved googleTaskId"
             );
-        }
-        // Before any advice to move the note: nothing settles this one yet.
-        if record.calendar() {
-            ledger.check_tracked(sim, r)?;
         }
         // A receipt settles these without the checks a new call gets, so they
         // are made here. One already on disk may still follow a moved note.
@@ -2280,9 +2285,11 @@ impl Workspace {
             "google approve applies only to provider gws. The offline fixture needs no approval: run google drain --dry-run, which shows the next step"
         );
         record.check_unsettled(self, &sim, &ledger)?;
-        record.check_intent(expected_intent)?;
+        // A calendar change is refused below, whatever its intent and the options.
+        if !record.calendar() {
+            record.check_intent(expected_intent)?;
+        }
         let found = record.data.clone();
-        // A calendar change is refused below, whatever the options.
         if new_item && !record.calendar() {
             let saved = record.data["googleTaskId"].as_str().unwrap_or_default();
             ensure!(
@@ -2315,6 +2322,18 @@ impl Workspace {
                         "a note still carries the googleTaskId {saved:?} of record {id}: {path:?}. Nothing was changed. If that task is gone for good, take the ID out of that note, then run the same command again"
                     )));
                 }
+            }
+            // Without the ID, a preparation whose note is missing would look like
+            // an insert that never landed. The record on disk is not dropped.
+            let note = record.data["taskPath"].as_str().unwrap();
+            if record.data["status"] == "prepared" && self.task_note(note).is_err() {
+                let next = self.replay_of(&sim, &ledger, &records, at);
+                let why = next.err().map_or_else(
+                    || "its note changed while it was checked. Run the same command again".into(),
+                    |why| format!("{why:#}"),
+                );
+                let why = Claims::read(self).reason(self, &sim, &records[at], why);
+                bail!("record {id} was not approved, because {why}");
             }
             record.data["googleTaskId"] = json!("");
             let intent = crate::simulation::intent(&record.data);
@@ -2372,16 +2391,9 @@ impl Workspace {
             approval["noteList"] = list;
         }
         record.data[SEND_APPROVAL] = approval;
-        let (records, record) = (&*records, &records[at]);
-        let unsettled: Vec<_> = (records.iter())
-            .filter(|r| r.data["status"] != "synced")
-            .filter_map(|r| Unsettled::new(self, sim, r))
-            .collect();
-        let mut holds = Holds::inspect(self, sim, ledger, records);
-        holds.share_waits(&unsettled, self, sim, ledger, records);
-        let held = holds.reason(record);
-        let next = self.replay_or_wait(&unsettled, sim, ledger, record, held);
-        match next.map_err(anyhow::Error::msg)?? {
+        let next = self.replay_of(sim, ledger, records, at)?;
+        let record = &records[at];
+        match next {
             Replay::Apply { receipt: None, .. } => Ok(()),
             Replay::LinkedPatch(_) => bail!("only the offline fixture sends this record"),
             Replay::Discard => bail!(
@@ -2395,6 +2407,25 @@ impl Workspace {
                 )
             }
         }
+    }
+
+    /// What the next drain that names this record does with it.
+    fn replay_of(
+        &self,
+        sim: &Simulation,
+        ledger: &Ledger,
+        records: &[Record],
+        at: usize,
+    ) -> Result<Replay> {
+        let unsettled: Vec<_> = (records.iter())
+            .filter(|r| r.data["status"] != "synced")
+            .filter_map(|r| Unsettled::new(self, sim, r))
+            .collect();
+        let mut holds = Holds::inspect(self, sim, ledger, records);
+        holds.share_waits(&unsettled, self, sim, ledger, records);
+        let record = &records[at];
+        self.replay_or_wait(&unsettled, sim, ledger, record, holds.reason(record))
+            .map_err(anyhow::Error::msg)?
     }
 
     pub fn retry(&self, id: &str) -> Result<()> {

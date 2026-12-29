@@ -9861,13 +9861,15 @@ mod gws_recovery {
             let alone = shipped(root, &[VIEW, &["--", &name_of(root, &id)]].concat());
             assert_eq!(row(&whole, &id), row(&alone, &id), "{at}");
             let hold = row(&whole, &id)["reason"].as_str().unwrap().to_owned();
-            // A preparation is never retried or approved.
-            if get(root, &record_path(&id))["status"] != "prepared" {
-                for options in [&[][..], &["--not-applied"], &["--new-item"]] {
-                    not_approved(root, &id, options, &format!("Cause: {hold}"));
-                }
-                shipped_refused(root, &["google", "retry", "--", &id], &hold);
+            for options in [&[][..], &["--not-applied"], &["--new-item"]] {
+                not_approved(root, &id, options, &format!("Cause: {hold}"));
+                // Another intent would not help, so none is asked for.
+                let mut args = approve_args(root, &id, options);
+                args[3] = "0".repeat(64);
+                let args: Vec<_> = args.iter().map(String::as_str).collect();
+                shipped_refused(root, &args, &format!("Cause: {hold}"));
             }
+            shipped_refused(root, &["google", "retry", "--", &id], &hold);
             hold
         };
         for (status, attempts, error) in [
@@ -9948,7 +9950,65 @@ mod gws_recovery {
             let unknown = hold.contains("may or may not have been applied");
             assert_eq!(unknown, error != json!(GONE), "{at}: {hold}");
             assert!(hold.contains("Ending a record"), "{at}: {hold}");
+            let old = "0".repeat(64);
+            let item = format!("--remote-id={ODD}");
+            let confirm = ["google", "confirm", "--intent", &old, &item, "--", &id];
+            shipped_refused(root, &confirm, cause);
         }
+    }
+
+    // Only a prepared insert can be dropped, so only its note is looked for.
+    // Any other prepared change says the same without a readable path to it.
+    #[test]
+    fn a_prepared_change_that_no_drain_drops_reads_no_note() {
+        for op in ["calendar patch", "calendar delete", "calendar insert"] {
+            let stub = Stub::new();
+            let (tmp, id) = pending(op, &stub);
+            let root = tmp.path();
+            let mut record = get(root, &record_path(&id));
+            record["status"] = json!("prepared");
+            record["taskPath"] = json!("calendar/file/note.md");
+            save(root, &record_path(&id), &record);
+            put(root, "calendar/file", "no folder");
+            for attempts in [0, 1] {
+                record["attempts"] = json!(attempts);
+                save(root, &record_path(&id), &record);
+                let report = viewed_drain(root, &[&name_of(root, &id)]);
+                let hold = report["held"][&id].as_str().unwrap().to_owned();
+                if op == "calendar insert" {
+                    let why = ["Check parent directories", "conflicting evidence"][attempts];
+                    assert!(hold.contains(why), "{op}, {attempts}: {hold}");
+                } else {
+                    let why = format!("record {id} was not sent. {UNSENT}");
+                    assert_eq!(hold, why, "{op}, {attempts}");
+                    let plan = ok(root, PREVIEW);
+                    assert_eq!(plan["held"][&id], pointer(&id), "{op}: {plan}");
+                }
+                not_approved(root, &id, &[], &format!("Cause: {hold}"));
+            }
+        }
+    }
+
+    // Its note is missing, but the record still has the ID of its task, so no
+    // drain drops it, and the refusal says what the next dry run says.
+    #[test]
+    fn a_prepared_update_without_its_note_is_not_called_a_dropped_insert() {
+        let stub = Stub::new();
+        let (tmp, id) = pending("task patch", &stub);
+        let root = tmp.path();
+        let mut record = get(root, &record_path(&id));
+        record["status"] = json!("prepared");
+        save(root, &record_path(&id), &record);
+        fs::remove_file(root.join(ONE)).unwrap();
+        let report = viewed_drain(root, &[&name_of(root, &id)]);
+        let hold = report["held"][&id].as_str().unwrap();
+        for options in [&["--new-item"][..], &["--not-applied", "--new-item"]] {
+            not_approved(root, &id, options, hold);
+        }
+        // With the note back and without the ID, a new task takes its place.
+        put(root, ONE, "---\ntitle: Initial\nstatus: active\n---\n");
+        let name = approved(root, &id, &["--new-item"]);
+        sends_once(root, &id, &name);
     }
 
     // The note of a prepared insert never landed, so the record goes, whatever
@@ -10311,6 +10371,15 @@ mod gws_recovery {
                     // With and without the switch of these tests.
                     let report = viewed_drain(&root, &[&name_of(&root, &id)]);
                     let why = report["held"][&id].as_str().unwrap().to_owned();
+                    // No other intent makes up for the missing entry.
+                    if unknown && what == "no ledger entry" && op != "calendar insert" {
+                        let saved = get(&root, &record_path(&id));
+                        let old = "0".repeat(64);
+                        let item =
+                            format!("--remote-id={}", saved["googleTaskId"].as_str().unwrap());
+                        let confirm = ["google", "confirm", "--intent", &old, &item, "--", &id];
+                        shipped_refused(&root, &confirm, "no ledger entry on its calendar");
+                    }
                     // An unknown outcome names its recovery, which leads to both ends.
                     let recovery = unknown && why.contains("Recovering an uncertain live call");
                     assert!(recovery || why.contains(UNSENT), "{at}: {why}");
@@ -12054,8 +12123,9 @@ fn publish_reviewed(plan: &Value) -> Vec<&str> {
 #[cfg(unix)]
 const CHANGED: &str = "no longer the one you reviewed";
 
-// On the real client only the plan that was reviewed is queued, value for
-// value, and a refusal changes neither the outbox nor the ledger.
+// With --plan the offline fixture queues only the plan that was reviewed,
+// value for value, and a refusal changes neither the outbox nor the ledger.
+// The real client publishes none (`gws_publishes_no_plan`).
 #[cfg(unix)]
 #[test]
 fn a_publication_takes_only_the_reviewed_plan() {
@@ -12216,8 +12286,8 @@ fn gws_plans_no_insert_before_an_old_receipt_is_settled() {
     assert!(stub.calls().is_empty());
 }
 
-// A record that waits keeps the real client from publishing, whatever it is
-// for. The fixture still publishes beside it, and checks a plan it is given.
+// The real client publishes nothing, whatever waits in the outbox. The fixture
+// still publishes beside a record that waits, and checks a plan it is given.
 #[cfg(unix)]
 #[test]
 fn only_gws_refuses_every_publication() {
