@@ -273,15 +273,36 @@ impl Simulation {
     /// that names none is on the default. An event ID says nothing without its
     /// calendar, so compare both. This does not ask whether a drain could send
     /// there: `destination` does.
-    pub fn same_calendar(&self, note: Option<&str>, other: &str) -> bool {
-        let config = (self.settings.google.as_ref()).and_then(|g| g.calendar.as_ref());
-        let id = |name: &str| {
-            let known = config.and_then(|c| c.read_only.get(name).or(c.calendars.get(name)));
-            known.map_or(name, |c| c.id.as_str()).trim().to_owned()
+    ///
+    /// The ID of one calendar may also be the key of another. The default comes
+    /// first, as in `destination` and `matches_calendar`. Then a note names a
+    /// key, and a record the ID that atask saved in it.
+    pub fn same_calendar(&self, note: Option<&str>, record: &str) -> bool {
+        let Some(config) = (self.settings.google.as_ref()).and_then(|g| g.calendar.as_ref()) else {
+            return note.is_some_and(|note| note.trim() == record.trim());
         };
-        let default = || config.and_then(|c| c.default_calendar.as_deref());
-        note.or_else(default)
-            .is_some_and(|note| id(note) == id(other))
+        let key = config.default_calendar.as_deref();
+        let default = key.map(|key| {
+            (config.calendars.get(key))
+                .map_or(key, |c| c.id.as_str())
+                .trim()
+        });
+        let is_id = |name: &str| {
+            let mut all = config.read_only.values().chain(config.calendars.values());
+            all.any(|c| c.id.trim() == name.trim())
+        };
+        let id = |name: &str, saved: bool| {
+            if let Some(default) = default
+                && (key == Some(name) || default == name.trim())
+            {
+                return default.to_owned();
+            }
+            let named = (config.read_only.get(name)).or(config.calendars.get(name));
+            let named = named.filter(|_| !(saved && is_id(name)));
+            named.map_or(name, |c| c.id.as_str()).trim().to_owned()
+        };
+        note.or(default)
+            .is_some_and(|note| id(note, false) == id(record, true))
     }
 
     pub fn has_receipt(&self, id: &str) -> bool {

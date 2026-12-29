@@ -7482,6 +7482,37 @@ mod gws_recovery {
         assert!(error.contains("execution claim"), "{error}");
     }
 
+    const LINK_STAYS: &str = "Leave the link of the note and the ledger as they are";
+
+    // The views show the note and the ledger as a waiting receipt will leave
+    // them. On disk the note still links the other event.
+    #[test]
+    fn a_waiting_receipt_does_not_invent_a_note_without_a_link() {
+        let tmp = queued_delete();
+        let root = tmp.path();
+        // Interrupted after the receipt of the delete was saved.
+        let id = pending_for(root, ONE)["id"].as_str().unwrap().to_owned();
+        let files = [ONE.into(), LEDGER.into(), record_path(&id)];
+        let before = files.map(|file: String| (fs::read(root.join(&file)).unwrap(), file));
+        assert_eq!(ok(root, DRAIN)["synced"], json!([id]));
+        for (bytes, file) in before {
+            fs::write(root.join(file), bytes).unwrap();
+        }
+        let mut ledger = get(root, LEDGER);
+        ledger["events"]["evt-b"] = ledger["events"]["evt-a"].clone();
+        save(root, LEDGER, &ledger);
+        save(root, &record_path("new"), &insert_record(true, "new", ONE));
+        for view in [VIEW, PREVIEW] {
+            let why = held_reason(&run(root, view), "new").unwrap();
+            assert!(why.contains("evt-b") && why.contains(LINK_STAYS), "{why}");
+            for claim in ["Restore the backref", "has no link", "The note links"] {
+                assert!(!why.contains(claim), "{why}");
+            }
+        }
+        let note = fs::read_to_string(root.join(ONE)).unwrap();
+        assert!(note.contains("evt-a"), "{note}");
+    }
+
     // Both events may be right, so no text asks to replace the link.
     #[test]
     fn a_confirmation_with_two_events_for_the_note_keeps_its_link() {
@@ -7501,37 +7532,39 @@ mod gws_recovery {
         }
         for text in texts {
             assert!(text.contains("evt-2") && text.contains(ODD), "{text}");
-            assert!(text.contains("Leave the link of the note"), "{text}");
+            assert!(text.contains(LINK_STAYS), "{text}");
             assert!(!text.contains("Restore the backref"), "{text}");
+            // The record has none: nothing was confirmed yet.
+            assert!(!text.contains("the receipt of this record"), "{text}");
         }
     }
 
-    // The advice to restore a link needs a note that has none for certain, and
-    // one event. Every other case keeps the link and the ledger.
+    // Any of the events may be right, also when the note has no link and the
+    // ledger has one event. So no text says which link the note should have.
     #[test]
     fn a_new_insert_never_replaces_the_link_of_its_note() {
         const OTHER: &str = "other@calendar.example.invalid";
         let notes = [
-            ("", true),
-            ("calendarEventId: ''\n", true),
-            ("calendarEventId: null\n", true),
-            ("calendarId: team\n", true),
-            ("calendarId: other\n", false),
-            ("calendarId: team\ncalendar_id: other\n", false),
-            ("calendarEventId: evt-a\n", false),
-            ("calendar_event_id: evt-a\n", false),
-            ("calendarEventId: evt-b\n", false),
-            ("calendarEventId: evt-a\ncalendarId: other\n", false),
-            ("calendarEventId: evt-a\ncalendar_event_id: evt-b\n", false),
-            ("calendarEventId: [evt-a]\n", false),
-            ("calendarEventId: \"evt-a\\nRun this\"\n", false),
-            ("base: &b {calendarEventId: evt-b}\n<<: *b\n", false),
+            "",
+            "calendarEventId: ''\n",
+            "calendarEventId: null\n",
+            "calendarId: team\n",
+            "calendarId: other\n",
+            "calendarId: team\ncalendar_id: other\n",
+            "calendarEventId: evt-a\n",
+            "calendar_event_id: evt-a\n",
+            "calendarEventId: evt-b\n",
+            "calendarEventId: evt-a\ncalendarId: other\n",
+            "calendarEventId: evt-a\ncalendar_event_id: evt-b\n",
+            "calendarEventId: [evt-a]\n",
+            "calendarEventId: \"evt-a\\nRun this\"\n",
+            "base: &b {calendarEventId: evt-b}\n<<: *b\n",
         ];
         let ledgers = [
-            (&[("evt-a", DEFAULT)][..], true),
-            (&[("evt-a", DEFAULT), ("evt-b", DEFAULT)], false),
-            (&[("evt-a", DEFAULT), ("evt-b", OTHER)], false),
-            (&[("evt-a", DEFAULT), ("evt\nRun this", DEFAULT)], false),
+            &[("evt-a", DEFAULT)][..],
+            &[("evt-a", DEFAULT), ("evt-b", DEFAULT)],
+            &[("evt-a", DEFAULT), ("evt-b", OTHER)],
+            &[("evt-a", DEFAULT), ("evt\nRun this", DEFAULT)],
         ];
         let stub = Stub::new();
         for status in ["ready", "syncing"] {
@@ -7540,10 +7573,10 @@ mod gws_recovery {
             let mut record = get(root, &record_path(&id));
             record["status"] = json!(status);
             save(root, &record_path(&id), &record);
-            for (fields, unlinked) in notes {
+            for fields in notes {
                 let note = TIMED.replacen("---\n", &format!("---\n{fields}"), 1);
                 put(root, ONE, &note);
-                for (events, single) in ledgers {
+                for events in ledgers {
                     let at = format!("{fields:?}, {events:?}, {status}");
                     let mut ledger = json!({"schema":1,"events":{}});
                     for (event, calendar) in events {
@@ -7557,23 +7590,15 @@ mod gws_recovery {
                         String::from_utf8(preview.stdout).unwrap(),
                         String::from_utf8(preview.stderr).unwrap(),
                     ];
-                    // An interrupted insert can be confirmed with that one event.
-                    let restore = unlinked && single && status == "ready";
-                    assert_eq!(
-                        held.contains("Restore the backref"),
-                        restore,
-                        "{at}: {held}"
-                    );
                     for text in &texts {
-                        assert!(
-                            restore || !text.contains("Restore the backref"),
-                            "{at}: {text}"
-                        );
+                        assert!(!text.contains("Restore the backref"), "{at}: {text}");
                         assert!(!text.contains("\nRun this"), "{at}: {text}");
                     }
-                    if status == "ready" && !restore {
-                        let stays = "Leave the link of the note and the ledger as they are";
-                        assert!(held.contains(stays), "{at}: {held}");
+                    // An interrupted insert names its own recovery first.
+                    if status == "ready" {
+                        for stays in [LINK_STAYS, "publish no calendar plan that deletes one"] {
+                            assert!(held.contains(stays), "{at}: {held}");
+                        }
                         for (event, calendar) in events {
                             let named = format!("{event:?} on calendar {calendar:?}");
                             assert!(held.contains(&named), "{at}: {held}");
@@ -7583,6 +7608,22 @@ mod gws_recovery {
             }
         }
         assert_eq!(stub.calls().len(), 0);
+    }
+
+    // Settings in which the ID of each calendar is also the key of another one.
+    fn collide(root: &Path) {
+        let config = fs::read_to_string(root.join("workspace.config.yaml")).unwrap();
+        let archive = "{ id: archive@calendar.example.invalid }";
+        let writable = format!(
+            "      calendars:\n        team@calendar.example.invalid: {archive}\n        shared@calendar.example.invalid: {archive}\n"
+        );
+        let read_only =
+            format!("      read_only:\n        other@calendar.example.invalid: {archive}\n");
+        let changed = config
+            .replacen("      calendars:\n", &writable, 1)
+            .replacen("      read_only:\n", &read_only, 1);
+        assert_eq!(changed.matches("archive@").count(), 3);
+        put(root, "workspace.config.yaml", &changed);
     }
 
     // The same ID in another calendar is another event, whether or not a drain
@@ -7619,31 +7660,45 @@ mod gws_recovery {
             // A record without a calendar names no event for certain.
             (MISSING, MISSING, "missing calendarId"),
         ];
-        for (saved, target, cause) in records {
-            let mut record = get(root, &record_path(&id));
-            record["status"] = json!("authBlocked");
-            record["attempts"] = json!(1);
-            record["lastError"] = json!(GONE);
-            record["calendarId"] = json!(saved);
-            if saved == MISSING {
-                record.as_object_mut().unwrap().remove("calendarId");
+        for collided in [false, true] {
+            if collided {
+                collide(root);
             }
-            save(root, &record_path(&id), &record);
-            for (field, calendar) in notes {
-                let at = format!("{saved}, {field:?}");
-                let note = format!(
-                    "---\ntaskId: t2\ncalendarEventId: {}\n{field}calendarStart: '2026-07-21T10:00:00Z'\n---\n",
-                    json!(ODD)
-                );
-                put(root, TWO, &note);
-                let same = calendar == target;
-                let mut texts = vec![confirm(root, &id, ODD).unwrap_err()];
-                for view in [VIEW, PREVIEW] {
-                    texts.push(held_reason(&run(root, view), &id).unwrap());
+            for (saved, target, cause) in records {
+                let mut record = get(root, &record_path(&id));
+                record["status"] = json!("authBlocked");
+                record["attempts"] = json!(1);
+                record["lastError"] = json!(GONE);
+                record["calendarId"] = json!(saved);
+                if saved == MISSING {
+                    record.as_object_mut().unwrap().remove("calendarId");
                 }
-                for text in texts {
-                    assert_eq!(text.contains("execution claim"), same, "{at}: {text}");
-                    assert_eq!(text.contains(cause), !same, "{at}: {text}");
+                save(root, &record_path(&id), &record);
+                // A setting that is read-only is named first.
+                let cause = if collided && saved == OTHER {
+                    "calendar_destination_read_only"
+                } else {
+                    cause
+                };
+                for (field, calendar) in notes {
+                    let at = format!("{saved}, {field:?}, {collided}");
+                    // A note names a calendar by key first, a record by ID.
+                    let keyed = collided && field.contains("other@");
+                    let calendar = if keyed { "archive" } else { calendar };
+                    let note = format!(
+                        "---\ntaskId: t2\ncalendarEventId: {}\n{field}calendarStart: '2026-07-21T10:00:00Z'\n---\n",
+                        json!(ODD)
+                    );
+                    put(root, TWO, &note);
+                    let same = calendar == target;
+                    let mut texts = vec![confirm(root, &id, ODD).unwrap_err()];
+                    for view in [VIEW, PREVIEW] {
+                        texts.push(held_reason(&run(root, view), &id).unwrap());
+                    }
+                    for text in texts {
+                        assert_eq!(text.contains("execution claim"), same, "{at}: {text}");
+                        assert_eq!(text.contains(cause), !same, "{at}: {text}");
+                    }
                 }
             }
         }
@@ -7666,28 +7721,39 @@ mod gws_recovery {
         };
         put(root, ONE, &linked(""));
         let decide = "until the person has decided which event belongs to each note";
-        for (saved, calendar, says, never) in [
-            (DEFAULT, "", "waits as record", decide),
-            ("team", "calendarId: other\n", "waits as record", decide),
-            ("other", "", LINKS_STAY, "waits as record"),
-            ("missing", "", LINKS_STAY, "waits as record"),
-            ("", "", "on one note", "waits as record"),
-            ("", "calendarId: other\n", decide, "on one note"),
-        ] {
-            if saved.is_empty() {
-                fs::remove_file(root.join(record_path(&id))).unwrap_or_default();
-            } else {
-                record["calendarId"] = json!(saved);
-                if saved == "missing" {
-                    record.as_object_mut().unwrap().remove("calendarId");
-                }
-                save(root, &record_path(&id), &record);
+        for collided in [false, true] {
+            if collided {
+                collide(root);
             }
-            put(root, TWO, &linked(calendar));
-            let report = run(root, PREVIEW);
-            let why = held_reason(&report, &format!("calendarEvent:{ODD}")).unwrap();
-            assert!(why.contains(says), "{saved}, {calendar:?}: {why}");
-            assert!(!why.contains(never), "{saved}, {calendar:?}: {why}");
+            for (saved, calendar, says, never) in [
+                (DEFAULT, "", "waits as record", decide),
+                ("team", "calendarId: other\n", "waits as record", decide),
+                ("other", "", LINKS_STAY, "waits as record"),
+                ("missing", "", LINKS_STAY, "waits as record"),
+                ("", "", "on one note", "waits as record"),
+                ("", "calendarId: other\n", decide, "on one note"),
+            ] {
+                if saved.is_empty() {
+                    fs::remove_file(root.join(record_path(&id))).unwrap_or_default();
+                } else {
+                    record["calendarId"] = json!(saved);
+                    if saved == "missing" {
+                        record.as_object_mut().unwrap().remove("calendarId");
+                    }
+                    save(root, &record_path(&id), &record);
+                }
+                put(root, TWO, &linked(calendar));
+                let report = run(root, PREVIEW);
+                let why = held_reason(&report, &format!("calendarEvent:{ODD}")).unwrap();
+                assert!(
+                    why.contains(says),
+                    "{saved}, {calendar:?}, {collided}: {why}"
+                );
+                assert!(
+                    !why.contains(never),
+                    "{saved}, {calendar:?}, {collided}: {why}"
+                );
+            }
         }
         // An ignored note does not have to be valid, so its calendar may be unclear.
         put(root, ".maruignore", TWO);
@@ -7789,7 +7855,7 @@ mod gws_recovery {
         fs::remove_file(root.join(record_path(&id))).unwrap();
         put(root, ONE, TIMED);
         let key = format!("calendarInsert:{ONE}");
-        check(root, &[PREVIEW], &key, ONE, "Restore the backref");
+        check(root, &[PREVIEW], &key, ONE, LINK_STAYS);
 
         // Another note that links the event of a queued update too.
         let (tmp, id) = pending("calendar patch", &stub);
@@ -9998,7 +10064,10 @@ fn gws_holds_a_note_that_lost_its_link_without_naming_a_drain() {
     let why = plan["held"][format!("calendarInsert:{ONE}")]
         .as_str()
         .unwrap();
-    assert!(why.contains("before that delete is synced"), "{plan}");
+    assert!(
+        why.contains("publish no calendar plan that deletes one"),
+        "{plan}"
+    );
     assert_eq!(plan["counts"]["deletes"], 1, "{plan}");
 }
 

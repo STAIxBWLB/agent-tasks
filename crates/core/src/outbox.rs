@@ -1856,7 +1856,7 @@ impl Workspace {
             record.not_yet()
         );
         if record.calendar() {
-            ledger.authorize(self, sim, &record.data, None)?;
+            ledger.authorize(sim, &record.data, None)?;
         }
         let r = &mut record.data;
         // An imported interruption may have zero attempts. An explicit retry
@@ -2062,7 +2062,7 @@ impl Workspace {
         let data = &record.data;
         self.fixture_note(data["taskPath"].as_str().unwrap())?;
         if record.calendar() {
-            ledger.authorize(self, sim, data, receipt.as_deref())?;
+            ledger.authorize(sim, data, receipt.as_deref())?;
         }
         record.check_payload()?;
         if receipt.is_none() {
