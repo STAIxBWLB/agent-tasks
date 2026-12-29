@@ -7173,6 +7173,14 @@ mod gws_recovery {
                     save(root, LEDGER, &ledger);
                 },
             ),
+            (
+                "calendar patch",
+                "calendar named by its key",
+                false,
+                |_, r| {
+                    r["calendarId"] = json!("team");
+                },
+            ),
             ("calendar insert", "as it is", true, |_, _| {}),
             ("calendar insert", "note missing", false, |root, _| {
                 fs::remove_file(root.join(ONE)).unwrap();
@@ -7203,6 +7211,9 @@ mod gws_recovery {
             }),
             ("task patch", "list is no text", false, |_, r| {
                 r["googleTaskListId"] = json!(["L"]);
+            }),
+            ("task patch", "note names no list", true, |root, _| {
+                edit(root, "googleTaskListId: resolved\n", "");
             }),
             ("task patch", "linked to another task", false, |root, _| {
                 edit(root, "googleTaskId: ", "googleTaskId: other");
@@ -8326,6 +8337,39 @@ mod gws_recovery {
         assert_eq!(row.unwrap()["webHold"], report["held"][&id]);
     }
 
+    // Nothing sends or confirms a record whose event is on another calendar or
+    // whose calendar is named by a key, so no text asks for its note either.
+    #[test]
+    fn a_missing_note_hides_no_wrong_calendar() {
+        for by_key in [false, true] {
+            let stub = Stub::new();
+            let (tmp, id) = pending("calendar patch", &stub);
+            let root = tmp.path();
+            if by_key {
+                let mut record = get(root, &record_path(&id));
+                record["calendarId"] = json!("team");
+                save(root, &record_path(&id), &record);
+            } else {
+                let mut ledger = get(root, LEDGER);
+                ledger["events"][ODD]["calendarId"] = json!("elsewhere@example.invalid");
+                save(root, LEDGER, &ledger);
+            }
+            let why = ["calendar event is not ledger-owned", "which is a key in"];
+            let why = why[usize::from(by_key)];
+            stays(root, &id, why);
+            fs::remove_file(root.join(ONE)).unwrap();
+            stays(root, &id, why);
+            for report in [shipped(root, VIEW), shipped(root, PREVIEW)] {
+                let reason = held_reason(&report, &id).unwrap();
+                assert!(reason.contains(why), "{reason}");
+                assert!(reason.contains("Ending a record"), "{reason}");
+                assert!(!reason.contains("Put the note back"), "{reason}");
+            }
+            not_approved(root, &id, &[], why);
+            ends(root, &id, true);
+        }
+    }
+
     // The ID becomes a note's link and part of a call, so an invisible
     // character in it is never accepted.
     #[test]
@@ -8882,6 +8926,26 @@ mod gws_recovery {
         not_approved(root, &id, &["--not-applied", "--new-item"], "not approved");
         put(root, TWO, &elsewhere);
         put(root, ONE, "---\ntitle: Initial\nstatus: active\n---\n");
+        // Another note with the ID is named, so a claim on it comes first.
+        let other = "tasks/2026/2026-07/a-first.md";
+        let linked = elsewhere.replace("googleTaskListId: other", "googleTaskListId: resolved");
+        put(root, other, &linked);
+        not_approved(root, &id, &["--not-applied", "--new-item"], other);
+        put(
+            root,
+            other,
+            &linked.replacen("---\n", "---\ntaskId: t1\n", 1),
+        );
+        let claim = json!({"taskId":"t1","taskPath":other,"lifecycle":"active"});
+        save(root, CLAIM, &claim);
+        not_approved(
+            root,
+            &id,
+            &["--not-applied", "--new-item"],
+            "execution claim",
+        );
+        fs::remove_file(root.join(CLAIM)).unwrap();
+        fs::remove_file(root.join(other)).unwrap();
         let sent = approved(root, &id, &["--not-applied", "--new-item"]);
         assert_ne!(sent, name);
         sends_once(root, &id, &sent);
@@ -9133,6 +9197,14 @@ mod gws_recovery {
                 assert!(reason.contains(KEY), "{op}: {reason}");
                 assert_eq!(call_count(root), calls);
                 ends(root, &id, true);
+                // The next plan queues the change again, with the ID.
+                let next = shipped(root, PREVIEW);
+                shipped(root, &publish_reviewed(&next));
+                assert_eq!(
+                    pending_for(root, ONE)["calendarId"],
+                    DEFAULT,
+                    "{op}: {next}"
+                );
             }
         }
     }
@@ -9166,6 +9238,38 @@ mod gws_recovery {
             let again = held_reason(&shipped(root, VIEW), second).unwrap();
             let step = again.split_once(" unresolved. ").unwrap().1;
             assert!(reason.ends_with(step), "{op}: {reason}\n{again}");
+        }
+    }
+
+    // After a call with a known outcome the other insert still waits for a new
+    // view, but no longer for an approval that is used up.
+    #[test]
+    fn a_waiting_insert_does_not_call_a_used_approval_current() {
+        for op in ["calendar insert", "task insert"] {
+            for (mode, list) in [("ok", "synced"), ("rate", "failed")] {
+                let stub = Stub::new();
+                let (tmp, first) = pending(op, &stub);
+                let root = tmp.path();
+                let mut record = get(root, &record_path(&first));
+                record["status"] = json!("syncing");
+                record["attempts"] = json!(1);
+                record["lastError"] = json!("provider_outcome_unknown: test");
+                save(root, &record_path(&first), &record);
+                let name = approved(root, &first, &["--not-applied"]);
+                let second = "zz-second";
+                put(root, TWO, &fs::read_to_string(root.join(ONE)).unwrap());
+                let waiting = insert_record(op.starts_with("calendar"), second, TWO);
+                save(root, &record_path(second), &waiting);
+                stub.mode(mode);
+                let other = name_of(root, second);
+                let report = shipped(root, &[DRAIN, &["--", &name, &other]].concat());
+                assert_eq!(call_count(root), 1, "{op}: {report}");
+                assert_eq!(report[list], json!([first]), "{op}: {report}");
+                let reason = report["held"][second].as_str().unwrap();
+                assert!(!reason.contains("is approved"), "{op}: {reason}");
+                assert!(reason.contains("google drain --dry-run"), "{op}: {reason}");
+                stays(root, second, APPROVE);
+            }
         }
     }
 
@@ -9366,8 +9470,99 @@ mod gws_recovery {
         // The note is read again before the call.
         put(root, ONE, &named("elsewhere"));
         stays(root, &id, "names task list \"elsewhere\"");
+        put(root, ONE, plain);
+        stays(
+            root,
+            &id,
+            "names no task list and named task list \"resolved\" when",
+        );
         put(root, ONE, &named("resolved"));
         sends_once(root, &id, &name);
+    }
+
+    // The list of the note is part of what the person compared. The record says
+    // nothing about it, so the approval keeps it.
+    #[test]
+    fn a_list_changed_after_the_approval_stops_the_call() {
+        for op in ["task insert", "task patch"] {
+            let stub = Stub::new();
+            let (tmp, id) = pending(op, &stub);
+            let root = tmp.path();
+            let plain = "---\ntitle: Initial\nstatus: active\n---\n";
+            let note = fs::read_to_string(root.join(ONE)).unwrap();
+            let named = if op == "task insert" {
+                plain.replacen("---\n", "---\ngoogleTaskListId: resolved\n", 1)
+            } else {
+                note
+            };
+            put(root, ONE, &named);
+            approved(root, &id, &[]);
+            put(root, ONE, plain);
+            stays(root, &id, "names no task list and named task list");
+            // The person looks again, and approves the note as it is now.
+            let name = approved(root, &id, &[]);
+            put(root, ONE, &named);
+            stays(
+                root,
+                &id,
+                "names task list \"resolved\" and named no task list",
+            );
+            put(root, ONE, plain);
+            sends_once(root, &id, &name);
+        }
+    }
+
+    // What became of the update says nothing about the new task, so nothing can
+    // be confirmed before the insert was tried.
+    #[test]
+    fn a_new_item_has_nothing_to_confirm_before_its_call() {
+        for interrupted in [false, true] {
+            let stub = Stub::new();
+            let (tmp, id) = pending("task patch", &stub);
+            let root = tmp.path();
+            let file = record_path(&id);
+            let name = approved(root, &id, &[]);
+            stub.mode("server");
+            shipped(root, &[DRAIN, &["--", &name]].concat());
+            if interrupted {
+                let mut record = get(root, &file);
+                record["status"] = json!("syncing");
+                save(root, &file, &record);
+            }
+            put(root, ONE, "---\ntitle: Initial\nstatus: active\n---\n");
+            approved(root, &id, &["--not-applied", "--new-item"]);
+            let unconfirmed = || {
+                let intent = name_of(root, &id).split_once('=').unwrap().1.to_owned();
+                let args = ["google", "confirm", "--intent", &intent];
+                let args = [&args[..], &["--remote-id=unrelated", "--", &id]].concat();
+                shipped_refused(root, &args, "so it cannot be confirmed");
+                for view in [VIEW.to_vec(), [VIEW, &["--settle-only"]].concat()] {
+                    let view = shipped(root, &view).to_string();
+                    assert!(!view.contains("google confirm"), "{view}");
+                }
+            };
+            unconfirmed();
+            // Also when the approval is no longer current.
+            let mut record = get(root, &file);
+            record["sendApproval"]["approvedAt"] = json!("2026-01-01T00:00:00Z");
+            save(root, &file, &record);
+            unconfirmed();
+            stays(root, &id, APPROVE);
+            approved(root, &id, &[]);
+            record = get(root, &file);
+            record["sendApproval"]["approvedAt"] = json!("2026-01-01T00:00:00Z");
+            save(root, &file, &record);
+            unconfirmed();
+            // The call of the insert itself can be confirmed.
+            let name = approved(root, &id, &[]);
+            let report = shipped(root, &[DRAIN, &["--", &name]].concat());
+            assert!(stub.calls().last().unwrap().contains(" insert "));
+            let reason = report["held"][&id].as_str().unwrap();
+            assert!(reason.contains("google confirm"), "{reason}");
+            stub.mode("ok");
+            let name = approved(root, &id, &["--not-applied"]);
+            sends_once(root, &id, &name);
+        }
     }
 
     // The person decides on the call as it is now, so an approval also sends a

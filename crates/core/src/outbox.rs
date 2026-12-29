@@ -206,7 +206,7 @@ impl Record {
         // fences new inserts on malformed or future outcome markers, and on an
         // empty one: a failed call that printed nothing leaves that.
         let error = &self.data["lastError"];
-        if error.is_null() {
+        if error.is_null() || self.replaces_task() {
             return false;
         }
         match error.as_str() {
@@ -218,9 +218,20 @@ impl Record {
         }
     }
 
+    /// An update that a person turned into a new task. Its status and lastError
+    /// are those of the update, so they say nothing about the insert. The drain
+    /// removes the mark with the approval before the first call, so it also
+    /// counts when that approval is no longer current.
+    fn replaces_task(&self) -> bool {
+        self.new_insert() && self.data[SEND_APPROVAL]["newItem"] == true
+    }
+
     /// Whether the provider may have applied this change, going by the record
     /// alone. The text of a hold and `google confirm` share this one test.
     fn may_have_been_applied(&self, sim: &Simulation) -> bool {
+        if self.replaces_task() {
+            return false;
+        }
         let error = self.data["lastError"].as_str().unwrap_or_default();
         match self.data["status"].as_str().unwrap() {
             // A preparation was never sent, whatever its lastError claims.
@@ -267,7 +278,7 @@ impl Record {
             return false;
         }
         if self.new_insert() {
-            return r["status"] == "syncing"
+            return (r["status"] == "syncing" && !self.replaces_task())
                 || self.uncertain(sim)
                 || sim.has_receipt(self.id())
                 || (r["status"] == "prepared" && !self.preparation_conflicts(sim).is_empty());
@@ -286,9 +297,16 @@ impl Record {
         if self.data["op"] != "calendarUpsert" || ws.fixture_note(path).is_ok_and(|p| p.is_file()) {
             return None;
         }
+        // Such a record is never sent or confirmed, so its note does not matter.
+        let live = sim.live() && !sim.has_receipt(self.id());
+        if live && !ledger.unbound(&self.data) && ledger.check_tracked(sim, &self.data).is_err() {
+            let refusal = Ledger::check_target(sim, &self.data)
+                .and_then(|()| ledger.authorize(sim, &self.data, None));
+            return refusal.err().map(|error| format!("{error:#}"));
+        }
         // A drain cannot finish a record that waits for a person, and could
         // send others. A confirmation needs the note until it settles.
-        let next = if sim.live() && ledger.unbound(&self.data) && !sim.has_receipt(self.id()) {
+        let next = if live && ledger.unbound(&self.data) {
             format!(
                 "Its saved event ID has no ledger entry either. {}",
                 self.link_retry_guidance(sim)
@@ -494,7 +512,9 @@ impl Record {
             return checked;
         }
         let Err(why) = self.approval() else {
-            return checked;
+            let replay = checked?;
+            self.check_note_list(ws)?;
+            return Ok(replay);
         };
         let said = self.last_answer(ws, sim);
         match (checked, said) {
@@ -510,11 +530,43 @@ impl Record {
         }
     }
 
+    /// The task list that the note of a task upsert names, null for none.
+    fn note_list(&self, ws: &Workspace) -> Option<Value> {
+        if self.data["op"] != "upsert" {
+            return None;
+        }
+        let note = ws.task_note(self.data["taskPath"].as_str()?).ok()?;
+        Some(json!(text(&note, "googleTaskListId")))
+    }
+
+    /// The person compared the note as it was, and the record does not show
+    /// which list that named. Transitions compare the two before every call.
+    fn check_note_list(&self, ws: &Workspace) -> Result<()> {
+        let now = self.note_list(ws);
+        let then = self.data[SEND_APPROVAL].get("noteList");
+        let named = |list: Option<&Value>| match list.and_then(Value::as_str) {
+            Some(list) => format!("task list {list:?}"),
+            None => "no task list".to_owned(),
+        };
+        ensure!(
+            now.as_ref() == then,
+            "the note at {:?} names {} and named {} when record {} was approved, so nothing was sent. Compare the two lists and follow \"Sending one record\" in docs/live-run.md again from step 4. {GIVE_UP}",
+            self.data["taskPath"].as_str().unwrap(),
+            named(now.as_ref()),
+            named(then),
+            self.id()
+        );
+        Ok(())
+    }
+
     /// What an earlier call left to repair or to wait for, with the real
     /// client and when nothing was applied.
     fn last_answer(&self, ws: &Workspace, sim: &Simulation) -> Option<String> {
         let id = self.id();
         let status = self.data["status"].as_str().unwrap();
+        if self.replaces_task() {
+            return None;
+        }
         self.provider_refusal(ws, sim).or_else(|| {
             (!matches!(status, "ready" | "prepared") && !self.due()).then(|| {
                 format!("record {id} is {status} and has no receipt. Inspect it with google status")
@@ -1153,9 +1205,11 @@ pub(crate) struct Claims(Vec<Claim>);
 pub(crate) struct OnDisk {
     claims: OnceLock<Claims>,
     records: OnceLock<Vec<Record>>,
-    /// Every task ID that a readable note with valid links carries.
-    tasks: OnceLock<BTreeSet<String>>,
+    tasks: OnceLock<TaskNotes>,
 }
+
+/// Every note in scan order, or why it cannot be read as one of a task.
+type TaskNotes = Result<Vec<(String, Result<Document, String>)>, String>;
 
 /// A refusal that names a claim, so a text around it adds no step.
 #[derive(Debug)]
@@ -1321,6 +1375,17 @@ impl Holds {
         // The reason of the first one can change in a drain that sends it.
         if blocker.as_ref().is_none_or(|(id, _)| id == record.id()) {
             *blocker = Some((record.id().into(), waits_for(record.id(), &reason)));
+        }
+    }
+
+    // The others still wait in this run, but its approval is used up.
+    fn called(&mut self, id: &str) {
+        for blocker in [&mut self.calendar_insert, &mut self.task_insert] {
+            if let Some((_, why)) = blocker.as_mut().filter(|(first, _)| first == id) {
+                *why = format!(
+                    "insert {id} went first in this drain, whose report says what became of it. Run google drain --dry-run, which shows the next step"
+                );
+            }
         }
     }
 
@@ -1635,13 +1700,51 @@ impl Workspace {
 
     // Only a readable note with valid links proves an insert has settled.
     fn task_linked(&self, id: &str) -> bool {
-        let paths = || all_note_paths(self).unwrap_or_default().into_iter();
-        let linked = |path: String| text(&self.task_note(&path).ok()?, "googleTaskId");
+        let links = |doc: &Document| text(doc, "googleTaskId").as_deref() == Some(id);
         if self.nested {
-            let tasks = (self.on_disk.tasks).get_or_init(|| paths().filter_map(linked).collect());
-            return tasks.contains(id);
+            let notes = (self.on_disk.tasks).get_or_init(|| self.task_notes());
+            let mut docs = notes
+                .iter()
+                .flatten()
+                .filter_map(|(_, doc)| doc.as_ref().ok());
+            return docs.any(links);
         }
-        paths().any(|path| linked(path).as_deref() == Some(id))
+        let mut paths = all_note_paths(self).unwrap_or_default().into_iter();
+        paths.any(|path| self.task_note(&path).is_ok_and(|doc| links(&doc)))
+    }
+
+    fn task_notes(&self) -> TaskNotes {
+        let paths = all_note_paths(self).map_err(|error| format!("{error:#}"))?;
+        let read = |path: String| {
+            let doc = self.task_note(&path).map_err(|error| format!("{error:#}"));
+            (path, doc)
+        };
+        Ok(paths.into_iter().map(read).collect())
+    }
+
+    /// Every note as one of a task, read once for all approvals a view offers.
+    fn each_task_note(
+        &self,
+        mut check: impl FnMut(&str, Result<&Document>) -> Result<()>,
+    ) -> Result<()> {
+        if self.nested {
+            let notes = (self.on_disk.tasks).get_or_init(|| self.task_notes());
+            for (path, doc) in notes.as_ref().map_err(|error| anyhow::anyhow!("{error}"))? {
+                check(
+                    path,
+                    doc.as_ref().map_err(|error| anyhow::anyhow!("{error}")),
+                )?;
+            }
+            return Ok(());
+        }
+        for path in all_note_paths(self)? {
+            let doc = self.task_note(&path);
+            check(
+                &path,
+                doc.as_ref().map_err(|error| anyhow::anyhow!("{error:#}")),
+            )?;
+        }
+        Ok(())
     }
 
     fn check_other_task_links(
@@ -1652,16 +1755,16 @@ impl Workspace {
         current: Option<&str>,
         distinct: fn(Option<&str>, Option<&str>) -> bool,
     ) -> Result<()> {
-        for other in all_note_paths(self)? {
+        self.each_task_note(|other, doc| {
             if other == path {
-                continue;
+                return Ok(());
             }
-            let doc = self.task_note(&other)?;
-            if text(&doc, "googleTaskId").as_deref() != Some(id) {
-                continue;
+            let doc = doc?;
+            if text(doc, "googleTaskId").as_deref() != Some(id) {
+                return Ok(());
             }
             // Check the recorded list and any newer list the note will keep.
-            let other_list = text(&doc, "googleTaskListId");
+            let other_list = text(doc, "googleTaskListId");
             if !(distinct(recorded, other_list.as_deref())
                 && current.is_none_or(|list| distinct(Some(list), other_list.as_deref())))
             {
@@ -1669,8 +1772,8 @@ impl Workspace {
                     "task {id} is linked at {other:?}. Reconcile that link or restore the original note at {path:?} before replay"
                 );
             }
-        }
-        Ok(())
+            Ok(())
+        })
     }
 
     // With `bind`, the note edit that finishes a completed call. Writes nothing.
@@ -2057,11 +2160,12 @@ impl Workspace {
                     && task_list(text(&doc, "googleTaskListId").as_deref()) == list
                 {
                     return Err(refused(format!(
-                        "a note still carries the googleTaskId {saved:?} of record {id}. Nothing was changed. If that task is gone for good, take the ID out of the note, then run the same command again"
+                        "a note still carries the googleTaskId {saved:?} of record {id}: {path:?}. Nothing was changed. If that task is gone for good, take the ID out of that note, then run the same command again"
                     )));
                 }
             }
             record.data["googleTaskId"] = json!("");
+            record.data[SEND_APPROVAL] = json!({"newItem": true});
         }
         if let Err(why) = self.approvable(&sim, &ledger, &mut records, at, not_applied) {
             let why = Claims::read(self).reason(self, &sim, &records[at], format!("{why:#}"));
@@ -2100,12 +2204,19 @@ impl Workspace {
         not_applied: bool,
     ) -> Result<()> {
         let record = &mut records[at];
+        let new_item = record.replaces_task();
         let mut approval = json!({
             "intent": crate::simulation::intent(&record.data),
             "approvedAt": Utc::now().to_rfc3339(),
         });
         if not_applied {
             approval["notApplied"] = json!(true);
+        }
+        if new_item {
+            approval["newItem"] = json!(true);
+        }
+        if let Some(list) = record.note_list(self) {
+            approval["noteList"] = list;
         }
         record.data[SEND_APPROVAL] = approval;
         let (records, record) = (&*records, &records[at]);
@@ -2206,37 +2317,38 @@ impl Workspace {
         }
         let mut found = None;
         let mut skipped = None;
-        for path in all_note_paths(self)? {
+        self.each_task_note(|path, doc| {
             // Transitions require a positive match. A delete needs proof
             // of absence, so any unreadable note must hold that delete.
-            let doc = match self.task_note(&path) {
+            let doc = match doc {
                 Err(error) if !deleting => {
                     skipped.get_or_insert(error);
-                    continue;
+                    return Ok(());
                 }
                 result => result?,
             };
-            if text(&doc, "googleTaskId").as_deref() != data["googleTaskId"].as_str() {
-                continue;
+            if text(doc, "googleTaskId").as_deref() != data["googleTaskId"].as_str() {
+                return Ok(());
             }
             let recorded = data["googleTaskListId"].as_str();
             if deleting {
-                if !distinct_task_lists(recorded, text(&doc, "googleTaskListId").as_deref()) {
+                if !distinct_task_lists(recorded, text(doc, "googleTaskListId").as_deref()) {
                     bail!(
                         "task is still linked at {path:?}. Reconcile the task and list links before deleting"
                     );
                 }
-            } else if task_list(text(&doc, "googleTaskListId").as_deref()) == task_list(recorded) {
-                self.ensure_unclaimed(&doc)?;
+            } else if task_list(text(doc, "googleTaskListId").as_deref()) == task_list(recorded) {
+                self.ensure_unclaimed(doc)?;
                 ensure!(
                     found.is_none(),
                     "ambiguous task. Reconcile duplicate Google task links before replay"
                 );
-                found = Some(Status::explicit(&doc).context(
+                found = Some(Status::explicit(doc).context(
                     "missing or invalid transition status. Check the current task before replay",
                 )?);
             }
-        }
+            Ok(())
+        })?;
         if !deleting {
             if found.is_none()
                 && let Some(error) = skipped
@@ -2616,6 +2728,9 @@ impl Workspace {
                         sim.call(&record.data)
                     };
                     report.called.insert(id.clone());
+                    if sim.live() && !self.preview {
+                        holds.called(&id);
+                    }
                     let result = match called {
                         Ok(Called::Done(id)) => Some(id),
                         Ok(Called::Failed { status, error }) => {
