@@ -156,7 +156,16 @@ counts as an event of that note: atask can insert or bind another one there. The
 next plan lists the delete of the event.
 atask removes the mark when a note links the event again, and the entry when the
 delete is settled. The mark counts only on the default calendar: after
-`default_calendar` was changed, no plan deletes the event and the entry stays.
+`default_calendar` was changed, no plan of atask deletes the event and the entry
+stays.
+
+That holds for atask only. The calendar sync of the pinned revision
+(`calendar_sync_run` in `src-tauri/src/calendar_sync.rs`) deletes the event of
+every ledger entry that no timed note on its destination calendar claims, unless
+a change is queued for it. It uses the calendar of the entry and does not look at
+`releasedAt`. So it can delete an event on another calendar that a note links
+and that `atask calendar settle` kept. Read "Starting the desktop app and the
+syncs again" in [live-run.md](live-run.md) before that sync runs again.
 
 A desktop that adopts this ledger keeps the field when it rewrites an entry. The
 pinned revision does not know it. If the field is lost, the event counts as one

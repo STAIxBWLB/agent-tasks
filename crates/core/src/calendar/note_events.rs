@@ -9,12 +9,24 @@ struct Event {
     /// Where the event is, as `Simulation::calendar_id` gives it.
     calendar: String,
     linked: bool,
-    /// Other notes that link it. If this note does not, none of them is active,
-    /// so a plan would delete the event for all they say.
+    /// Other notes that link its ID, on any calendar. None of them owns it.
     linked_by: Vec<String>,
-    /// Whether the next plan shows its delete once the ledger releases it.
-    deletable: bool,
+    /// Why the event cannot stay with this note, if a plan would delete or hold it.
+    no_keep: Option<String>,
+    /// Why no plan can show its delete, even after the ledger has released it.
+    no_delete: Option<String>,
     on_default: bool,
+}
+
+impl Event {
+    /// The rest of a refusal of `--keep` or `--delete`.
+    fn left(&self) -> &str {
+        match (&self.no_keep, &self.no_delete) {
+            (None, _) => "kept or forgotten",
+            (_, None) => "deleted or forgotten",
+            _ => "forgotten",
+        }
+    }
 }
 
 /// One reading of a note and its events, for the view and for the statement.
@@ -27,6 +39,8 @@ struct NoteEvents {
     /// The fingerprint of all that a statement depends on.
     state: String,
     held: Vec<String>,
+    /// Whether the next plan could ask for a new event beside one that can stay.
+    must_keep: bool,
 }
 
 impl NoteEvents {
@@ -35,6 +49,7 @@ impl NoteEvents {
         let ledger = Ledger::load(ws)?;
         let (_, dest) = sim.destination(None)?;
         let file = ws.identity(note);
+        let ignore = Ignore::load(ws)?;
         let mut own = None;
         let mut links = Vec::new();
         for path in all_note_paths(ws)? {
@@ -43,7 +58,8 @@ impl NoteEvents {
                 own = Some((path, doc));
             } else if let Some(id) = backref(&doc) {
                 let active = check_inactive(&doc, &path, sim, &id, UNLINK).is_err();
-                links.push((id, calendar(&doc), path, active));
+                let ignored = ignore.matches(&path);
+                links.push((id, calendar(&doc), path, active, ignored));
             }
         }
         ensure!(
@@ -71,16 +87,14 @@ impl NoteEvents {
                 sim.same_calendar(Some(c), calendar) || sim.matches_calendar(c, calendar)
             })
         };
-        let others = |id: &str, on: &str| -> (Vec<String>, bool) {
-            let others =
-                (links.iter()).filter(|(event, c, ..)| event == id && same(c.as_deref(), on));
-            let active = others.clone().any(|(.., active)| *active);
-            (others.map(|(_, _, path, _)| path.clone()).collect(), active)
-        };
+        // A plan deletes the default events of a note that asks for none.
+        let inactive =
+            (doc.as_ref()).is_some_and(|doc| check_inactive(doc, &path, sim, "", UNLINK).is_ok());
 
         let mut events = Vec::new();
         let mut elsewhere = Vec::new();
         let mut held = Vec::new();
+        let mut linking = Vec::new();
         let unlisted = link.iter().filter(|id| !ledger.owns(id));
         let entries = ledger.0["events"].as_object().unwrap().iter();
         for (id, entry) in entries.chain(unlisted.map(|id| (id, &Value::Null))) {
@@ -90,23 +104,76 @@ impl NoteEvents {
                 continue;
             }
             let on = entry["calendarId"].as_str();
-            let (linked_by, active) = others(id, on.or(named.as_deref()).unwrap_or(dest));
-            if !linked && active {
-                elsewhere.push(json!({"eventId": id, "linkedBy": linked_by}));
+            let here = on.or(named.as_deref()).unwrap_or(dest);
+            let others: Vec<_> = links.iter().filter(|(event, ..)| event == id).collect();
+            let by = |on: &str| -> Vec<_> {
+                let on = others.iter().filter(|(_, c, ..)| same(c.as_deref(), on));
+                on.copied().collect()
+            };
+            let paths = |links: &[&(_, _, String, _, _)]| -> Vec<_> {
+                links.iter().map(|(_, _, path, ..)| path.clone()).collect()
+            };
+            let (at, linked_by) = (by(here), paths(&others));
+            // A plan moves no entry to an ignored note. Its link only holds the delete.
+            if !linked && at.iter().any(|(.., active, ignored)| *active && !ignored) {
+                elsewhere.push(json!({"eventId": id, "linkedBy": paths(&at)}));
                 continue;
             }
             // A plan holds an event that two notes link, whatever they are.
-            if linked && !linked_by.is_empty() {
+            if linked && !at.is_empty() {
                 held.push(format!(
-                    "event {id:?} is linked by {path:?} and {linked_by:?}, and nothing here decides which of them it belongs to. Leave the links and the ledger as they are"
+                    "event {id:?} is linked by {path:?} and {:?}, and nothing here decides which of them it belongs to. Leave the links and the ledger as they are",
+                    paths(&at)
                 ));
             }
             // The ledger has one entry for an ID, and a statement names only IDs.
-            if linked && on.is_some_and(|on| !same(named.as_deref(), on)) {
+            // The same name can stand for another calendar in a note than in the ledger.
+            if linked
+                && let (Some(name), Some(on)) = (named.as_deref(), on)
+                && !sim.same_calendar(Some(name), on)
+            {
                 held.push(format!(
-                    "the note at {path:?} links event {id:?} on calendar {named:?}, and the ledger has that ID on calendar {on:?}. These are two events, and nothing here can tell them apart, so the note stays as it is. Leave its fields and the ledger as they are"
+                    "the note at {path:?} links event {id:?} on calendar {:?}, and the ledger has that ID on calendar {:?}. These are two events, and nothing here can tell them apart, so the note stays as it is. Leave its fields and the ledger as they are",
+                    sim.calendar_id(name, false),
+                    sim.calendar_id(on, true)
                 ));
             }
+            let at_dest = on_destination(entry, dest);
+            let no_keep = if doc.is_none() {
+                Some(format!("there is no note at {path:?}"))
+            } else if !linked_by.is_empty() {
+                Some(format!(
+                    "it is also linked by {linked_by:?}, and a plan holds an event ID that two notes link"
+                ))
+            } else {
+                (at_dest && inactive).then(|| {
+                    format!(
+                        "the note at {path:?} is cancelled or has no time, so the next plan would delete it"
+                    )
+                })
+            };
+            let veto = at.iter().find(|(.., active, _)| *active);
+            let no_delete = if entry.is_null() {
+                Some("the ledger has no entry for it, so nothing shows that atask made it".into())
+            } else if !at_dest {
+                Some(format!(
+                    "the ledger has it on calendar {}, and only an event of the default calendar {dest:?} is deleted",
+                    entry["calendarId"]
+                ))
+            } else if let Some((_, _, other, ..)) = veto {
+                Some(format!(
+                    "the note at {other:?} links it. An ignore rule covers that note, but every plan holds the delete because of its link"
+                ))
+            } else {
+                // The entry of a note that is there gets the path of the note.
+                (doc.is_none() && rel_path.is_none_or(|p| require_parent(ws, p).is_err())).then(|| {
+                    format!(
+                        "the folder of {} is missing, so no plan can list its delete. Restore the folder, or create it empty if its notes were removed on purpose",
+                        entry["relPath"]
+                    )
+                })
+            };
+            linking.extend(paths(&at));
             events.push(Event {
                 id: id.clone(),
                 entry: entry.clone(),
@@ -116,11 +183,9 @@ impl NoteEvents {
                 },
                 linked,
                 linked_by,
-                // The entry of a note that is there gets the path of the note.
-                deletable: on_destination(entry, dest)
-                    && (doc.is_some() || rel_path.is_some_and(|p| require_parent(ws, p).is_ok())),
-                on_default: on_destination(entry, dest)
-                    || entry.is_null() && same(named.as_deref(), dest),
+                no_keep,
+                no_delete,
+                on_default: at_dest || entry.is_null() && same(named.as_deref(), dest),
             });
         }
         if events.is_empty() {
@@ -132,8 +197,7 @@ impl NoteEvents {
             held.push(claim.to_string());
         }
         // A plan shows the delete of an event at the note that links it.
-        let linking = events.iter().flat_map(|e| &e.linked_by);
-        files.extend(linking.map(|path| ws.identity(path)));
+        files.extend(linking.iter().map(|path| ws.identity(path)));
         let ids: Vec<_> = (events.iter())
             .map(|e| (e.id.as_str(), e.calendar.as_str()))
             .collect();
@@ -146,8 +210,8 @@ impl NoteEvents {
         let rows: Vec<_> = (events.iter())
             .map(|e| {
                 json!({
-                    "eventId": e.id, "linked": e.linked, "deletable": e.deletable,
-                    "linkedBy": e.linked_by, "entry": e.entry
+                    "eventId": e.id, "linked": e.linked, "keepable": e.no_keep.is_none(),
+                    "deletable": e.no_delete.is_none(), "linkedBy": e.linked_by, "entry": e.entry
                 })
             })
             .collect();
@@ -161,7 +225,11 @@ impl NoteEvents {
         let on = named.as_deref().map(|name| sim.calendar_id(name, false));
         let text = doc.as_ref().map(Document::raw);
         let state = crate::revision(&serde_json::to_vec(&(&shown, text, on, calendars))?);
+        let must_keep = doc.is_some()
+            && !inactive
+            && events.iter().any(|e| e.on_default && e.no_keep.is_none());
         Ok(Self {
+            must_keep,
             path,
             doc,
             ledger,
@@ -186,48 +254,30 @@ impl NoteEvents {
             named == events,
             "the statement names {named:?}, and it has to name each event of the note exactly once: {events:?}"
         );
-        if keep.is_some() {
-            ensure!(
-                self.doc.is_some(),
-                "there is no note at {:?}, so no event can stay with it",
-                self.path
-            );
-            let kept = self.events.iter().find(|e| Some(e.id.as_str()) == keep);
-            if let Some(e) = kept.filter(|e| !e.linked_by.is_empty()) {
+        ensure!(
+            keep.is_some() || !self.must_keep,
+            "the note at {:?} has an event on the default calendar that can stay, so one event has to stay. Name it with --keep",
+            self.path
+        );
+        for e in &self.events {
+            if keep == Some(e.id.as_str())
+                && let Some(why) = &e.no_keep
+            {
+                let (id, path) = (&e.id, &self.path);
                 bail!(
-                    "event {:?} is also linked by {:?}, so it cannot stay with {:?}: a plan holds an event that two notes link. It can only be forgotten here, or deleted if the view says that it is deletable",
-                    e.id,
-                    e.linked_by,
-                    self.path
+                    "event {id:?} cannot stay with {path:?}: {why}. As it is, it can only be {}",
+                    e.left()
                 );
             }
-        } else {
-            ensure!(
-                self.doc.is_none()
-                    || !(self.events.iter()).any(|e| e.on_default && e.linked_by.is_empty()),
-                "the note at {:?} has an event on the default calendar, so one event has to stay. Name it with --keep",
-                self.path
-            );
-        }
-        for e in self.events.iter().filter(|e| delete.contains(&e.id)) {
-            ensure!(
-                e.deletable,
-                "event {:?} cannot be deleted from here: {}",
-                e.id,
-                if e.entry.is_null() {
-                    "the ledger has no entry for it, so nothing shows that atask made it. It can only be kept or forgotten".into()
-                } else if e.entry["calendarId"] == self.shown["destination"] {
-                    format!(
-                        "the folder of {} is missing, so no plan can list its delete. Restore the folder, or create it empty if its notes were removed on purpose",
-                        e.entry["relPath"]
-                    )
-                } else {
-                    format!(
-                        "the ledger has it on calendar {}, and only an event of the default calendar {} is deleted. It can only be kept or forgotten",
-                        e.entry["calendarId"], self.shown["destination"]
-                    )
-                }
-            );
+            if delete.contains(&e.id)
+                && let Some(why) = &e.no_delete
+            {
+                let id = &e.id;
+                bail!(
+                    "event {id:?} cannot be deleted from here: {why}. As it is, it can only be {}",
+                    e.left()
+                );
+            }
         }
         Ok(())
     }
