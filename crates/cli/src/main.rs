@@ -1,7 +1,7 @@
 use anyhow::Result;
 use atask_core::{Change, Clock, Status, Workspace};
 use chrono::NaiveDate;
-use clap::{Args, CommandFactory, Parser, Subcommand};
+use clap::{Args, CommandFactory, Parser, Subcommand, error::ContextKind};
 use std::path::PathBuf;
 
 #[derive(Parser)]
@@ -100,13 +100,12 @@ enum CalendarCommand {
     /// Preview (--dry-run) or enqueue (--simulate) calendar operations.
     ///
     /// With provider: gws only the preview works yet (issue #59).
-    #[command(verbatim_doc_comment)]
+    // The usage that clap makes repeats the options that were given, also those
+    // that do not go together.
+    #[command(verbatim_doc_comment, override_usage = "atask calendar sync [OPTIONS]")]
     Sync {
-        #[arg(
-            long,
-            required_unless_present_any = ["simulate", "plan"],
-            conflicts_with = "simulate"
-        )]
+        // `run` refuses it together with --simulate or --plan.
+        #[arg(long, required_unless_present_any = ["simulate", "plan"])]
         dry_run: bool,
         /// Enqueue for google drain. Refused with provider: gws
         #[arg(long)]
@@ -205,7 +204,19 @@ enum GoogleCommand {
 // stderr (each cause joined with ": ") and exit 1. Usage errors stay with
 // clap, which exits 2. MCP reserves stdout for its JSON-RPC stream.
 fn main() -> std::process::ExitCode {
-    match run(Cli::parse()) {
+    let cli = Cli::try_parse().unwrap_or_else(|mut error| {
+        // clap offers the nearest option, also one that `calendar sync` refuses
+        // beside the others or with provider: gws. `calendar` offers them too.
+        if error
+            .get(ContextKind::Usage)
+            .is_some_and(|usage| usage.to_string().contains(" calendar "))
+        {
+            error.remove(ContextKind::SuggestedArg);
+            error.remove(ContextKind::Suggested);
+        }
+        error.exit()
+    });
+    match run(cli) {
         Ok(()) => std::process::ExitCode::SUCCESS,
         Err(error) => {
             eprintln!("atask: {error:#}");
@@ -215,22 +226,33 @@ fn main() -> std::process::ExitCode {
 }
 
 fn run(cli: Cli) -> Result<()> {
-    // The own message of clap would tell a reader of gws to use --simulate.
+    // The own messages of clap would lead a reader of gws to --simulate, or to a
+    // usage that is refused too.
     if let Command::Calendar {
         command:
             CalendarCommand::Sync {
-                simulate: false,
-                plan: Some(_),
+                dry_run,
+                simulate,
+                plan,
                 ..
             },
     } = &cli.command
     {
-        Cli::command()
-            .error(
-                clap::error::ErrorKind::ArgumentConflict,
-                "--plan goes only with --simulate, which publishes a plan with the offline fixture. With provider: gws nothing is published yet (issue #59). For a preview, use --dry-run without --plan",
-            )
-            .exit();
+        let refusal = if *dry_run && *simulate {
+            Some("--dry-run and --simulate do not go together")
+        } else if plan.is_some() && !simulate {
+            Some("--plan goes only with --simulate")
+        } else {
+            None
+        };
+        if let Some(refusal) = refusal {
+            Cli::command()
+                .error(
+                    clap::error::ErrorKind::ArgumentConflict,
+                    format!("{refusal}. --simulate publishes a plan with the offline fixture. With provider: gws nothing is published yet (issue #59). For a preview, use --dry-run without --simulate and --plan"),
+                )
+                .exit();
+        }
     }
     let workspace = match &cli.command {
         Command::Manifest { json } => {
