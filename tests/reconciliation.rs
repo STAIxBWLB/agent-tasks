@@ -12421,6 +12421,7 @@ fn a_live_drain_sends_the_plain_record_beside_a_ready_web_record() {
 fn calendar_sync_options_that_do_not_go_together_are_a_usage_error() {
     const PLAN: &str = "--plan goes only with --simulate.";
     const MODES: &str = "--dry-run and --simulate do not go together.";
+    const ROOT_USAGE: &str = "Usage: atask [OPTIONS] <COMMAND>\n";
     let tmp = fixture(&parse(INITIAL));
     let before = snapshot(tmp.path());
     for (options, why) in [
@@ -12444,11 +12445,26 @@ fn calendar_sync_options_that_do_not_go_together_are_a_usage_error() {
         ] {
             assert!(error.contains(part), "{args:?}: {error}");
         }
-        // The usage of clap keeps options that were given, refused ones too.
-        assert!(!error.contains("calendar sync"), "{args:?}: {error}");
+        assert!(error.contains(ROOT_USAGE), "{args:?}: {error}");
     }
-    let out = cli(tmp.path(), &["calendar", "sync"]).output().unwrap();
-    assert_eq!(out.status.code(), Some(2));
+    // Other errors in the same options come from clap and repeat none of them.
+    for (options, why) in [
+        (&[][..], "--dry-run"),
+        (&["--dry-run", "--simulate=false"], "'false'"),
+        (
+            &["--dry-run", "--simulate", "--plan", "x", "--wrong"],
+            "'--wrong'",
+        ),
+        (&["--plan", "x", "--wrong"], "'--wrong'"),
+    ] {
+        let args = [&["calendar", "sync"], options].concat();
+        let out = cli(tmp.path(), &args).output().unwrap();
+        let error = String::from_utf8(out.stderr).unwrap();
+        assert_eq!(out.status.code(), Some(2), "{args:?}: {error}");
+        for part in [why, "Usage: atask calendar sync [OPTIONS]\n"] {
+            assert!(error.contains(part), "{args:?}: {error}");
+        }
+    }
     assert_eq!(snapshot(tmp.path()), before);
 }
 

@@ -100,7 +100,9 @@ enum CalendarCommand {
     /// Preview (--dry-run) or enqueue (--simulate) calendar operations.
     ///
     /// With provider: gws only the preview works yet (issue #59).
-    #[command(verbatim_doc_comment)]
+    // The usage that clap makes repeats the options that were given, also those
+    // that do not go together.
+    #[command(verbatim_doc_comment, override_usage = "atask calendar sync [OPTIONS]")]
     Sync {
         // `run` refuses it together with --simulate or --plan.
         #[arg(long, required_unless_present_any = ["simulate", "plan"])]
