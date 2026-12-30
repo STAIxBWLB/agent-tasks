@@ -206,8 +206,8 @@ It is refused, and changes nothing, unless the call of the record may have been 
 
 - **Another record has a receipt that is not settled.** This is another calendar record, or a task record whose receipt atask cannot read or match. Settle that one first, by its own reason in the view, then run the same command again. If nothing settles it, this record stays held or is ended.
 - **The note is not at the `taskPath`** of a `calendarUpsert`, also if another note links the event now. If the note was moved and you are sure which one it is, put it back until the record shows `synced`, unless a desktop execution claim exists for it. If another note is at that path, or you cannot tell, end the record or keep it held. An insert is linked to whatever unlinked note is at its path.
-- **The note or the ledger names another event for the path**, on whatever calendar. Leave both as they are and end the record. No command settles a note with two events yet (issue #59).
-- **An active note still links the event of a delete.** The message names the note. Leave its link as it is and end the record or keep it held: the note may ask for an event again, and no command settles that yet (issue #59).
+- **The note or the ledger names another event for the path**, on whatever calendar. Leave both as they are and end the record. After that, "A note with two events" below says how the person settles which event belongs to the note, if it still has more than one.
+- **An active note still links the event of a delete.** The message names the note. Leave its link as it is and end the record or keep it held: the note may ask for an event again. If the ledger also has another event for the note, "A note with two events" below settles which one stays, once the record is ended.
 - **The event already has a ledger entry for another note.** The record did not create that event. Check the ID that you set as `REMOTE_ID`. If no other event fits, the insert left nothing that you can confirm: keep the record held or end it.
 - **The ledger has no entry for the event on its calendar, the record names its calendar by a key of `workspace.config.yaml`, or its event ID cannot be a Google ID**, such as a quoted one. The record cannot be confirmed. End it, and do not write the entry or the ID by hand.
 - **A `calendar_destination_...` reason.** `default_calendar` in `workspace.config.yaml` is missing or read-only, or it is another calendar than the one of the record. Correct the settings if they are wrong, then run the same command again. If they are right, end the record or keep it held, and do not change them only for this confirmation.
@@ -294,9 +294,43 @@ With `provider: gws` atask deletes no event yet (issue #59). No approval or opti
 
 - **What the plan shows**: `calendar sync --dry-run` lists an event that no note asks for any more as a `delete` in `actions`, and nothing carries it out. It is under `held` as `calendarDelete:EVENT_ID` instead if the plan cannot tell whether a note still uses the event. If the reason there names a note that `.maruignore` or `.anchorignore` leaves out of the plan and that still uses the event, or a note that cannot be read, look at that note before you decide anything about the event.
 - **A `calendarDelete` that is already queued** is held, and `google approve` refuses it. Leave one with a `webActionId` as it is. One that has a receipt settles as in "Choosing what a live drain settles". If its call may have been applied, or Google did not find the event, find out with "Recovering an uncertain live call" whether the event is gone. If it is, confirm the record there: that removes the ledger entry of the event without a call. Otherwise it is given up as in "Ending a record".
-- **The note, its `calendarEventId` link and `.maru/today/calendar-sync.json`** stay as they are because of such a delete until it is settled, whether the event should stay or go. No step here repairs them yet (issue #59): the note may link another event by now, and the plan does not say so. If the event has to go before that, the person deletes it by hand in Google, after the check under "Checking the Google account". atask does not notice that, so the plan goes on listing the delete.
+- **The note, its `calendarEventId` link and `.maru/today/calendar-sync.json`** stay as they are because of such a delete until it is settled, whether the event should stay or go. The note may link another event by now, and the plan does not say so: `calendar settle --dry-run` shows it ("A note with two events" below), and settles it once the record is ended. If the event has to go before that, the person deletes it by hand in Google, after the check under "Checking the Google account". atask does not notice that, so the plan goes on listing the delete.
 
 Such an entry, in `actions` or under `held`, can keep the desktop app and every scheduled sync stopped ("Starting the desktop app and the syncs again"). Weigh that before you cancel or remove the note of an event, or take its time or link out.
+
+### A note with two events
+
+A note is one event. It has two when the ledger (`.maru/today/calendar-sync.json`) has more than one entry for its path, or when it links another event than its entry. No plan inserts an event for such a note, `google confirm` refuses a change that would give it one more, and nothing chooses by itself: only the person knows which event belongs to the note. `calendar settle` records that decision. It changes the link of the note and the ledger, and makes no call.
+
+1. Follow step 1 of "Recovering an uncertain live call" above: the app quit, every scheduled sync paused, no process of a call left and the check under "Checking for unfinished web actions" passed. If it does not pass, change nothing here.
+2. Set `NOTE` to the path of the note in the workspace and look at its events:
+
+```sh
+atask --workspace "$WS" calendar settle --dry-run -- "$NOTE"
+```
+
+   - `events` has every event that the ledger or the link gives to this note, with its ledger `entry`. `entry` is null for an event that only the note names. A note that is gone still has the entries at its old path, with `exists` false.
+   - `elsewhere` has events with an entry at this path that another note links. They are not part of the decision, and the next plan gives their entry to that note.
+   - `held` stands there instead of `state` if something comes first: a queued change of the note or of one of its events, a receipt that is not settled, a second note that links the same event, or a desktop execution claim. Do what the reason says. If a queued record stays held, or the reason leaves nothing to do, the note stays as it is.
+3. Look each event up in Google Calendar, on the calendar of its `entry`, or on the one that the note names if `entry` is null. Do the check under "Checking the Google account" first. A missing event is not a reason to keep or drop anything by itself.
+4. Decide for every event under `events`. The command takes only a statement that names each of them exactly once:
+   - `--keep EVENT`: this event belongs to the note. The note links it afterwards and names its calendar. If the ledger has no entry for it, it gets none here.
+   - `--delete EVENT`: atask made this event for the note and nobody needs it. Its entry stays, marked with `releasedAt`, and the next plan lists its `delete`. The command takes it only if `deletable` is true, which needs an entry on the default calendar. With `provider: gws` nothing carries that delete out yet (issue #59), so the plan goes on listing it, and that can keep the app and the syncs stopped ("Starting the desktop app and the syncs again").
+   - `--forget EVENT`: the event stays in Google as it is, or is gone already, and atask no longer knows it. Its entry is removed, and nothing changes or deletes the event later. An event on another calendar than the default one can only be kept or forgotten.
+
+   One event has to stay as long as the note exists and one of its events is on the default calendar. Without `--keep` the note has no link afterwards. If it still has a time and is on the default calendar, a later plan asks for a new event for it.
+5. Set `STATE` to the `state` of step 2 and run the command with the decision, for example:
+
+```sh
+atask --workspace "$WS" calendar settle --state "$STATE" --keep="$KEEP" --delete="$OTHER" -- "$NOTE"
+```
+
+   It is refused, and changes nothing, if the note, its link or one of these entries is no longer as you saw it. Then begin again at step 2.
+6. Run `calendar sync --dry-run`. It lists a `delete` for each event that you gave up with `--delete`, and nothing for one that you forgot.
+
+The note is written before the ledger. If the run ends between the two, the note already has its new link and the ledger is unchanged. No plan inserts an event in that state, but one can list the delete of an event that you wanted to forget. Begin again at step 2 before anything else, and repeat the decision: it completes the ledger.
+
+`--delete` can be taken back until the delete is queued. `calendar settle` shows the event again as long as its entry is there, and keeping it removes the mark. A note that links the event also ends the mark with the next plan that is published.
 
 ### Records left by atask 0.2.0
 

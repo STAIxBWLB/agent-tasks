@@ -14319,6 +14319,34 @@ mod note_events {
         settle(root, &["--keep", "evt-a", "--delete", "evt-rival"]);
     }
 
+    // A task record does not depend on the event fields of its note.
+    #[test]
+    fn a_queued_task_of_the_note_is_not_affected() {
+        for (id, choice) in [
+            ("", ["--keep", "evt-rival", "--delete", "evt-a"]),
+            ("old", ["--keep", "evt-a", "--forget", "evt-rival"]),
+        ] {
+            let tmp = two(DEFAULT);
+            let root = tmp.path();
+            put(
+                root,
+                A,
+                &note(root).replacen("---\n", "---\ngoogleTaskListId: resolved\n", 1),
+            );
+            let mut record = task_upsert(id);
+            record["taskPath"] = json!(A);
+            save(root, &record_path("patch"), &record);
+            let args = [DRAIN, &["--dry-run"]].concat();
+            let drain = ok(root, &args);
+            let queued = fs::read(root.join(record_path("patch"))).unwrap();
+            settle(root, &choice);
+            assert_eq!(fs::read(root.join(record_path("patch"))).unwrap(), queued);
+            assert_eq!(ok(root, &args), drain);
+            viewed_drain(root, &[]);
+            assert_eq!(get(root, &record_path("patch"))["status"], "synced");
+        }
+    }
+
     // Only the desktop app may change a note that it works on.
     #[test]
     fn a_claimed_note_waits() {

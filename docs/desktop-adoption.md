@@ -146,6 +146,21 @@ the desktop's own README at the pinned revision (`README.md:339-370`,
 "Web actions are applied explicitly ..."). That text governs. This guide
 does not restate it.
 
+### Events that a person gave up
+
+After v0.2.0, `atask calendar settle` marks a ledger entry in
+`.maru/today/calendar-sync.json` with `releasedAt`, a time in RFC 3339, when the
+person gives that event of a note up. The entry keeps its `relPath`, and the
+mark says that the event no longer counts as an event of that note: atask can
+insert or bind another one there. The next plan lists the delete of the event.
+atask removes the mark when a note links the event again, and the entry when the
+delete is settled.
+
+A desktop that adopts this ledger keeps the field when it rewrites an entry. The
+pinned revision does not know it. If the field is lost, the event counts as one
+of the note again and a new insert for the note is held. That is the state
+before the decision: nothing is inserted twice, and the person settles it again.
+
 ### Draining with atask
 
 On the offline fixture `atask google drain` sends every row in
