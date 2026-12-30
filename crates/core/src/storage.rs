@@ -4,6 +4,7 @@ use std::{
     fs::{self, File},
     io::{ErrorKind, Write},
     path::{Component, Path, PathBuf},
+    sync::Arc,
 };
 use tempfile::NamedTempFile;
 
@@ -15,6 +16,11 @@ pub struct Workspace {
     projected: BTreeMap<PathBuf, String>,
     /// A preview runs the code that writes, and nothing it saves reaches disk.
     pub(crate) preview: bool,
+    /// The checks behind an offered approval run here. A reason they come across
+    /// offers none itself, or two records that wait for each other never end.
+    pub(crate) nested: bool,
+    /// Only the nested checks use and fill it, and one view shares it.
+    pub(crate) on_disk: Arc<crate::outbox::OnDisk>,
 }
 
 impl Workspace {
@@ -44,6 +50,8 @@ impl Workspace {
             })?,
             projected: BTreeMap::new(),
             preview: false,
+            nested: false,
+            on_disk: Arc::default(),
         };
         for name in dirs {
             ensure!(
@@ -60,6 +68,8 @@ impl Workspace {
             root: self.root.clone(),
             projected: BTreeMap::new(),
             preview,
+            nested: self.nested,
+            on_disk: Arc::default(),
         }
     }
 

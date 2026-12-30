@@ -79,7 +79,7 @@ fn calendar_previews_and_replay_match_the_cli() {
         "atask_calendar_sync",
         json!({"mode":"dry-run","plan":plan["fingerprint"]}),
     );
-    assert!(refusal.contains("pass it with simulate"), "{refusal}");
+    assert!(refusal.contains("Leave plan out"), "{refusal}");
     let queued = server.call(
         "atask_calendar_sync",
         json!({"mode":"simulate","plan":plan["fingerprint"]}),
@@ -164,4 +164,37 @@ fn uncertain_records_stay_held_and_mcp_cannot_run_a_configured_client() {
     assert!(refusal.contains("offline fixture"), "{refusal}");
     assert_eq!(fs::read_to_string(file).unwrap(), record);
     assert!(!root.join(".maru/today/gws-receipts.json").exists());
+}
+
+// With the real client atask changes no event yet (issue #59), and no MCP tool
+// gives an approval. The preview stays available.
+#[test]
+fn a_calendar_plan_is_not_published_with_the_real_client() {
+    let workspace = fixture();
+    let root = workspace.path();
+    let mut server = Server::new(root);
+    let stub = root.join("unused-client");
+    fs::write(&stub, "").unwrap();
+    let config = root.join("workspace.config.yaml");
+    let live = fs::read_to_string(&config).unwrap().replacen(
+        "gws_binary: fake-gws",
+        &format!("provider: gws\n  gws_binary: {}", stub.display()),
+        1,
+    );
+    fs::write(&config, live).unwrap();
+    let plan = server.call("atask_calendar_sync", json!({"mode":"dry-run"}));
+    assert_eq!(plan["counts"]["inserts"], 1, "{plan}");
+    assert_eq!(plan, cli(root, &["calendar", "sync", "--dry-run"]));
+    let refusal = server.refused(
+        "atask_calendar_sync",
+        json!({"mode":"dry-run","plan":plan["fingerprint"]}),
+    );
+    assert!(refusal.contains("Leave plan out"), "{refusal}");
+    assert!(!refusal.contains("simulate"), "{refusal}");
+    let reviewed = json!({"mode":"simulate","plan":plan["fingerprint"]});
+    for args in [json!({"mode":"simulate"}), reviewed] {
+        let refusal = server.refused("atask_calendar_sync", args);
+        assert!(refusal.contains("(issue #59)"), "{refusal}");
+    }
+    assert!(!root.join(OUTBOX).exists());
 }

@@ -37,17 +37,17 @@ pub(crate) enum Called {
     /// The provider confirmed the effect. Carries the remote ID.
     Done(String),
     /// Not settled. `status` and `error` are written to the record as is.
-    /// An explicit `google retry` may release the values `no_effect` lists.
+    /// An approval may release the values `no_effect` lists.
     /// A `provider_outcome_unknown:` error keeps the record held until a
     /// person reconciles it.
     Failed { status: &'static str, error: String },
 }
 
-macro_rules! not_yet {
+macro_rules! resend {
     ($cause:literal) => {
         concat!(
             $cause,
-            ". Then keep the record as it is: docs/live-run.md does not allow sending it again before issue #52"
+            ". Then follow \"Sending one record\" in docs/live-run.md to send it again"
         )
     };
 }
@@ -60,24 +60,24 @@ macro_rules! not_yet {
 /// - `RATE_LIMITED`, `API_DISABLED`, `SIGN_IN`, `NOT_STARTED`: the same, for a
 ///   cause whose remedy lies outside the record.
 ///
-/// `google retry ID` releases them, but docs/live-run.md bans that until
-/// issue #52, so none of them tells anyone to run it.
+/// `google approve` allows another call for them. `google retry` is refused
+/// with gws, so none of them tells anyone to run it.
 ///
 /// Deliberately unrecognized, so the record stays held for a person:
 /// `provider_outcome_unknown:`, `NOT_FOUND` and `PERMISSION_DENIED`.
-pub(crate) const BAD_REQUEST: &str = not_yet!(
+pub(crate) const BAD_REQUEST: &str = resend!(
     "provider rejected the request as invalid. Nothing was applied. Inspect the queued payload in the record file"
 );
 pub(crate) const RATE_LIMITED: &str =
-    not_yet!("provider rate limited. Nothing was applied. Wait for the limit to reset");
-const API_DISABLED: &str = not_yet!(
+    resend!("provider rate limited. Nothing was applied. Wait for the limit to reset");
+const API_DISABLED: &str = resend!(
     "provider API disabled. Nothing was applied. Enable the Google Calendar or Tasks API for the gws project and wait a few minutes"
 );
-const SIGN_IN: &str = not_yet!(
+const SIGN_IN: &str = resend!(
     "provider login expired. Nothing was applied. Sign in to gws again with the same account"
 );
 const NOT_STARTED: &str =
-    not_yet!("gws could not be started. Nothing was applied. Check task_management.gws_binary");
+    resend!("gws could not be started. Nothing was applied. Check task_management.gws_binary");
 
 /// The same five values as builds between 0.2.0 and issue #46 saved them. They
 /// tell the reader to retry, so nothing writes them any more, but a record that
@@ -90,10 +90,19 @@ const EARLIER_NO_EFFECT: [&str; 5] = [
     "gws could not be started. Nothing was applied. Check task_management.gws_binary. Next, check that the original note of an insert or update is still at the record's taskPath (put it back if it moved; if another note is there, do not retry), then run google retry with this id",
 ];
 
+/// The same five values as 0.3.0 saved them. No text could lead to a call then.
+const HELD_NO_EFFECT: [&str; 5] = [
+    "provider rejected the request as invalid. Nothing was applied. Inspect the queued payload in the record file. Then keep the record as it is: docs/live-run.md does not allow sending it again before issue #52",
+    "provider rate limited. Nothing was applied. Wait for the limit to reset. Then keep the record as it is: docs/live-run.md does not allow sending it again before issue #52",
+    "provider API disabled. Nothing was applied. Enable the Google Calendar or Tasks API for the gws project and wait a few minutes. Then keep the record as it is: docs/live-run.md does not allow sending it again before issue #52",
+    "provider login expired. Nothing was applied. Sign in to gws again with the same account. Then keep the record as it is: docs/live-run.md does not allow sending it again before issue #52",
+    "gws could not be started. Nothing was applied. Check task_management.gws_binary. Then keep the record as it is: docs/live-run.md does not allow sending it again before issue #52",
+];
+
 /// The present wording of a lastError value, so that no reader is told to retry
 /// by an earlier one. The record keeps what was saved.
 pub(crate) fn present_wording(error: &str) -> &str {
-    // In the order of EARLIER_NO_EFFECT.
+    // In the order of the two lists above.
     const PRESENT: [&str; 5] = [
         BAD_REQUEST,
         RATE_LIMITED,
@@ -104,8 +113,18 @@ pub(crate) fn present_wording(error: &str) -> &str {
     if error == EARLIER_PERMISSION_DENIED {
         return PERMISSION_DENIED;
     }
-    let earlier = EARLIER_NO_EFFECT.iter().position(|e| *e == error);
-    earlier.map_or(error, |i| PRESENT[i])
+    let saved = [EARLIER_NO_EFFECT, HELD_NO_EFFECT];
+    let at = saved
+        .iter()
+        .find_map(|list| list.iter().position(|e| *e == error));
+    at.map_or(error, |i| PRESENT[i])
+}
+
+/// What is known of a call that failed with this value, without its steps, or
+/// None if the client never started. Each value is written here and starts with
+/// that sentence. No text of the client is in it.
+pub(crate) fn outcome(error: &str) -> Option<&str> {
+    (error != NOT_STARTED).then(|| error.split_once(". ").map_or(error, |(known, _)| known))
 }
 
 /// Whether a lastError value is a recognized no-effect failure.
@@ -114,6 +133,7 @@ pub(crate) fn no_effect(error: &str) -> bool {
         error,
         BAD_REQUEST | RATE_LIMITED | API_DISABLED | SIGN_IN | NOT_STARTED
     ) || EARLIER_NO_EFFECT.contains(&error)
+        || HELD_NO_EFFECT.contains(&error)
 }
 
 /// Whether a lastError value is a structured refusal for missing permission.
@@ -210,7 +230,7 @@ impl Gws {
             &serde_json::to_vec_pretty(&json!({"schema":SCHEMA,"receipts":self.receipts}))?,
             !self.file.exists(),
         )
-        .context("cannot persist the gws receipt. The call may have taken effect: reconcile before replay")
+        .context("cannot persist the gws receipt, so the call may have taken effect without one. Reconcile before replay")
     }
 
     /// Run one call. A confirmed effect is recorded in memory together with
@@ -1009,6 +1029,69 @@ pub(crate) fn args(r: &Value) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // Nothing else covers these arguments while no calendar change is sent with
+    // the real client (issue #59).
+    #[test]
+    fn a_calendar_change_names_its_calendar_and_event() {
+        let times = json!({"summary":"A","startIso":"2026-07-21T10:00:00+09:00",
+            "endIso":"2026-07-21T11:00:00+09:00","timeZone":"Asia/Seoul"});
+        for (op, id, method, params) in [
+            ("calendarUpsert", "", "insert", json!({"calendarId":"cal"})),
+            (
+                "calendarUpsert",
+                "evt",
+                "patch",
+                json!({"calendarId":"cal","eventId":"evt"}),
+            ),
+            (
+                "calendarDelete",
+                "evt",
+                "delete",
+                json!({"calendarId":"cal","eventId":"evt"}),
+            ),
+        ] {
+            let a = args(&json!({"op":op,"googleTaskId":id,"calendarId":"cal","calendar":times}));
+            assert_eq!(a[..4], ["calendar", "events", method, "--params"]);
+            assert_eq!(serde_json::from_str::<Value>(&a[4]).unwrap(), params);
+            let body = a.iter().position(|a| a == "--json").map(|i| &a[i + 1]);
+            assert_eq!(body.is_some(), method != "delete", "{a:?}");
+            if let Some(body) = body {
+                let body: Value = serde_json::from_str(body).unwrap();
+                assert_eq!(body["summary"], "A");
+                assert_eq!(body["start"]["dateTime"], times["startIso"]);
+                assert_eq!(body["end"]["dateTime"], times["endIso"]);
+            }
+        }
+    }
+
+    // A report shows this part alone, so it must not ask for anything.
+    #[test]
+    fn the_outcome_of_a_failed_call_has_no_step() {
+        let Called::Failed { error, .. } = unknown(format!("gws did not finish, so {STRAY}"))
+        else {
+            panic!()
+        };
+        for error in [
+            error.as_str(),
+            BAD_REQUEST,
+            RATE_LIMITED,
+            API_DISABLED,
+            SIGN_IN,
+            NOT_FOUND,
+            PERMISSION_DENIED,
+            CALENDAR_SCOPE_DENIED,
+            TASKS_PERMISSION_DENIED,
+        ] {
+            let known = outcome(error).unwrap();
+            for step in [
+                "Check", "Ask", "Sign", "Inspect", "Wait", "Enable", "docs/", "google ",
+            ] {
+                assert!(!known.contains(step), "{known}");
+            }
+        }
+        assert_eq!(outcome(NOT_STARTED), None);
+    }
 
     // An exit seen only after the deadline cannot be told from a late one.
     #[test]

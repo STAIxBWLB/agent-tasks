@@ -1,7 +1,7 @@
 use anyhow::Result;
 use atask_core::{Change, Clock, Status, Workspace};
 use chrono::NaiveDate;
-use clap::{Args, Parser, Subcommand};
+use clap::{Args, CommandFactory, Parser, Subcommand};
 use std::path::PathBuf;
 
 #[derive(Parser)]
@@ -45,8 +45,8 @@ enum Command {
     /// Inspect or replay the Google outbox.
     ///
     /// With the default offline fixture this never connects to Google. With
-    /// `provider: gws` in workspace.config.yaml, drain sends only a record that
-    /// has a current approval, and --settle-only sends nothing.
+    /// `provider: gws` in workspace.config.yaml, drain sends only a task
+    /// change with a current approval, and --settle-only sends nothing.
     #[command(verbatim_doc_comment)]
     Google {
         #[command(subcommand)]
@@ -99,8 +99,7 @@ enum Command {
 enum CalendarCommand {
     /// Preview (--dry-run) or enqueue (--simulate) calendar operations.
     ///
-    /// With provider: gws, --simulate needs --plan. Its records can then be
-    /// sent for one hour. docs/live-run.md has the steps.
+    /// With provider: gws only the preview works yet (issue #59).
     #[command(verbatim_doc_comment)]
     Sync {
         #[arg(
@@ -109,16 +108,11 @@ enum CalendarCommand {
             conflicts_with = "simulate"
         )]
         dry_run: bool,
-        /// Enqueue for google drain. With provider: gws only with --plan
+        /// Enqueue for google drain. Refused with provider: gws
         #[arg(long)]
         simulate: bool,
-        /// Publish only if the plan still has this --dry-run fingerprint
-        #[arg(
-            long,
-            value_name = "FINGERPRINT",
-            requires = "simulate",
-            conflicts_with = "dry_run"
-        )]
+        /// With --simulate: publish only if the plan still has this fingerprint
+        #[arg(long, value_name = "FINGERPRINT")]
         plan: Option<String>,
         #[arg(long)]
         destination: Option<String>,
@@ -135,7 +129,7 @@ enum CalendarCommand {
 enum GoogleCommand {
     /// List outbox records and their states.
     Status,
-    /// Settle receipts, then send due records (gws: only approved ones).
+    /// Settle receipts, send due records (gws: approved ones, due or not).
     Drain {
         /// Drain only these names from --dry-run (gws needs them).
         #[arg(value_name = "ID=INTENT")]
@@ -149,7 +143,7 @@ enum GoogleCommand {
     },
     /// Release one record for the next drain (refused with gws).
     Retry { id: String },
-    /// Record that a gws change was applied, or its item already deleted.
+    /// Record that a gws task change was applied or its task is gone.
     ///
     /// For what you found at the provider after an unknown outcome, or after a
     /// delete that did not find its item.
@@ -167,6 +161,24 @@ enum GoogleCommand {
         #[arg(long, value_name = "ITEM", num_args = 0..=1, default_missing_value = "")]
         remote_id: String,
     },
+    /// Allow one gws call for a task change, as a person's decision.
+    ///
+    /// Makes no call itself: a drain that names the record within an hour does.
+    /// That drain does not wait for the time of an automatic retry.
+    /// "Sending one record" in docs/live-run.md says what to check first.
+    #[command(verbatim_doc_comment)]
+    Approve {
+        id: String,
+        /// The record's intent exactly as google status shows it.
+        #[arg(long, value_name = "HASH")]
+        intent: String,
+        /// States that you checked: an earlier call left nothing at the provider
+        #[arg(long)]
+        not_applied: bool,
+        /// Create a new task, because the saved one is gone for good
+        #[arg(long)]
+        new_item: bool,
+    },
     /// Give up a change that is neither sent nor confirmed.
     ///
     /// Moves its record out of the outbox to .maru/today/outbox-ended/, without
@@ -183,7 +195,7 @@ enum GoogleCommand {
         ///
         /// Or it is a delete whose calendar or list can no longer be reached.
         ///
-        /// Never for the delete of a gone event that the ledger still names.
+        /// For the delete of a gone item only if it cannot be confirmed.
         #[arg(long)]
         not_applied: bool,
     },
@@ -203,6 +215,23 @@ fn main() -> std::process::ExitCode {
 }
 
 fn run(cli: Cli) -> Result<()> {
+    // The own message of clap would tell a reader of gws to use --simulate.
+    if let Command::Calendar {
+        command:
+            CalendarCommand::Sync {
+                simulate: false,
+                plan: Some(_),
+                ..
+            },
+    } = &cli.command
+    {
+        Cli::command()
+            .error(
+                clap::error::ErrorKind::ArgumentConflict,
+                "--plan goes only with --simulate, which publishes a plan with the offline fixture. With provider: gws nothing is published yet (issue #59). For a preview, use --dry-run without --plan",
+            )
+            .exit();
+    }
     let workspace = match &cli.command {
         Command::Manifest { json } => {
             debug_assert!(*json);
@@ -265,6 +294,15 @@ fn run(cli: Cli) -> Result<()> {
                 } => {
                     workspace.confirm_applied(&id, &intent, &remote_id)?;
                     serde_json::json!({"confirmed":id,"remoteId":remote_id})
+                }
+                GoogleCommand::Approve {
+                    id,
+                    intent,
+                    not_applied,
+                    new_item,
+                } => {
+                    let name = workspace.approve(&id, &intent, not_applied, new_item)?;
+                    serde_json::json!({"approved":id,"name":name})
                 }
                 GoogleCommand::End {
                     id,
