@@ -1453,8 +1453,10 @@ impl Claims {
         }
         // A confirmation that is accepted changes no claimed note, so its steps
         // stay as they are: a task that was completed or deleted, or an event
-        // that no claimed note links any more.
+        // that no claimed note links any more. A calendar record with a receipt
+        // is never confirmed, and asking would come back here for the next one.
         let confirmable = (record.awaits_confirmation(sim) || record.nothing_to_delete())
+            && !(record.calendar() && sim.has_receipt(record.id()))
             && ws.confirmable(sim, record, None).is_ok();
         // One scan found the links of every claimed note, so no record scans.
         let note = record.data["taskPath"].as_str().map(|p| ws.identity(p));

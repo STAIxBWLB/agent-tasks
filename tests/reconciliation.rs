@@ -7581,6 +7581,15 @@ mod gws_recovery {
                 put(root, ONE, &linked(TIMED, &format!("'{QUOTED}'")));
             }
             unconfirmed(root, &id, QUOTED, "the record holds \"\\\"evt-odd");
+            if op == "calendar delete" {
+                record["googleTaskId"] = json!("");
+                for error in [MARKERS[0], GONE] {
+                    record["status"] = json!("authBlocked");
+                    record["lastError"] = json!(error);
+                    save(root, &record_path(&id), &record);
+                    unconfirmed(root, &id, "", UNTRACKED);
+                }
+            }
         }
     }
 
@@ -7620,6 +7629,48 @@ mod gws_recovery {
                 ends(&after, &id, true);
             }
         }
+    }
+
+    // The reason of each waiting delete is looked up beside the other one, also
+    // while a claim can replace it.
+    #[test]
+    fn two_waiting_deletes_and_a_claim_refuse_a_confirmation() {
+        let stub = Stub::new();
+        let (tmp, id) = pending("calendar patch", &stub);
+        let root = tmp.path();
+        let mut record = get(root, &record_path(&id));
+        record["status"] = json!("syncing");
+        record["attempts"] = json!(1);
+        save(root, &record_path(&id), &record);
+        put(
+            root,
+            TWO,
+            "---\ntitle: T\nstatus: active\ntaskId: t2\n---\n",
+        );
+        let claim = json!({"taskId":"t2","taskPath":TWO,"lifecycle":"active"});
+        save(root, ".maru/task-execution/t2.json", &claim);
+        for (other, event) in [("0", "evt-0"), ("1", "evt-1")] {
+            let mut delete = insert_record(true, other, "tasks/active/gone.md");
+            delete["op"] = json!("calendarDelete");
+            delete["googleTaskId"] = json!(event);
+            delete["status"] = json!("authBlocked");
+            delete["attempts"] = json!(1);
+            delete["lastError"] = json!(GONE);
+            save(root, &record_path(other), &delete);
+        }
+        for (other, event) in [("0", "evt-0"), ("1", "evt-1")] {
+            leave_receipt(root, other, event);
+        }
+        unconfirmed(root, &id, ODD, "record 0 has a receipt");
+        for (other, event) in [("0", "evt-0"), ("1", "evt-1")] {
+            assert!(confirm(root, other, event).is_err());
+        }
+        viewed(
+            root,
+            SETTLE_ONLY,
+            &[&name_of(root, "0"), &name_of(root, "1")],
+        );
+        settles(root, &id, ODD).unwrap();
     }
 
     // Of a task the command is offered only where it takes the record. The hold of

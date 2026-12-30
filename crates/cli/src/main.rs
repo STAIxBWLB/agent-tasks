@@ -142,7 +142,7 @@ enum GoogleCommand {
     },
     /// Release one record for the next drain (refused with gws).
     Retry { id: String },
-    /// Record that a gws task change was applied or its task is gone.
+    /// Record that a gws change was applied or its task or event is gone.
     ///
     /// For what you found at the provider after an unknown outcome, or after a
     /// delete that did not find its item.

@@ -159,17 +159,19 @@ impl Ledger {
             r["calendarId"]
         );
         let id = r["googleTaskId"].as_str().unwrap();
+        // Only an insert has no event yet.
+        let insert = id.is_empty() && r["op"] == "calendarUpsert";
         ensure!(
-            id.is_empty() || self.0["events"][id]["calendarId"] == dest,
+            insert || self.0["events"][id]["calendarId"] == dest,
             "the ledger has no entry for its event {id:?} on its calendar, so nothing shows that atask made this event"
         );
         ensure!(
-            id.is_empty() || crate::outbox::plausible(id),
+            insert || crate::outbox::plausible(id),
             "the record holds {id:?} as its event, which cannot be a Google ID, so nothing shows which event its call changed"
         );
         // A receipt follows an event to the note that links it now. An insert has
         // no event yet, so one with an entry elsewhere belongs to that note.
-        if let Some(event) = event.filter(|_| id.is_empty()) {
+        if let Some(event) = event.filter(|_| insert) {
             let owner = &self.0["events"][event]["relPath"];
             ensure!(
                 owner.is_null() || owner == &r["taskPath"],
