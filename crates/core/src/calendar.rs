@@ -29,7 +29,7 @@ fn require_parent(ws: &Workspace, path: &str) -> Result<()> {
     Ok(())
 }
 
-#[derive(Clone)]
+#[derive(Clone, Default)]
 pub(crate) struct Ledger(Value);
 
 // Path, current text and new text.

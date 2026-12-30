@@ -409,6 +409,97 @@ fn task_tools_match_cli_and_persist_the_reported_revisions() {
     assert_eq!(fs::read(log).unwrap(), original);
 }
 
+// Reopening looks for the synced completion, so it reads every record. A list or
+// calendar that is no text must not pass for a missing one there either.
+#[test]
+fn reopening_refuses_an_outbox_record_with_a_list_that_is_no_text() {
+    const OUTBOX: &str = ".maru/today/outbox";
+    let state = |root: &Path| {
+        let mut rows: Vec<_> = fs::read_dir(root.join(OUTBOX))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap();
+        rows.sort_by_key(|e| e.path());
+        let rows: Vec<_> = rows
+            .iter()
+            .map(|e| (e.path(), fs::read(e.path()).unwrap()))
+            .collect();
+        let events = fs::read(root.join(".maru/today/events/2026-07.jsonl")).unwrap();
+        (fs::read(root.join(ARCHIVE)).ok(), rows, events)
+    };
+    // The bad value is in the completion itself, beside it or in both.
+    for (own, other) in [(true, false), (false, true), (true, true)] {
+        for key in ["googleTaskListId", "calendarId"] {
+            for wrong in [json!(5), json!(["@default"]), json!({"id":"L"})] {
+                let tmp = fixture(NOTE);
+                let root = tmp.path();
+                let done = cli(
+                    root,
+                    &[
+                        "complete",
+                        ACTIVE,
+                        "--day",
+                        DAY,
+                        "--expected-revision",
+                        &revision(NOTE.as_bytes()),
+                    ],
+                );
+                let hash = done["revision"].as_str().unwrap();
+                let file = fs::read_dir(root.join(OUTBOX))
+                    .unwrap()
+                    .next()
+                    .unwrap()
+                    .unwrap()
+                    .path();
+                let mut record: Value = serde_json::from_slice(&fs::read(&file).unwrap()).unwrap();
+                record["status"] = json!("synced");
+                let good = record.clone();
+                let mut bad = record;
+                bad[key] = wrong.clone();
+                let write = |path: &Path, row: &Value| fs::write(path, row.to_string()).unwrap();
+                write(&file, if own { &bad } else { &good });
+                let beside = root.join(OUTBOX).join("beside.json");
+                if other {
+                    let mut row = bad.clone();
+                    row["id"] = json!("beside");
+                    row["op"] = json!("upsert");
+                    row["status"] = json!("ready");
+                    write(&beside, &row);
+                }
+                let before = state(root);
+                let args = ["reopen", ARCHIVE, "--day", DAY, "--expected-revision", hash];
+                let output = command(root).args(args).output().unwrap();
+                assert!(!output.status.success(), "{output:?}");
+                let said = String::from_utf8(output.stderr).unwrap();
+                let mut server = Server::new(root);
+                let edit = json!({"path":ARCHIVE,"day":DAY,"expectedRevision":hash});
+                let tool = server.refused("atask_reopen", edit.clone());
+                for said in [said, tool] {
+                    let why = format!("invalid {key} in outbox record ");
+                    assert!(said.contains(&why), "{said}");
+                    assert!(said.contains("neither text nor null"), "{said}");
+                }
+                assert_eq!(state(root), before);
+                // None at all is no damage.
+                let mut none = good.clone();
+                none[key] = Value::Null;
+                write(&file, &none);
+                if other {
+                    let mut row = none.clone();
+                    row["id"] = json!("beside");
+                    row["op"] = json!("upsert");
+                    row.as_object_mut().unwrap().remove(key);
+                    write(&beside, &row);
+                }
+                let active = server.call("atask_reopen", edit);
+                assert_eq!(active["path"], ACTIVE);
+                let rows = fs::read_dir(root.join(OUTBOX)).unwrap().count();
+                assert_eq!(rows, 2 + usize::from(other));
+            }
+        }
+    }
+}
+
 #[test]
 fn task_tools_refuse_unsafe_stale_protected_and_claimed_edits() {
     let protected = NOTE.replace("title:", "maruCompletionRequired: true\ntitle:");

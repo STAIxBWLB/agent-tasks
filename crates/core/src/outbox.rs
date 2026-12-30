@@ -175,7 +175,14 @@ impl Record {
         if self.data["status"] != "synced" && !sim.has_receipt(self.id()) {
             return Ok(());
         }
-        let reason = match self.check_replay(ws, sim, &Ledger::load(ws)?, false) {
+        // What a finished record is told does not depend on the ledger, so one
+        // that cannot be read does not hide it.
+        let ledger = if self.data["status"] == "synced" {
+            Ledger::default()
+        } else {
+            Ledger::load(ws)?
+        };
+        let reason = match self.check_replay(ws, sim, &ledger, false) {
             Err(error) => format!("{error:#}"),
             Ok(_) => format!(
                 "record {} already has a receipt. {}",
@@ -802,6 +809,23 @@ impl Record {
         Ok(())
     }
 
+    // The real client puts the saved IDs of a task into its call as they are,
+    // and Google may read a damaged one as another task or list.
+    fn check_google_ids(&self) -> Result<()> {
+        for (key, optional) in [
+            ("googleTaskId", self.new_insert()),
+            ("googleTaskListId", self.data["googleTaskListId"].is_null()),
+        ] {
+            let saved = self.data[key].as_str().unwrap_or_default();
+            ensure!(
+                self.calendar() || optional || plausible(saved),
+                "record {} holds {saved:?} as its {key}, which cannot be a Google ID, so no remote ID can confirm it and no drain sends it. Find the real ID at the provider and correct {key} in the record file, then run google status for the new intent",
+                self.id()
+            );
+        }
+        Ok(())
+    }
+
     // Clearing the ID leaves an ordinary retryNeeded insert, so name the
     // retry step when drain alone would hold it again.
     fn link_retry_guidance(&self) -> String {
@@ -1226,6 +1250,13 @@ impl Unsettled {
                 } else {
                     "this record for the same note or item waits"
                 }
+            );
+        }
+        // No restored value gets this one settled, so it is asked for first.
+        if self.stuck && self.mismatched {
+            return format!(
+                "record {} is prepared but has a receipt that it no longer matches, so what its call changed is unknown, and no command settles or ends such a record. Other records wait for it, so leave it as it is",
+                self.id
             );
         }
         if self.mismatched {
@@ -1665,6 +1696,21 @@ impl Holds {
     }
 }
 
+/// Whether a record names its list and calendar as text or not at all. Every
+/// check takes a missing value for the default list or for an unknown calendar,
+/// so a damaged one must not look like it. Whoever reads the outbox asks here.
+pub(crate) fn check_destination(data: &Value, path: &Path) -> Result<()> {
+    for key in ["googleTaskListId", "calendarId"] {
+        ensure!(
+            data[key].is_null() || data[key].is_string(),
+            "invalid {key} in outbox record {}. It is neither text nor null. Restore the original value in {}. No command reads the outbox until then",
+            path.file_stem().unwrap_or_default().display(),
+            path.display()
+        );
+    }
+    Ok(())
+}
+
 impl Workspace {
     pub(crate) fn records(&self) -> Result<Vec<Record>> {
         let dir = self.checked(OUTBOX)?;
@@ -1723,15 +1769,7 @@ impl Workspace {
                     && data["googleTaskId"].is_string(),
                 "unsupported outbox record {id}. Check its operation, status, taskPath and googleTaskId"
             );
-            // Every check takes a missing value for the default list or for an
-            // unknown calendar, so a damaged one must not look like it.
-            for key in ["googleTaskListId", "calendarId"] {
-                ensure!(
-                    data[key].is_null() || data[key].is_string(),
-                    "invalid {key} in outbox record {id}. It is neither text nor null. Restore the original value in {}. No command reads the outbox until then",
-                    path.display()
-                );
-            }
+            check_destination(&data, &path)?;
             records.push(Record { path, data });
         }
         records.sort_by(|a, b| a.id().cmp(b.id()));
@@ -2095,15 +2133,13 @@ impl Workspace {
             sim.live(),
             "google confirm applies only to provider gws. Reconcile the offline fixture and restore its receipt instead"
         );
+        ensure!(!record.calendar(), "{NOT_YET}");
         let ws = self.replay(false);
         let ledger = Ledger::load(&ws)?;
         let (r, id) = (&record.data, record.id());
         let saved = r["googleTaskId"].as_str().unwrap();
-        ensure!(!record.calendar(), "{NOT_YET}");
-        ensure!(
-            record.new_insert() || plausible(saved),
-            "record {id} holds {saved:?} as its googleTaskId, which cannot be a Google ID, so no remote ID can confirm it. Find the item's real ID at the provider and correct googleTaskId in the record file, then run google status for the new intent"
-        );
+        record.check_task_list()?;
+        record.check_google_ids()?;
         if let Some(remote_id) = remote_id {
             ensure!(
                 if record.new_insert() {
@@ -2116,7 +2152,6 @@ impl Workspace {
         }
         // A receipt settles these without the checks a new call gets, so they
         // are made here.
-        record.check_task_list()?;
         // The same match a replay needs (validate_task), so a note that only
         // shares the ID never vouches for a transition.
         if matches!(r["op"].as_str(), Some("complete" | "reopen")) {
@@ -2278,6 +2313,10 @@ impl Workspace {
                 let why = Claims::read(self).reason(self, &sim, record, why);
                 anyhow::anyhow!("record {id} was not approved, because {why}")
             };
+            // Such an ID does not show that its task is gone.
+            if let Err(why) = record.check_google_ids() {
+                return Err(refused(format!("{why:#}. {GIVE_UP}")));
+            }
             // Any command that a later refusal names would carry the intent of
             // the insert, which is not on disk.
             if !not_applied && record.awaits_confirmation(&sim) {
@@ -2694,6 +2733,11 @@ impl Workspace {
         record.check_payload()?;
         if receipt.is_none() {
             record.check_task_list()?;
+            if sim.live()
+                && let Err(why) = record.check_google_ids()
+            {
+                bail!("{why:#}. {GIVE_UP}");
+            }
         }
         if record.calendar() {
             if receipt.is_none()

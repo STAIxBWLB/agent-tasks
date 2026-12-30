@@ -1,6 +1,8 @@
 //! Durable provider intent comes before the local edit. Promote it before
 //! moving the note, while desktop recovery can still resolve its old path.
-use crate::{Clock, Status, Task, Workspace, revision, storage::atomic, text};
+use crate::{
+    Clock, Status, Task, Workspace, outbox::check_destination, revision, storage::atomic, text,
+};
 use anyhow::{Result, ensure};
 use atask_frontmatter::Document;
 use serde_json::{Value, json};
@@ -25,6 +27,9 @@ impl Workspace {
         if !dir.try_exists()? {
             return Ok(false);
         }
+        // Every record is checked before one counts, because they come in any
+        // order.
+        let mut found = false;
         for entry in fs::read_dir(dir)? {
             let entry = entry?;
             if !entry.file_type()?.is_file() || entry.path().extension().is_none_or(|e| e != "json")
@@ -34,6 +39,7 @@ impl Workspace {
             let Ok(r) = serde_json::from_slice::<Value>(&fs::read(entry.path())?) else {
                 continue;
             };
+            check_destination(&r, &entry.path())?;
             if r["op"] == "complete"
                 && r["status"] == "synced"
                 && r["googleTaskId"] == id
@@ -41,10 +47,10 @@ impl Workspace {
                     .iter()
                     .all(|key| r[key].is_string())
             {
-                return Ok(true);
+                found = true;
             }
         }
-        Ok(false)
+        Ok(found)
     }
 
     pub(crate) fn prepare(

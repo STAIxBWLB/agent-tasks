@@ -9472,6 +9472,117 @@ mod gws_recovery {
         assert!(why.contains(WHY), "{why}");
         assert!(!why.contains("settle it with"), "{why}");
         not_approved(root, "b", &[], WHY);
+
+        // Restored values would not get it settled either, so no record that
+        // waits for it is told to restore them, whatever its note or kind.
+        let mut other = insert_record(false, "c", TWO);
+        other["attempts"] = json!(0);
+        save(root, &record_path("c"), &other);
+        put(root, TWO, TIMED);
+        let mut event = insert_record(true, "d", TWO);
+        event["attempts"] = json!(0);
+        save(root, &record_path("d"), &event);
+        first["payload"]["title"] = json!("Edited since");
+        save(root, &record_path("a"), &first);
+        let view = viewed_drain(root, &[]);
+        // A calendar change is held for issue #59 before that.
+        let why = held_reason(&view, "d").unwrap();
+        assert!(why.contains("issue #59"), "{why}");
+        for id in ["b", "c"] {
+            let why = held_reason(&view, id).unwrap();
+            assert!(why.contains("no longer matches"), "{id}: {why}");
+            assert!(why.contains(WHY), "{id}: {why}");
+            for step in ["Restore", "settle it", "--settle-only"] {
+                assert!(!why.contains(step), "{id}: {why}");
+            }
+            not_approved(root, id, &[], WHY);
+        }
+        let plan = shipped(root, PREVIEW).to_string();
+        assert!(plan.contains("google drain --dry-run"), "{plan}");
+        assert!(!plan.contains("estore"), "{plan}");
+        assert!(stub.calls().is_empty());
+    }
+
+    // A saved ID or list that cannot be one of Google names no task, so its
+    // change is not approved or sent. The receipt of a call still settles it.
+    #[test]
+    #[cfg_attr(not(debug_assertions), ignore = "needs the test switch")]
+    fn a_change_with_an_impossible_saved_id_is_never_sent() {
+        const WHY: &str = "cannot be a Google ID, so no remote ID can confirm it and no drain";
+        for op in ["task patch", "task complete", "task reopen", "task delete"] {
+            for key in ["googleTaskId", "googleTaskListId"] {
+                for wrong in ["\"evt\"", "'evt'", " evt", "e\nvt", "--"] {
+                    let at = format!("{op}, {key} {wrong:?}");
+                    // An older check refuses a padded list.
+                    let why = if key == "googleTaskListId" && wrong.trim() != wrong {
+                        "invalid ready task list"
+                    } else {
+                        WHY
+                    };
+                    let stub = Stub::new();
+                    let (tmp, id) = pending(op, &stub);
+                    let root = tmp.path();
+                    let mut record = get(root, &record_path(&id));
+                    // The note agrees, so nothing else holds the record.
+                    let note = fs::read_to_string(root.join(ONE)).unwrap();
+                    let old = record[key].as_str().unwrap().to_owned();
+                    let old = if key == "googleTaskId" {
+                        json!(old).to_string()
+                    } else {
+                        old
+                    };
+                    let (from, to) = (
+                        format!("{key}: {old}\n"),
+                        format!("{key}: {}\n", json!(wrong)),
+                    );
+                    assert_eq!(note.contains(&from), op != "task delete", "{at}: {note}");
+                    put(root, ONE, &note.replace(&from, &to));
+                    record[key] = json!(wrong);
+                    save(root, &record_path(&id), &record);
+                    not_approved(root, &id, &[], why);
+                    stays(root, &id, why);
+                    // Nor does an approval that someone wrote into the file.
+                    let list = (op != "task delete").then(|| record["googleTaskListId"].clone());
+                    let intent = name_of(root, &id).split_once('=').unwrap().1.to_owned();
+                    let mut approved = record.clone();
+                    approved["sendApproval"] = json!({"intent":intent,"noteList":list,
+                        "approvedAt":chrono::Utc::now().to_rfc3339()});
+                    save(root, &record_path(&id), &approved);
+                    let view = viewed_drain(root, &[&name_of(root, &id)]);
+                    let held = held_reason(&view, &id).unwrap_or_else(|| panic!("{at}: {view}"));
+                    assert!(held.contains(why), "{at}: {held}");
+                    assert!(stub.calls().is_empty(), "{at}");
+                }
+            }
+            // The default list is no ID, but a valid name.
+            let stub = Stub::new();
+            let (tmp, id) = pending(op, &stub);
+            let root = tmp.path();
+            let mut record = get(root, &record_path(&id));
+            record["googleTaskListId"] = json!("@default");
+            save(root, &record_path(&id), &record);
+            let note = fs::read_to_string(root.join(ONE)).unwrap();
+            put(root, ONE, &note.replace(": resolved\n", ": \"@default\"\n"));
+            approved(root, &id, &[]);
+
+            // The call was made, so the receipt counts.
+            let (tmp, id) = pending(op, &stub);
+            let root = tmp.path();
+            let mut record = get(root, &record_path(&id));
+            let note = fs::read_to_string(root.join(ONE)).unwrap();
+            put(
+                root,
+                ONE,
+                &note.replace(&json!(ODD).to_string(), "\"'evt'\""),
+            );
+            record["googleTaskId"] = json!("'evt'");
+            save(root, &record_path(&id), &record);
+            leave_receipt(root, &id, "'evt'");
+            let name = name_of(root, &id);
+            let settled = shipped(root, &[SETTLE_ONLY, &["--", &name]].concat());
+            assert_eq!(settled["synced"], json!([id]), "{op}: {settled}");
+            assert!(stub.calls().is_empty(), "{op}");
+        }
     }
 
     // The same ID on another list is another task, so a note that links it does
@@ -9692,13 +9803,14 @@ mod gws_recovery {
     #[test]
     fn a_broken_ledger_hides_no_calendar_refusal() {
         for op in ["calendar delete", "calendar patch", "calendar insert"] {
-            for earlier in [Value::Null, json!(MARKERS[0])] {
+            for earlier in [Value::Null, json!(MARKERS[0]), json!(GONE)] {
                 let stub = Stub::new();
                 let (tmp, id) = pending(op, &stub);
                 let root = tmp.path();
                 let mut record = get(root, &record_path(&id));
                 if !earlier.is_null() {
-                    record["status"] = json!("syncing");
+                    let unknown = earlier == MARKERS[0];
+                    record["status"] = json!(if unknown { "syncing" } else { "authBlocked" });
                     record["attempts"] = json!(1);
                     record["lastError"] = earlier.clone();
                     save(root, &record_path(&id), &record);
@@ -9713,7 +9825,7 @@ mod gws_recovery {
                 ledger["events"]["unrelated"] = entry;
                 save(root, LEDGER, &ledger);
                 refused(root, PREVIEW, "calendar");
-                let hold = calendar_hold(&id, !earlier.is_null());
+                let hold = calendar_hold(&id, earlier == MARKERS[0]);
                 for options in [&[][..], &["--not-applied"], &["--new-item"]] {
                     not_approved(root, &id, options, &format!("Cause: {hold}"));
                 }
@@ -9722,6 +9834,19 @@ mod gws_recovery {
                 let confirm = ["google", "confirm", "--intent", intent, "--remote-id=item"];
                 let why = format!("nothing was changed. {hold}");
                 shipped_refused(root, &[&confirm[..], &[id.as_str()]].concat(), &why);
+                // A settled one is answered as such, also without a receipt.
+                let saved = get(root, &record_path(&id));
+                record["status"] = json!("synced");
+                save(root, &record_path(&id), &record);
+                const DONE: &str = "already synced";
+                not_approved(root, &id, &[], DONE);
+                let intent = name_of(root, &id);
+                let intent = intent.split_once('=').unwrap().1;
+                let confirm = ["google", "confirm", "--intent", intent, "--remote-id=item"];
+                shipped_refused(root, &[&confirm[..], &[id.as_str()]].concat(), DONE);
+                let end = end_args(&id, intent, true);
+                shipped_refused(root, &end, DONE);
+                save(root, &record_path(&id), &saved);
                 ends(root, &id, true);
             }
         }
