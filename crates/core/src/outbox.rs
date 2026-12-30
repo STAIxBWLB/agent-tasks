@@ -2211,7 +2211,15 @@ impl Workspace {
             None if record.new_insert() => ws.confirmable_insert(sim, &ledger, record)?,
             None => saved.to_owned(),
         };
-        ws.check_apply(sim, &ledger, record, Some(result.clone()), true)?;
+        let replay = ws.check_apply(sim, &ledger, record, Some(result.clone()), true)?;
+        if let Replay::Apply { targets, .. } = replay
+            && record.calendar()
+            && record.new_insert()
+        {
+            for note in &targets {
+                ledger.check_no_other_calendar(sim, r, note)?;
+            }
+        }
         Ok(result)
     }
 

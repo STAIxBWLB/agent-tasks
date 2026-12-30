@@ -175,6 +175,21 @@ impl Ledger {
         Ok(())
     }
 
+    /// A note has one event at most, on whatever calendars. The checks of a
+    /// receipt look at the calendar of the record only.
+    pub fn check_no_other_calendar(&self, sim: &Simulation, r: &Value, note: &str) -> Result<()> {
+        let dest = Self::destination(sim, r)?;
+        let mut events = self.0["events"].as_object().unwrap().iter();
+        let other = events.find(|(_, e)| e["relPath"] == note && e["calendarId"] != dest);
+        if let Some((event, entry)) = other {
+            bail!(
+                "calendar note {note:?} already has event {event:?} on calendar {} in the ledger, and this confirmation would give it a second event",
+                entry["calendarId"]
+            );
+        }
+        Ok(())
+    }
+
     /// The event that the note of this insert links, or that the ledger has for
     /// its path.
     pub fn known_event(

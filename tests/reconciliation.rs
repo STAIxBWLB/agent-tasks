@@ -7502,6 +7502,26 @@ mod gws_recovery {
         save(root, LEDGER, &entry(ONE));
         unconfirmed(root, &id, FOUND, "calendar note");
         settles(root, &id, PLAIN).unwrap();
+        // A note has one event at most, also over two calendars.
+        let foreign = |path: &str| {
+            let mut ledger = entry(path);
+            ledger["events"][PLAIN]["calendarId"] = json!("elsewhere@example.com");
+            ledger
+        };
+        let second =
+            |path: &str| format!("calendar note {path:?} already has event {PLAIN:?} on calendar");
+        save(root, LEDGER, &foreign(ONE));
+        unconfirmed(root, &id, FOUND, &second(ONE));
+        unconfirmed(root, &id, PLAIN, "receipt event evt-odd has a conflicting");
+        let (_outer, after) = copy(root);
+        ends(&after, &id, true);
+        // The receipt binds the event to the path the note has moved to.
+        let (_outer, moved) = copy(root);
+        fs::remove_file(moved.join(ONE)).unwrap();
+        put(&moved, TWO, &linked(TIMED, FOUND));
+        settles(&moved, &id, FOUND).unwrap();
+        save(&moved, LEDGER, &foreign(TWO));
+        unconfirmed(&moved, &id, FOUND, &second(TWO));
         fs::remove_file(root.join(LEDGER)).unwrap();
         put(root, ONE, &linked(TIMED, PLAIN));
         unconfirmed(root, &id, FOUND, "note now points at another event");
