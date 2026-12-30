@@ -33,6 +33,9 @@ const SEND_APPROVAL: &str = "sendApproval";
 // The receipt can settle much later, so the record has to remember it.
 const NOTE_LINKED: &str = "noteLinked";
 
+/// Stands for every `lastError` of a record that only the desktop app may finish.
+const WEB_ERROR: &str = "an error is recorded for this web action. Its text is in the record file";
+
 // Missing and default list names may refer to the same list.
 fn distinct_task_lists(a: Option<&str>, b: Option<&str>) -> bool {
     let explicit = |s: &&str| !s.is_empty() && *s != "@default";
@@ -168,11 +171,11 @@ impl Record {
 
     /// Refuses a record whose change is recorded as applied, also one that no
     /// longer matches its receipt.
-    fn check_unsettled(&self, ws: &Workspace, sim: &Simulation, ledger: &Ledger) -> Result<()> {
+    fn check_unsettled(&self, ws: &Workspace, sim: &Simulation) -> Result<()> {
         if self.data["status"] != "synced" && !sim.has_receipt(self.id()) {
             return Ok(());
         }
-        let reason = match self.check_replay(ws, sim, ledger, false) {
+        let reason = match self.check_replay(ws, sim, &Ledger::load(ws)?, false) {
             Err(error) => format!("{error:#}"),
             Ok(_) => format!(
                 "record {} already has a receipt. {}",
@@ -568,6 +571,19 @@ impl Record {
         format!("record {} is held. {call}{NOT_YET}. {GIVE_UP}", self.id())
     }
 
+    /// `calendar_hold` for a change that no drain drops. The commands ask here
+    /// before they read the ledger, which may be what is broken.
+    fn calendar_refusal(&self, ws: &Workspace, sim: &Simulation) -> Option<String> {
+        if self.data["status"] == "synced" || !self.decided_alone(sim) {
+            return None;
+        }
+        let dropped = self.data["status"] == "prepared"
+            && self.new_insert()
+            && self.preparation_conflicts(sim).is_empty()
+            && ws.prepared_landed(self).is_ok_and(|landed| !landed);
+        (!dropped).then(|| self.calendar_hold(sim))
+    }
+
     /// The task list that the note of a task upsert names, null for none.
     fn note_list(&self, ws: &Workspace) -> Option<Value> {
         if self.data["op"] != "upsert" {
@@ -714,7 +730,7 @@ impl Record {
         };
         let at = (records.iter().position(|r| r.id() == id))
             .with_context(|| format!("the outbox has no record {id} any more"))?;
-        records[at].check_unsettled(&ws, sim, &ledger)?;
+        records[at].check_unsettled(&ws, sim)?;
         records[at].check_intent(&crate::simulation::intent(&self.data))?;
         ws.approvable(sim, &ledger, &mut records, at, false)?;
         let root = self.root();
@@ -820,15 +836,8 @@ impl Record {
             && matches!(status, "retryNeeded" | "authBlocked")
             && !self.uncertain(sim)
             && !ledger.unbound(r);
-        if status != "synced" && self.decided_alone(sim) && !released {
-            let may_go = status == "prepared"
-                && self.new_insert()
-                && self.preparation_conflicts(sim).is_empty();
-            ensure!(
-                may_go && ws.prepared_landed(self).is_ok_and(|landed| !landed),
-                "{}",
-                self.calendar_hold(sim)
-            );
+        if !released && let Some(reason) = self.calendar_refusal(ws, sim) {
+            bail!("{reason}");
         }
         if status == "prepared" {
             ensure!(
@@ -1636,7 +1645,10 @@ impl Holds {
                 }
             }
         }
-        // After the held ones, so that one of those stays the first blocker.
+        // The others wait for the first blocker, so the order decides what an
+        // approved insert waits for: for each held one, then for each saved ID
+        // without a link, but not for the approved inserts after it.
+        approved.sort_by_key(|record| record.new_insert());
         for record in approved {
             holds.block_kind(ws, sim, record, APPROVED);
         }
@@ -1734,18 +1746,14 @@ impl Workspace {
                     FAILED | RELEASED_DELETE if sim.live() => e.split_once(". ").unwrap().0,
                     _ => crate::provider::present_wording(e),
                 });
-                // No text of a web record names a step, and nothing sends a
-                // calendar change again.
-                let web = web_hold.is_some();
+                // Any text of an earlier call can name a step, and only the
+                // desktop app may take one. Nothing sends a calendar change again.
                 let error = error.map(|e| {
                     let known = crate::provider::no_effect(e)
-                        || (web || never)
-                            && (e == crate::provider::NOT_FOUND
-                                || crate::provider::permission_denied(e));
+                        || e == crate::provider::NOT_FOUND
+                        || crate::provider::permission_denied(e);
                     match e.split_once(". ") {
-                        Some((cause, _)) if known && web => {
-                            format!("{cause}. Nothing was applied")
-                        }
+                        _ if web_hold.is_some() => WEB_ERROR.to_owned(),
                         Some((cause, _)) if known && never => {
                             format!("{cause}. Nothing was applied. {NOT_YET}")
                         }
@@ -1799,12 +1807,13 @@ impl Workspace {
     }
 
     // Only a readable note with valid links proves an insert has settled. A task
-    // ID names one task only within its list.
+    // ID names one task only within its list, and no list is the default one, as
+    // in `validate_task`.
     fn task_linked(&self, record: &Value) -> bool {
         let (id, list) = (&record["googleTaskId"], &record["googleTaskListId"]);
         let links = |doc: &Document| {
             text(doc, "googleTaskId").as_deref() == id.as_str()
-                && !distinct_task_lists(list.as_str(), text(doc, "googleTaskListId").as_deref())
+                && task_list(text(doc, "googleTaskListId").as_deref()) == task_list(list.as_str())
         };
         if self.nested {
             let notes = (self.on_disk.tasks).get_or_init(|| self.task_notes());
@@ -1999,10 +2008,14 @@ impl Workspace {
             sim.live(),
             "google confirm applies only to provider gws. Reconcile the offline fixture and restore its receipt instead"
         );
-        let ledger = Ledger::load(self)?;
         let record = record.context("unknown outbox id. Run google status")?;
         let r = &record.data;
-        record.check_unsettled(self, &sim, &ledger)?;
+        record.check_unsettled(self, &sim)?;
+        if let Some(reason) = record.calendar_refusal(self, &sim) {
+            let reason = Claims::read(self).reason(self, &sim, &record, reason);
+            bail!("record {id} cannot be confirmed, so nothing was changed. {reason}");
+        }
+        let ledger = Ledger::load(self)?;
         let next = || {
             match self.next_step(&sim, &ledger, &record) {
             Some(reason) => Claims::read(self).reason(self, &sim, &record, reason),
@@ -2136,13 +2149,12 @@ impl Workspace {
     /// of a change. Returns the new path of the record.
     pub fn end(&self, id: &str, expected_intent: &str, not_applied: bool) -> Result<String> {
         let sim = Simulation::open(self, true)?;
-        let ledger = Ledger::load(self)?;
         let record = self.records()?.into_iter().find(|r| r.id() == id);
         let record = record.context("unknown outbox id. Run google status")?;
         if let Some(reason) = record.web_hold(&sim) {
             bail!("{reason}");
         }
-        record.check_unsettled(self, &sim, &ledger)?;
+        record.check_unsettled(self, &sim)?;
         record.check_intent(expected_intent)?;
         let never_called = record.new_insert()
             && matches!(record.data["status"].as_str(), Some("ready" | "prepared"))
@@ -2206,7 +2218,6 @@ impl Workspace {
         new_item: bool,
     ) -> Result<String> {
         let sim = Simulation::open(self, true)?;
-        let ledger = Ledger::load(self)?;
         let mut records = self.records()?;
         let at = (records.iter().position(|r| r.id() == id))
             .context("unknown outbox id. Run google status")?;
@@ -2218,8 +2229,20 @@ impl Workspace {
             sim.live(),
             "google approve applies only to provider gws. The offline fixture needs no approval: run google drain --dry-run, which shows the next step"
         );
-        record.check_unsettled(self, &sim, &ledger)?;
-        // A calendar change is refused below, whatever its intent and the options.
+        record.check_unsettled(self, &sim)?;
+        let not_sent = |why: String| {
+            anyhow::anyhow!(
+                "record {id} was not approved, because a drain would not send it. Cause: {why}"
+            )
+        };
+        if let Some(reason) = record.calendar_refusal(self, &sim) {
+            return Err(not_sent(
+                Claims::read(self).reason(self, &sim, record, reason),
+            ));
+        }
+        let ledger = Ledger::load(self)?;
+        // What is left of the calendar is refused below, whatever its intent and
+        // the options.
         if !record.calendar() {
             record.check_intent(expected_intent)?;
         }
@@ -2275,7 +2298,7 @@ impl Workspace {
         }
         if let Err(why) = self.approvable(&sim, &ledger, &mut records, at, not_applied) {
             let why = Claims::read(self).reason(self, &sim, &records[at], format!("{why:#}"));
-            bail!("record {id} was not approved, because a drain would not send it. Cause: {why}");
+            return Err(not_sent(why));
         }
         let record = &records[at];
         // Only the lock of atask is held, as in `end`.

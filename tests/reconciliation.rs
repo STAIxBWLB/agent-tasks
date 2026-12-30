@@ -1523,9 +1523,12 @@ fn relinking_or_switching_calendars_holds_only_the_affected_snapshot() {
     }
 }
 
+// From the status, which needs no ledger and no note.
 fn name_of(root: &Path, id: &str) -> String {
-    let mut all = names(root).into_iter();
-    all.find(|n| n.split_once('=').unwrap().0 == id).unwrap()
+    let status = ok(root, STATUS);
+    let mut rows = status.as_array().unwrap().iter();
+    let row = rows.find(|r| r["id"] == id).unwrap();
+    format!("{id}={}", row["intent"].as_str().unwrap())
 }
 
 #[test]
@@ -3305,7 +3308,11 @@ fn task_retry_requires_a_link_for_an_interrupted_saved_id() {
     // The advice never replaces a newer link.
     put(root, ONE, "---\ngoogleTaskId: newer\n---\n");
     held(root, "a", "If it has a different ID");
+    // The advice asks for the list too.
     put(root, ONE, "---\ngoogleTaskId: saved\n---\n");
+    refused(root, &["google", "retry", "a"], "no live link");
+    let linked = "---\ngoogleTaskId: saved\ngoogleTaskListId: resolved\n---\n";
+    put(root, ONE, linked);
     ok(root, &["google", "retry", "a"]);
     save(
         root,
@@ -3334,7 +3341,8 @@ fn unfinished_inserts_do_not_block_other_kinds_updates_or_deletes() {
                 &insert_record(!calendar, "independent", ONE),
             );
             let path = "tasks/active/linked.md";
-            put(root, path, "---\ngoogleTaskId: existing\n---\n");
+            let linked = "---\ngoogleTaskId: existing\ngoogleTaskListId: resolved\n---\n";
+            put(root, path, linked);
             let mut patch = insert_record(false, "patch", path);
             patch["googleTaskId"] = json!("existing");
             save(root, &record_path("patch"), &patch);
@@ -3360,7 +3368,12 @@ fn missing_task_update_blocks_only_while_its_saved_id_is_unlinked() {
         let before = snapshot(root);
         held(root, b, &format!("insert {a}"));
         assert_eq!(snapshot(root), before);
-        put(root, ONE, "---\ngoogleTaskId: existing\n---\n");
+        // No list is the default one, so this is another task.
+        let note = "---\ngoogleTaskId: existing\n---\n";
+        put(root, ONE, note);
+        held(root, b, &format!("insert {a}"));
+        let note = note.replacen("---\n", "---\ngoogleTaskListId: resolved\n", 1);
+        put(root, ONE, &note);
         assert_eq!(held(root, a, "Restore")["synced"], json!([b]));
         assert_eq!(get(root, STATE)["calls"].as_array().unwrap().len(), 1);
     }
@@ -9477,9 +9490,129 @@ mod gws_recovery {
         save(root, &record_path("a"), &first);
         save(root, &record_path("b"), &insert_record(false, "b", ONE));
         not_approved(root, "b", &[], "");
+        // No list is the default one, and a blank one is no name.
+        for list in [
+            "",
+            "googleTaskListId: \"\"\n",
+            "googleTaskListId: \"@default\"\n",
+        ] {
+            put(root, TWO, &two.replace("googleTaskListId: other\n", list));
+            not_approved(root, "b", &[], "insert a");
+        }
         // On the list of the change it is the same task.
         put(root, TWO, &two.replace("other", "resolved"));
         approved(root, "b", &[]);
+        // A change without a list is for the default one.
+        first["googleTaskListId"] = Value::Null;
+        save(root, &record_path("a"), &first);
+        not_approved(root, "b", &[], "insert a");
+        put(root, TWO, &two.replace("googleTaskListId: other\n", ""));
+        approved(root, "b", &[]);
+    }
+
+    // An approved insert waits for each saved ID that no note links, whatever
+    // the order of the records, and so does a drain that names both.
+    #[test]
+    #[cfg_attr(not(debug_assertions), ignore = "needs the test switch")]
+    fn an_approved_insert_waits_for_every_unlinked_saved_id() {
+        for (insert, others) in [("a", ["b", "c"]), ("b", ["a", "c"]), ("c", ["a", "b"])] {
+            let stub = Stub::new();
+            let three = "tasks/active/three.md";
+            let notes = json!({"notes":{(ONE):TASK,(TWO):TASK,(three):TASK}});
+            let tmp = live(&notes, &stub);
+            let root = tmp.path();
+            let mut new = insert_record(false, insert, ONE);
+            new["status"] = json!("syncing");
+            new["attempts"] = json!(1);
+            new["lastError"] = json!(MARKERS[0]);
+            save(root, &record_path(insert), &new);
+            let name = approved(root, insert, &["--not-applied"]);
+            for (id, path) in others.iter().zip([TWO, three]) {
+                let mut saved = insert_record(false, id, path);
+                saved["googleTaskId"] = json!(format!("task-{id}"));
+                save(root, &record_path(id), &saved);
+            }
+            for left in [&others[..], &others[1..]] {
+                for id in left {
+                    approved(root, id, &[]);
+                }
+                let report = viewed_drain(root, &[&name]);
+                let why = held_reason(&report, insert);
+                let why = why.unwrap_or_default();
+                assert!(why.contains(&format!("insert {}", left[0])), "{report}");
+                assert_eq!(report["synced"], json!([]), "{report}");
+                ends(root, left[0], true);
+            }
+            sends_once(root, insert, &name);
+        }
+    }
+
+    // Two inserts that a person found not applied do not wait for each other
+    // forever: the first one goes, and then the other.
+    #[test]
+    #[cfg_attr(not(debug_assertions), ignore = "needs the test switch")]
+    fn of_two_approved_inserts_the_first_one_goes() {
+        let stub = Stub::new();
+        let tmp = live(&json!({"notes":{(ONE):TASK,(TWO):TASK}}), &stub);
+        let root = tmp.path();
+        let mut names = Vec::new();
+        for (id, path) in [("a", ONE), ("b", TWO)] {
+            let mut record = insert_record(false, id, path);
+            record["status"] = json!("syncing");
+            record["attempts"] = json!(1);
+            record["lastError"] = json!(MARKERS[0]);
+            save(root, &record_path(id), &record);
+            names.push(approved(root, id, &["--not-applied"]));
+            fs::rename(root.join(record_path(id)), root.join(id)).unwrap();
+        }
+        for id in ["a", "b"] {
+            fs::rename(root.join(id), root.join(record_path(id))).unwrap();
+        }
+        let report = viewed_drain(root, &[&names[1]]);
+        let why = held_reason(&report, "b").unwrap_or_default();
+        assert!(why.contains("insert a"), "{report}");
+        sends_once(root, "a", &names[0]);
+        sends_once(root, "b", &names[1]);
+    }
+
+    // The ledger can have a path that no step here needs. What is said of a
+    // calendar change without a receipt does not depend on it.
+    #[test]
+    fn a_broken_ledger_hides_no_calendar_refusal() {
+        for op in ["calendar delete", "calendar patch", "calendar insert"] {
+            for earlier in [Value::Null, json!(MARKERS[0])] {
+                let stub = Stub::new();
+                let (tmp, id) = pending(op, &stub);
+                let root = tmp.path();
+                let mut record = get(root, &record_path(&id));
+                if !earlier.is_null() {
+                    record["status"] = json!("syncing");
+                    record["attempts"] = json!(1);
+                    record["lastError"] = earlier.clone();
+                    save(root, &record_path(&id), &record);
+                }
+                put(root, "calendar/file", "no folder");
+                let entry =
+                    json!({"relPath":"calendar/file/note.md","calendarId":DEFAULT,"payload":{}});
+                let mut ledger = json!({"schema":1,"events":{}});
+                if root.join(LEDGER).exists() {
+                    ledger = get(root, LEDGER);
+                }
+                ledger["events"]["unrelated"] = entry;
+                save(root, LEDGER, &ledger);
+                refused(root, PREVIEW, "calendar");
+                let hold = calendar_hold(&id, !earlier.is_null());
+                for options in [&[][..], &["--not-applied"], &["--new-item"]] {
+                    not_approved(root, &id, options, &format!("Cause: {hold}"));
+                }
+                let intent = name_of(root, &id);
+                let intent = intent.split_once('=').unwrap().1;
+                let confirm = ["google", "confirm", "--intent", intent, "--remote-id=item"];
+                let why = format!("nothing was changed. {hold}");
+                shipped_refused(root, &[&confirm[..], &[id.as_str()]].concat(), &why);
+                ends(root, &id, true);
+            }
+        }
     }
 
     // The receipt of an insert links the note in the view only, so the text on
@@ -9561,6 +9694,9 @@ mod gws_recovery {
         assert!(texts()[0].contains(NOT_YET), "{:?}", texts());
     }
 
+    const WEB_ERROR: &str =
+        "an error is recorded for this web action. Its text is in the record file";
+
     // No approval lets a delete of an event be sent, whatever stopped its call.
     #[test]
     fn the_status_of_an_event_change_offers_no_other_call() {
@@ -9593,24 +9729,27 @@ mod gws_recovery {
                 assert_eq!(said.matches("Nothing was applied").count(), 1, "{said}");
             }
         }
-        // A record of a web action gets the cause and no step at all.
+        // Of a web action not even the cause is shown, whatever was saved.
         record["webActionId"] = json!("action");
         for op in ["calendarDelete", "calendarUpsert", "upsert", "complete"] {
             record["op"] = json!(op);
             for error in [
                 "provider rate limited. Nothing was applied. Wait for the limit to reset. Then follow \"Sending one record\" in docs/live-run.md to send it again",
                 GONE,
+                MARKERS[0],
+                "interrupted Google call. Check the item and retry",
+                "",
             ] {
                 record["lastError"] = json!(error);
                 save(root, &record_path("gone"), &record);
                 let status = shipped(root, STATUS);
-                let cause = error.split_once(". ").unwrap().0;
-                assert_eq!(
-                    status[0]["lastError"],
-                    format!("{cause}. Nothing was applied")
-                );
+                assert_eq!(status[0]["lastError"], WEB_ERROR, "{op}: {error}");
                 assert!(status[0]["webHold"].is_string(), "{status}");
+                assert_eq!(get(root, &record_path("gone")), record);
             }
+            record["lastError"] = Value::Null;
+            save(root, &record_path("gone"), &record);
+            assert!(shipped(root, STATUS)[0]["lastError"].is_null());
         }
     }
 
@@ -11917,7 +12056,10 @@ fn a_live_web_record_of_unknown_outcome_offers_no_command() {
         "{why}"
     );
     // Also with an old intent, whose own advice is to run confirm again.
-    let shown = ok(root, STATUS)[0]["intent"].as_str().unwrap().to_owned();
+    let status = ok(root, STATUS);
+    let said = status[0]["lastError"].as_str().unwrap();
+    assert!(said.ends_with("Its text is in the record file"), "{said}");
+    let shown = status[0]["intent"].as_str().unwrap().to_owned();
     for intent in [&shown, "old"] {
         let args = ["google", "confirm", "--intent", intent, "--remote-id=item"];
         refused(root, &[&args[..], &["a"]].concat(), LEAVE);

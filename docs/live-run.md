@@ -210,6 +210,7 @@ It is refused, and changes nothing, unless the call of the record may have been 
 2. Run `google status` and `google drain --dry-run`. The `reason` of the record has to lead here. If it names something to repair first, do that and run the view again.
    - If it says that the call "may or may not have been applied", follow steps 2 to 5 of "Recovering an uncertain live call" first. Go on only if you found there that the call was not applied. Someone who only assumes it can create a second item. The reason of such a record shows a `google confirm` command, which is for a change that was applied. It is not the command for step 6.
    - Two new inserts of one kind that may both have been applied wait for each other, so neither can be approved. Confirm or end one of them first.
+   - A new task waits for every unfinished `upsert` whose saved `googleTaskId` no note links on the record's list, also when both records are approved. The other one goes first, or is confirmed or ended. A missing `googleTaskListId` means `@default`, so a note that has the ID and no list does not link a task on another list.
 3. Do the check under "Checking the Google account".
 4. Compare the queued values in `recordFile` with the note as it is now and with the item in Google. If the note no longer asks for the change, or you cannot explain a difference, do not send it: end the record or keep it held.
    - **New insert** (empty `googleTaskId`): no item for this note may exist yet, also none that someone added by hand.
