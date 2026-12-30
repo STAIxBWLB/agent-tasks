@@ -13990,8 +13990,16 @@ mod note_events {
         let state = state(root);
         let args = [&["calendar", "settle", A, "--state", &state], choice].concat();
         let calls = call_count(root);
-        shipped(root, &args);
+        let done = shipped(root, &args);
         assert_eq!(call_count(root), calls);
+        // What the guide promises about the next plan, for every statement.
+        for id in done["toDelete"].as_array().unwrap() {
+            assert_eq!(actions(root, id.as_str().unwrap()), ["delete"], "{done}");
+        }
+        for id in done["forgotten"].as_array().unwrap() {
+            let planned = actions(root, id.as_str().unwrap());
+            assert!(planned.is_empty(), "{done}: {planned:?}");
+        }
     }
 
     #[track_caller]
@@ -14246,6 +14254,34 @@ mod note_events {
         assert_eq!(actions(root, "evt-rival"), ["delete"]);
         assert_eq!(actions(root, "evt-a"), Vec::<String>::new());
 
+        // The event that stays can already be at the new path. The link was the
+        // only way to the entry at the old one, so that gets the new path first.
+        let tmp = two(DEFAULT);
+        let root = tmp.path();
+        fs::create_dir_all(root.join("tasks/backlog")).unwrap();
+        fs::rename(root.join(A), root.join(AWAY)).unwrap();
+        let mut ledger = get(root, LEDGER);
+        ledger["events"]["evt-rival"]["relPath"] = json!(AWAY);
+        save(root, LEDGER, &ledger);
+        let decide = |choice: &[&str]| {
+            let args = ["calendar", "settle", AWAY];
+            let view = shipped(root, &[&args[..], &["--dry-run"]].concat());
+            assert_eq!(view["events"].as_array().unwrap().len(), 2, "{view}");
+            let state = ["--state", view["state"].as_str().unwrap()];
+            shipped(root, &[&args[..], &state, choice].concat());
+        };
+        decide(&["--keep", "evt-rival", "--delete", "evt-a"]);
+        assert_eq!(actions(root, "evt-a"), ["delete"]);
+        let mut between = get(root, LEDGER);
+        let entry = between["events"]["evt-a"].as_object_mut().unwrap();
+        assert_eq!(entry["relPath"], AWAY);
+        entry.remove("releasedAt");
+        save(root, LEDGER, &between);
+        decide(&["--keep", "evt-rival", "--delete", "evt-a"]);
+        decide(&["--keep", "evt-a", "--delete", "evt-rival"]);
+        assert_eq!(actions(root, "evt-a"), Vec::<String>::new());
+        assert_eq!(actions(root, "evt-rival"), ["delete"]);
+
         // Nothing can stay with a note that is gone.
         let tmp = two(EARLIER);
         let root = tmp.path();
@@ -14274,10 +14310,70 @@ mod note_events {
         let mut ledger = get(root, LEDGER);
         ledger["events"]["evt-a"]["calendarId"] = json!(EARLIER);
         save(root, LEDGER, &ledger);
-        put(root, A, &note(root).replace(DEFAULT, EARLIER));
-        settle(root, &["--forget", "evt-a", "--forget", "evt-rival"]);
-        assert!(!note(root).contains("calendarEventId"), "{}", note(root));
-        assert_eq!(get(root, LEDGER)["events"]["evt-a"], Value::Null);
+        // The statement does not change the calendar that the person chose.
+        let named = note(root).replace(DEFAULT, EARLIER);
+        let unnamed = named.replace(&format!("calendarId: {EARLIER}\n"), "");
+        assert_ne!(named, unnamed);
+        for (text, next) in [(named, "skipForeign"), (unnamed, "insert")] {
+            save(root, LEDGER, &ledger);
+            put(root, A, &text);
+            settle(root, &["--forget", "evt-a", "--forget", "evt-rival"]);
+            assert_eq!(note(root), text.replace("calendarEventId: evt-a\n", ""));
+            assert_eq!(get(root, LEDGER)["events"]["evt-a"], Value::Null);
+            assert_eq!(actions(root, A), [next]);
+            // Before the ledger follows a plan already shows the same, and the
+            // statement can be repeated for what is left.
+            save(root, LEDGER, &ledger);
+            assert!(actions(root, A).contains(&next.into()));
+            settle(root, &["--forget", "evt-a", "--forget", "evt-rival"]);
+            assert_eq!(actions(root, A), [next]);
+        }
+    }
+
+    // One ID on two calendars is two events, and the statement names only IDs.
+    #[test]
+    fn a_link_on_another_calendar_than_its_entry_waits() {
+        let tmp = two(DEFAULT);
+        let root = tmp.path();
+        let text = note(root);
+        put(root, A, &text.replace(DEFAULT, EARLIER));
+        waits(root, "nothing here can tell them apart");
+        // A note that names none means the calendar of the entry.
+        put(
+            root,
+            A,
+            &text.replace(&format!("calendarId: {DEFAULT}\n"), ""),
+        );
+        let mut ledger = get(root, LEDGER);
+        ledger["events"]["evt-a"]["calendarId"] = json!(EARLIER);
+        save(root, LEDGER, &ledger);
+        settle(root, &["--keep", "evt-a", "--delete", "evt-rival"]);
+        assert!(note(root).contains(EARLIER));
+    }
+
+    // No plan lists a delete while the folder of the entry is missing.
+    #[test]
+    fn a_delete_needs_a_plan_that_can_list_it() {
+        let tmp = two(DEFAULT);
+        let root = tmp.path();
+        let mut ledger = get(root, LEDGER);
+        for id in ["evt-a", "evt-rival"] {
+            ledger["events"][id]["relPath"] = json!("tasks/gone/a.md");
+        }
+        save(root, LEDGER, &ledger);
+        fs::remove_file(root.join(A)).unwrap();
+        let args = ["calendar", "settle", "tasks/gone/a.md"];
+        let view = shipped(root, &[&args[..], &["--dry-run"]].concat());
+        assert_eq!(view["events"][0]["deletable"], false, "{view}");
+        let state = view["state"].as_str().unwrap();
+        let choice = ["--state", state, "--delete=evt-a", "--forget=evt-rival"];
+        let before = snapshot(root);
+        let out = (shipped_cli(root, &[&args[..], &choice].concat()).output()).unwrap();
+        let error = String::from_utf8(out.stderr).unwrap();
+        assert!(!out.status.success(), "{error}");
+        assert!(error.contains("folder of"), "{error}");
+        assert!(error.contains("is missing"), "{error}");
+        assert_eq!(before, snapshot(root));
     }
 
     // The statement is about what the person saw, all of it.
@@ -14305,7 +14401,27 @@ mod note_events {
         save(root, LEDGER, &changed);
         refused_with(root, &all, &seen, gone);
         save(root, LEDGER, &ledger);
+        // A plan depends on more of the note than its link.
+        put(root, A, &old.replace("title: Same", "title: Edited"));
+        refused_with(root, &all, &seen, gone);
+        put(root, A, &old);
         assert_eq!(state(root), seen);
+        // A name in the note can stand for another calendar later.
+        put(
+            root,
+            A,
+            &old.replace("evt-a", "evt-x").replace(DEFAULT, "other"),
+        );
+        let seen = state(root);
+        let config = fs::read_to_string(root.join("workspace.config.yaml")).unwrap();
+        let moved = config.replace("other@", "moved@");
+        assert_ne!(config, moved);
+        put(root, "workspace.config.yaml", &moved);
+        let choice = ["--keep=evt-a", "--forget=evt-x", "--delete=evt-rival"];
+        refused_with(root, &choice, &seen, gone);
+        put(root, "workspace.config.yaml", &config);
+        put(root, A, &old);
+        let seen = state(root);
         // A choice needs the state, and the view takes none.
         for args in [
             &["calendar", "settle", A][..],
@@ -14334,6 +14450,30 @@ mod note_events {
         waits(root, "nothing here decides which of them");
         put(root, TWO, "---\ntitle: [\n---\n");
         shipped_fails(root, TWO);
+
+        // A note that is cancelled or has no time has no say: a plan deletes the
+        // event in spite of its link. But no event can stay beside that link.
+        let timed = note(root).replace("evt-a", "evt-rival");
+        let off = timed.replacen("---\n", "---\nstatus: cancelled\n", 1);
+        let open = timed.replace("calendarStart", "formerStart");
+        for text in [off, open] {
+            assert_ne!(text, timed);
+            for gone in ["--delete", "--forget"] {
+                let tmp = two(DEFAULT);
+                let root = tmp.path();
+                put(root, TWO, &text);
+                assert_eq!(view(root)["events"][1]["linkedBy"], json!([TWO]));
+                not_settled(
+                    root,
+                    &["--keep", "evt-rival", "--delete", "evt-a"],
+                    "is also linked by",
+                );
+                settle(root, &["--keep", "evt-a", gone, "evt-rival"]);
+                // The event that this note links is held for any second link.
+                put(root, TWO, &text.replace("evt-rival", "evt-a"));
+                waits(root, "nothing here decides which of them");
+            }
+        }
     }
 
     fn shipped_fails(root: &Path, why: &str) {
@@ -14375,26 +14515,46 @@ mod note_events {
         record["status"] = json!("synced");
         save(root, &record_path("done"), &record);
         settle(root, &["--keep", "evt-a", "--delete", "evt-rival"]);
-    }
 
-    // A preparation that never landed is dropped with or without a statement.
-    #[test]
-    fn a_preparation_that_never_landed_is_not_in_the_way() {
-        for settled in [false, true] {
+        // The same ID on another calendar is another event. A record that does
+        // not say its calendar may mean this one.
+        for (calendar, held) in [
+            (json!(EARLIER), false),
+            (json!(DEFAULT), true),
+            (json!("team"), true),
+            (json!(""), true),
+            (Value::Null, true),
+        ] {
             let tmp = two(DEFAULT);
             let root = tmp.path();
-            fs::remove_file(root.join(A)).unwrap();
-            let mut record = insert_record(true, "queued", A);
-            record["status"] = json!("prepared");
+            let mut record = insert_record(true, "queued", TWO);
+            record["googleTaskId"] = json!("evt-rival");
+            record["calendarId"] = calendar;
             save(root, &record_path("queued"), &record);
-            if settled {
-                settle(root, &["--delete", "evt-a", "--forget", "evt-rival"]);
+            if held {
+                waits(root, "record queued");
+            } else {
+                assert!(view(root)["state"].is_string(), "{}", view(root));
             }
-            let calls = call_count(root);
-            viewed_drain(root, &[]);
-            assert!(!root.join(record_path("queued")).exists());
-            assert_eq!(call_count(root), calls);
         }
+    }
+
+    // A plan lists no delete while a preparation that never landed is there, so
+    // a drain drops it first, without a call.
+    #[test]
+    fn a_preparation_that_never_landed_is_dropped_first() {
+        let tmp = two(DEFAULT);
+        let root = tmp.path();
+        fs::remove_file(root.join(A)).unwrap();
+        let mut record = insert_record(true, "queued", A);
+        record["status"] = json!("prepared");
+        save(root, &record_path("queued"), &record);
+        waits(root, "record queued");
+        let calls = call_count(root);
+        viewed_drain(root, &[]);
+        assert!(!root.join(record_path("queued")).exists());
+        assert_eq!(call_count(root), calls);
+        settle(root, &["--delete", "evt-a", "--forget", "evt-rival"]);
     }
 
     // Settling a receipt can change any link or entry, also of another note.
@@ -14505,11 +14665,29 @@ mod note_events {
     fn a_live_statement_makes_no_call() {
         use super::gws_stub::*;
         let stub = Stub::new();
+        for (calendar, choice, next) in [
+            (DEFAULT, ["--keep=evt-a", "--forget=evt-rival"], None),
+            (
+                EARLIER,
+                ["--forget=evt-a", "--forget=evt-rival"],
+                Some("insert"),
+            ),
+        ] {
+            let tmp = live(&parse(TRACKED), &stub);
+            let root = tmp.path();
+            add_rival(root, calendar);
+            let mut ledger = get(root, LEDGER);
+            ledger["events"]["evt-a"]["calendarId"] = json!(calendar);
+            save(root, LEDGER, &ledger);
+            let named = format!("calendarId: {DEFAULT}\n");
+            put(root, A, &note(root).replace(&named, ""));
+            settle(root, &choice);
+            assert_eq!(actions(root, A), Vec::from_iter(next));
+        }
         let tmp = live(&parse(TRACKED), &stub);
         let root = tmp.path();
         add_rival(root, DEFAULT);
         settle(root, &["--keep", "evt-rival", "--delete", "evt-a"]);
-        assert_eq!(actions(root, "evt-a"), ["delete"]);
         assert_eq!(stub.calls(), Vec::<String>::new());
         let plan = shipped(root, PREVIEW);
         let print = plan["fingerprint"].as_str().unwrap();

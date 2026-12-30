@@ -123,7 +123,7 @@ enum CalendarCommand {
     /// with two events" in docs/live-run.md says how to choose.
     #[command(
         verbatim_doc_comment,
-        override_usage = "atask calendar settle <NOTE> --dry-run\n       atask calendar settle <NOTE> [--keep <EVENT>] [--delete <EVENT>]... [--forget <EVENT>]... --state <HASH>"
+        override_usage = "atask calendar settle <NOTE> --dry-run\n       atask calendar settle <NOTE> --state <HASH> [--keep <EVENT>]\n           [--delete <EVENT>]... [--forget <EVENT>]..."
     )]
     Settle {
         note: String,

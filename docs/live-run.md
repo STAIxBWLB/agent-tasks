@@ -309,26 +309,26 @@ A note is one event. It has two when the ledger (`.maru/today/calendar-sync.json
 atask --workspace "$WS" calendar settle --dry-run -- "$NOTE"
 ```
 
-   - `events` has every event that the ledger or the link gives to this note, with its ledger `entry`. `entry` is null for an event that only the note names. A note that is gone still has the entries at its old path, with `exists` false.
-   - `elsewhere` has events with an entry at this path that another note links. They are not part of the decision, and the next plan gives their entry to that note.
-   - `held` stands there instead of `state` if something comes first: a queued change of the note or of one of its events, a receipt that is not settled, a second note that links the same event, or a desktop execution claim. Do what the reason says. If a queued record stays held, or the reason leaves nothing to do, the note stays as it is.
+   - `events` has every event that the ledger or the link gives to this note, with its ledger `entry`. `entry` is null for an event that only the note names. A note that is gone still has the entries at its old path, with `exists` false. `linkedBy` names other notes that link the event and are cancelled or have no time. A plan would delete the event in spite of such a link, so the decision is made here, but the event cannot stay with this note while that link is there.
+   - `elsewhere` has events with an entry at this path that belong to another note: it links them, is not cancelled and has a time. They are not part of the decision, and the next plan gives their entry to that note.
+   - `held` stands there instead of `state` if something comes first: a queued change of the note or of one of its events, a receipt that is not settled, a second note that links the event of this one, a note that names another calendar than the entry of its event, or a desktop execution claim. Do what the reason says. A queued change that was prepared and never sent also comes first, and the drain drops it without a call. If a queued record stays held, or the reason leaves nothing to do, the note stays as it is.
 3. Look each event up in Google Calendar, on the calendar of its `entry`, or on the one that the note names if `entry` is null. Do the check under "Checking the Google account" first. A missing event is not a reason to keep or drop anything by itself.
 4. Decide for every event under `events`. The command takes only a statement that names each of them exactly once:
    - `--keep EVENT`: this event belongs to the note. The note links it afterwards and names its calendar. If the ledger has no entry for it, it gets none here.
-   - `--delete EVENT`: atask made this event for the note and nobody needs it. Its entry stays, marked with `releasedAt`, and the next plan lists its `delete`. The command takes it only if `deletable` is true, which needs an entry on the default calendar. With `provider: gws` nothing carries that delete out yet (issue #59), so the plan goes on listing it, and that can keep the app and the syncs stopped ("Starting the desktop app and the syncs again").
+   - `--delete EVENT`: atask made this event for the note and nobody needs it. Its entry stays, marked with `releasedAt`, and the next plan lists its `delete`. The command takes it only if `deletable` is true: the event has an entry on the default calendar, and if the note is gone, the folder of the entry is there. With `provider: gws` nothing carries that delete out yet (issue #59), so the plan goes on listing it, and that can keep the app and the syncs stopped ("Starting the desktop app and the syncs again").
    - `--forget EVENT`: the event stays in Google as it is, or is gone already, and atask no longer knows it. Its entry is removed, and nothing changes or deletes the event later. An event on another calendar than the default one can only be kept or forgotten.
 
-   One event has to stay as long as the note exists and one of its events is on the default calendar. Without `--keep` the note has no link afterwards. If it still has a time and is on the default calendar, a later plan asks for a new event for it.
+   One event has to stay as long as the note exists and one of its events is on the default calendar. Without `--keep` the note has no link afterwards. Its calendar does not change. If it still has a time, the next plan asks for a new event for it on the default calendar, or shows `skipForeign` if the note names another one.
 5. Set `STATE` to the `state` of step 2 and run the command with the decision, for example:
 
 ```sh
 atask --workspace "$WS" calendar settle --state "$STATE" --keep="$KEEP" --delete="$OTHER" -- "$NOTE"
 ```
 
-   It is refused, and changes nothing, if the note, its link or one of these entries is no longer as you saw it. Then begin again at step 2.
-6. Run `calendar sync --dry-run`. It lists a `delete` for each event that you gave up with `--delete`, and nothing for one that you forgot.
+   It is refused, and changes nothing, if anything in the note, its link, one of these entries or the calendar that a name stands for is no longer as you saw it. Then begin again at step 2.
+6. Run `calendar sync --dry-run`. It lists a `delete` for each event that you gave up with `--delete`, and nothing for one that you forgot. If a change is queued for an event on another calendar that has the same ID, the `delete` is listed once that change is settled.
 
-The note is written before the ledger. If the run ends between the two, the note already has its new link and the ledger is unchanged. No plan inserts an event in that state, but one can list the delete of an event that you wanted to forget. Publish no plan until you have begun again at step 2 and repeated the decision, which completes the ledger.
+The note is written before the decision is saved in the ledger. If the run ends between the two, or the command reports that the statement may have been carried out in part, the note can already have its new link while the ledger still has every event. If one event stays, no plan inserts another beside it in that state, but a plan can list the delete of an event that you wanted to forget. If none stays, a plan can already ask for the new event. Publish no plan until you have begun again at step 2 and stated what is still missing, which completes the ledger.
 
 `--delete` can be taken back until the delete is queued. `calendar settle` shows the event again as long as its entry is there, and keeping it removes the mark. A note that links the event also ends the mark with the next plan that is published. If `default_calendar` is changed before the delete is carried out, the plans show `skipForeign` for the event instead, and its entry stays. It can then only be kept or forgotten, and the person deletes it in Google Calendar.
 

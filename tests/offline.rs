@@ -1659,6 +1659,7 @@ fn output_follows_the_cli_output_standard() {
         &["calendar"][..],
         &["calendar", "sync"][..],
         &["calendar", "bridge"][..],
+        &["calendar", "settle"][..],
         &["google"][..],
         &["google", "drain"][..],
         &["google", "retry"][..],

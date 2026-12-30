@@ -2253,12 +2253,12 @@ impl Workspace {
     }
 
     /// The records that have to be settled or ended before a person states what
-    /// becomes of these events and of the note at these paths.
+    /// becomes of these events, each with its calendar, and of the notes at these
+    /// paths.
     pub(crate) fn unsettled_for(
         &self,
         sim: &Simulation,
-        ledger: &Ledger,
-        events: &[&str],
+        events: &[(&str, &str)],
         notes: &[PathBuf],
     ) -> Result<Vec<String>> {
         let mut held = Vec::new();
@@ -2269,11 +2269,18 @@ impl Workspace {
             let mut items = record.items(sim);
             items.extend(receipt.map(str::to_owned));
             let path = r["taskPath"].as_str().unwrap();
+            // The same ID on another calendar is another event. A record that does
+            // not say its calendar, or not reliably, may mean this one.
+            let on = (r["calendarId"].as_str())
+                .filter(|on| !on.trim().is_empty() && sim.receipt(r).is_ok())
+                .map(|on| sim.calendar_id(on, true));
+            let named = |item: &String| {
+                (events.iter())
+                    .any(|(id, calendar)| item == id && on.as_ref().is_none_or(|on| on == calendar))
+            };
             if !record.calendar()
                 || r["status"] == "synced"
-                || !(notes.contains(&self.identity(path))
-                    || items.iter().any(|id| events.contains(&id.as_str())))
-                || self.discards(sim, ledger, &record)
+                || !(notes.contains(&self.identity(path)) || items.iter().any(named))
             {
                 continue;
             }
