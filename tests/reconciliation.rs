@@ -14131,7 +14131,7 @@ mod note_events {
                 // No plan inserts, and the same statement can be repeated.
                 save(root, LEDGER, &before);
                 assert_eq!(inserts(root), planned, "{calendar} {gone}");
-                assert_eq!(actions(root, "evt-rival").contains(&"delete".into()), false);
+                assert!(!actions(root, "evt-rival").contains(&"delete".into()));
                 settle(root, &["--keep", "evt-rival", gone, "evt-a"]);
                 assert_eq!(note(root), text);
             }
