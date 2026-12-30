@@ -9242,7 +9242,7 @@ mod gws_recovery {
     }
 
     // Google knows no key of the settings, and `primary` is another calendar
-    // there. A call would go to the name in the record.
+    // there. A call would go to the configured ID, but none is made (issue #59).
     #[test]
     fn a_calendar_named_by_its_key_gets_no_call() {
         for key in ["team", "primary"] {

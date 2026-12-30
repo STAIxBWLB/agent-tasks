@@ -424,11 +424,13 @@ impl Simulation {
         result
     }
 
-    pub fn call(&mut self, record: &Value) -> Result<Called> {
+    /// `calendar` is what `Ledger::destination` says for a calendar change,
+    /// empty for a task. The intent stays that of the record as it is saved.
+    pub fn call(&mut self, record: &Value, calendar: &str) -> Result<Called> {
         ensure!(self.write, READ_ONLY);
         let f = match &mut self.backend {
             Backend::Fixture { fixture, .. } => fixture,
-            Backend::Gws(gws) => return Ok(gws.call(record, intent(record))),
+            Backend::Gws(gws) => return Ok(gws.call(record, calendar, intent(record))),
         };
         let key = record["id"].as_str().unwrap();
         let op = record["op"].as_str().unwrap();
@@ -514,4 +516,50 @@ pub(crate) fn intent(record: &Value) -> String {
         "payload",
     ];
     revision(&serde_json::to_vec(&fields.map(|key| &record[key])).unwrap())
+}
+
+#[cfg(unix)]
+#[test]
+fn a_calendar_change_goes_to_the_calendar_that_the_checks_resolved() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    fs::create_dir_all(root.join(".maru/today")).unwrap();
+    fs::write(root.join(".maru/atask.lock"), "").unwrap();
+    let (stub, sent) = (root.join("gws"), root.join("sent"));
+    // Google answers a delete with no body.
+    let script = "#!/bin/sh\nprintf '%s\\n' \"$5\" >> \"${0%/*}/sent\"\n[ \"$3\" = delete ] || echo '{\"id\":\"evt\"}'\n";
+    fs::write(&stub, script).unwrap();
+    fs::set_permissions(&stub, fs::Permissions::from_mode(0o755)).unwrap();
+    let config = json!({"task_management":{"provider":"gws","gws_binary":stub,
+        "google":{"calendar":{"default_calendar":"primary",
+            "calendars":{"primary":{"id":"team@example.com"}}}}}});
+    fs::write(root.join("workspace.config.yaml"), config.to_string()).unwrap();
+    let ws = Workspace::open_fixture(root).unwrap();
+    let mut sim = Simulation::open(&ws, true).unwrap();
+    // Google reads `primary` as the main calendar of the account.
+    for saved in ["primary", "team@example.com"] {
+        for (op, event) in [
+            ("calendarUpsert", ""),
+            ("calendarUpsert", "evt"),
+            ("calendarDelete", "evt"),
+        ] {
+            let record = json!({"id":format!("{op} {event} {saved}"),"op":op,
+                "googleTaskId":event,"calendarId":saved,
+                "calendar":{"summary":"A","startIso":"2026-07-21T10:00:00+09:00",
+                    "endIso":"2026-07-21T11:00:00+09:00","timeZone":"Asia/Seoul"}});
+            let calendar = crate::calendar::Ledger::destination(&sim, &record).unwrap();
+            let calendar = calendar.to_owned();
+            assert_eq!(sim.receipt(&record).unwrap(), None);
+            fs::write(&sent, "").unwrap();
+            let called = sim.call(&record, &calendar).unwrap();
+            assert_eq!(called, Called::Done("evt".into()));
+            let params: Value = serde_json::from_str(&fs::read_to_string(&sent).unwrap()).unwrap();
+            assert_eq!(params["calendarId"], "team@example.com", "{op} {saved}");
+            // The receipt belongs to the record as it was saved.
+            assert_eq!(sim.receipt(&record).unwrap().as_deref(), Some("evt"));
+        }
+    }
+    let other = json!({"id":"a","op":"calendarDelete","googleTaskId":"evt","calendarId":"other"});
+    assert!(crate::calendar::Ledger::destination(&sim, &other).is_err());
 }

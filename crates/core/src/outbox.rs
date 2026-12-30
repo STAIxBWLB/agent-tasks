@@ -2943,6 +2943,20 @@ impl Workspace {
                 let result = if receipt.is_some() {
                     receipt
                 } else {
+                    // Before the attempt is recorded: a calendar that cannot be
+                    // resolved must not leave an unknown outcome behind.
+                    let calendar = if record.calendar() {
+                        match Ledger::destination(&sim, &record.data) {
+                            Ok(id) => id.to_owned(),
+                            Err(error) => {
+                                report.held.insert(id, format!("{error:#}"));
+                                unsettled.extend(left(self, &sim, record));
+                                continue;
+                            }
+                        }
+                    } else {
+                        String::new()
+                    };
                     // A real client has no atomic receipt. Leave durable
                     // evidence of the attempt first, so a crash during the
                     // call is held as an unknown outcome, never resent.
@@ -2972,7 +2986,7 @@ impl Workspace {
                     let called = if self.preview {
                         Ok(Called::Done(sim.assume(&record.data)))
                     } else {
-                        sim.call(&record.data)
+                        sim.call(&record.data, &calendar)
                     };
                     let known = match &called {
                         Ok(Called::Failed { error, .. }) => crate::provider::outcome(error),
