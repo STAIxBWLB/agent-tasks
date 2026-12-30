@@ -102,7 +102,7 @@ enum CalendarCommand {
     /// With provider: gws only the preview works yet (issue #59).
     // The usage that clap makes repeats the options that were given, also those
     // that do not go together.
-    #[command(verbatim_doc_comment, override_usage = SYNC_USAGE)]
+    #[command(verbatim_doc_comment, override_usage = "atask calendar sync [OPTIONS]")]
     Sync {
         // `run` refuses it together with --simulate or --plan.
         #[arg(long, required_unless_present_any = ["simulate", "plan"])]
@@ -200,20 +200,19 @@ enum GoogleCommand {
     },
 }
 
-const SYNC_USAGE: &str = "atask calendar sync [OPTIONS]";
-
 // CLI Output Standard v1: failures print one `atask: <what>: <why>` line on
 // stderr (each cause joined with ": ") and exit 1. Usage errors stay with
 // clap, which exits 2. MCP reserves stdout for its JSON-RPC stream.
 fn main() -> std::process::ExitCode {
     let cli = Cli::try_parse().unwrap_or_else(|mut error| {
         // clap offers the nearest option, also one that `calendar sync` refuses
-        // beside the others or with provider: gws.
+        // beside the others or with provider: gws. `calendar` offers them too.
         if error
             .get(ContextKind::Usage)
-            .is_some_and(|usage| usage.to_string().contains(SYNC_USAGE))
+            .is_some_and(|usage| usage.to_string().contains(" calendar "))
         {
             error.remove(ContextKind::SuggestedArg);
+            error.remove(ContextKind::Suggested);
         }
         error.exit()
     });

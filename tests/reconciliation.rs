@@ -12473,6 +12473,15 @@ fn calendar_sync_options_that_do_not_go_together_are_a_usage_error() {
         }
         assert!(!error.contains("tip:"), "{args:?}: {error}");
     }
+    // Before `sync` the option is an error of `calendar`.
+    for option in ["--simulat", "--pla"] {
+        let args = ["calendar", option, "sync", "--dry-run"];
+        let out = cli(tmp.path(), &args).output().unwrap();
+        let error = String::from_utf8(out.stderr).unwrap();
+        assert_eq!(out.status.code(), Some(2), "{args:?}: {error}");
+        assert!(error.contains(&format!("'{option}'")), "{error}");
+        assert!(!error.contains("tip:"), "{args:?}: {error}");
+    }
     // Other commands keep the tip of clap.
     let out = cli(tmp.path(), &["google", "drain", "--dry-ru"])
         .output()
