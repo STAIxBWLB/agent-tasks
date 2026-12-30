@@ -4496,6 +4496,23 @@ fn refusal(root: &Path, args: &[&str]) -> String {
     error
 }
 
+// Settings in which the ID of each calendar is also the key of another one.
+// One read-only ID is a key of the default.
+fn collide(root: &Path) {
+    let config = fs::read_to_string(root.join("workspace.config.yaml")).unwrap();
+    let archive = "{ id: archive@calendar.example.invalid }";
+    let writable = format!(
+        "      calendars:\n        team@calendar.example.invalid: {archive}\n        shared@calendar.example.invalid: {archive}\n        person@example.invalid: {{ id: {DEFAULT} }}\n"
+    );
+    let read_only =
+        format!("      read_only:\n        other@calendar.example.invalid: {archive}\n");
+    let changed = config
+        .replacen("      calendars:\n", &writable, 1)
+        .replacen("      read_only:\n", &read_only, 1);
+    assert_eq!(changed.matches("archive@").count(), 3);
+    put(root, "workspace.config.yaml", &changed);
+}
+
 // Issue #19: the gws provider, exercised only through a stub executable in a
 // temp dir. No test runs the real gws binary or reaches an account.
 #[cfg(unix)]
@@ -8246,23 +8263,6 @@ mod gws_recovery {
             }
         }
         assert_eq!(stub.calls().len(), 0);
-    }
-
-    // Settings in which the ID of each calendar is also the key of another one.
-    // One read-only ID is a key of the default.
-    pub(super) fn collide(root: &Path) {
-        let config = fs::read_to_string(root.join("workspace.config.yaml")).unwrap();
-        let archive = "{ id: archive@calendar.example.invalid }";
-        let writable = format!(
-            "      calendars:\n        team@calendar.example.invalid: {archive}\n        shared@calendar.example.invalid: {archive}\n        person@example.invalid: {{ id: {DEFAULT} }}\n"
-        );
-        let read_only =
-            format!("      read_only:\n        other@calendar.example.invalid: {archive}\n");
-        let changed = config
-            .replacen("      calendars:\n", &writable, 1)
-            .replacen("      read_only:\n", &read_only, 1);
-        assert_eq!(changed.matches("archive@").count(), 3);
-        put(root, "workspace.config.yaml", &changed);
     }
 
     // The same ID in another calendar is another event, whether or not a drain
@@ -14381,7 +14381,7 @@ mod note_events {
         put(root, A, &text.replace(DEFAULT, OTHER));
         settle(root, &["--keep", "evt-a", "--forget", "evt-rival"]);
         save(root, LEDGER, &ledger);
-        gws_recovery::collide(root);
+        collide(root);
         waits(root, "nothing here can tell them apart");
     }
 
