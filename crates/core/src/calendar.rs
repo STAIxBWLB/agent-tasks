@@ -163,6 +163,10 @@ impl Ledger {
             id.is_empty() || self.0["events"][id]["calendarId"] == dest,
             "the ledger has no entry for its event {id:?} on its calendar, so nothing shows that atask made this event"
         );
+        ensure!(
+            id.is_empty() || crate::outbox::plausible(id),
+            "the record holds {id:?} as its event, which cannot be a Google ID, so nothing shows which event its call changed"
+        );
         // A receipt follows an event to the note that links it now. An insert has
         // no event yet, so one with an entry elsewhere belongs to that note.
         if let Some(event) = event.filter(|_| id.is_empty()) {
@@ -175,15 +179,18 @@ impl Ledger {
         Ok(())
     }
 
-    /// A note has one event at most, on whatever calendars. The checks of a
-    /// receipt look at the calendar of the record only.
-    pub fn check_no_other_calendar(&self, sim: &Simulation, r: &Value, note: &str) -> Result<()> {
-        let dest = Self::destination(sim, r)?;
+    /// A note has one event at most, on whatever calendars and however an entry
+    /// spells its path. The checks of a receipt look at the calendar of the
+    /// record and at the path as written only.
+    pub fn check_only_event(&self, ws: &Workspace, note: &str, id: &str) -> Result<()> {
+        let file = ws.identity(note);
         let mut events = self.0["events"].as_object().unwrap().iter();
-        let other = events.find(|(_, e)| e["relPath"] == note && e["calendarId"] != dest);
+        let other = events.find(|(event, entry)| {
+            *event != id && ws.identity(entry["relPath"].as_str().unwrap()) == file
+        });
         if let Some((event, entry)) = other {
             bail!(
-                "calendar note {note:?} already has event {event:?} on calendar {} in the ledger, and this confirmation would give it a second event",
+                "calendar note {note:?} already has event {event:?} on calendar {} in the ledger, and a note has one event at most. This record is for event {id:?}",
                 entry["calendarId"]
             );
         }

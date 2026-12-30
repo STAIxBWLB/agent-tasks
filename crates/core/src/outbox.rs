@@ -1005,7 +1005,7 @@ impl Record {
 }
 
 /// Whether this can be an ID of Google. A quoted one is malformed.
-fn plausible(id: &str) -> bool {
+pub(crate) fn plausible(id: &str) -> bool {
     let quoted = ['"', '\'']
         .iter()
         .any(|q| id.starts_with(*q) && id.ends_with(*q));
@@ -2213,12 +2213,16 @@ impl Workspace {
         };
         let replay = ws.check_apply(sim, &ledger, record, Some(result.clone()), true)?;
         if let Replay::Apply { targets, .. } = replay
-            && record.calendar()
-            && record.new_insert()
+            && r["op"] == "calendarUpsert"
         {
-            for note in &targets {
-                ledger.check_no_other_calendar(sim, r, note)?;
-            }
+            // A receipt that waits follows its event to a note that moved. A new
+            // one is saved only while the note is where the change was queued.
+            let path = r["taskPath"].as_str().unwrap();
+            ensure!(
+                targets == [path],
+                "the note of this change is not at {path:?}, and {targets:?} links the event now"
+            );
+            ledger.check_only_event(&ws, path, &result)?;
         }
         Ok(result)
     }

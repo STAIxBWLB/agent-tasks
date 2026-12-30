@@ -7515,17 +7515,73 @@ mod gws_recovery {
         unconfirmed(root, &id, PLAIN, "receipt event evt-odd has a conflicting");
         let (_outer, after) = copy(root);
         ends(&after, &id, true);
-        // The receipt binds the event to the path the note has moved to.
-        let (_outer, moved) = copy(root);
-        fs::remove_file(moved.join(ONE)).unwrap();
-        put(&moved, TWO, &linked(TIMED, FOUND));
-        settles(&moved, &id, FOUND).unwrap();
-        save(&moved, LEDGER, &foreign(TWO));
-        unconfirmed(&moved, &id, FOUND, &second(TWO));
+        // An entry can spell the path in another way, where that is one file.
+        let other = "tasks/active/ONE.md";
+        for ledger in [entry(other), foreign(other)] {
+            save(root, LEDGER, &ledger);
+            if root.join(other).exists() {
+                unconfirmed(root, &id, FOUND, &second(ONE));
+            } else {
+                settles(root, &id, FOUND).unwrap();
+            }
+        }
         fs::remove_file(root.join(LEDGER)).unwrap();
         put(root, ONE, &linked(TIMED, PLAIN));
         unconfirmed(root, &id, FOUND, "note now points at another event");
         settles(root, &id, PLAIN).unwrap();
+    }
+
+    // A drain follows the event of a waiting receipt to a note that moved. A new
+    // confirmation waits until the note is back.
+    #[test]
+    fn a_change_is_confirmed_only_while_its_note_is_at_its_path() {
+        for (op, remote) in [("calendar insert", FOUND), ("calendar patch", ODD)] {
+            let stub = Stub::new();
+            let (tmp, id) = pending(op, &stub);
+            let root = tmp.path();
+            let mut record = get(root, &record_path(&id));
+            record["status"] = json!("syncing");
+            record["attempts"] = json!(1);
+            save(root, &record_path(&id), &record);
+            let note = fs::read_to_string(root.join(ONE)).unwrap();
+            fs::remove_file(root.join(ONE)).unwrap();
+            let bound = if op.ends_with("insert") {
+                linked(TIMED, remote)
+            } else {
+                note.clone()
+            };
+            put(root, MOVED, &bound);
+            let why = format!("the note of this change is not at {ONE:?}, and [{MOVED:?}] links");
+            unconfirmed(root, &id, remote, &why);
+            fs::remove_file(root.join(MOVED)).unwrap();
+            put(root, ONE, &note);
+            settles(root, &id, remote).unwrap();
+        }
+    }
+
+    // Nothing shows which event a call with a damaged ID changed, also where the
+    // ledger and the note have the same one.
+    #[test]
+    fn a_calendar_change_with_a_damaged_event_id_is_not_confirmed() {
+        const QUOTED: &str = "\"evt-odd\"";
+        for op in ["calendar patch", "calendar delete"] {
+            let stub = Stub::new();
+            let (tmp, id) = pending(op, &stub);
+            let root = tmp.path();
+            let mut record = get(root, &record_path(&id));
+            record["status"] = json!("syncing");
+            record["attempts"] = json!(1);
+            record["googleTaskId"] = json!(QUOTED);
+            save(root, &record_path(&id), &record);
+            let mut ledger = get(root, LEDGER);
+            let entry = ledger["events"][ODD].clone();
+            ledger["events"] = json!({ (QUOTED): entry });
+            save(root, LEDGER, &ledger);
+            if op == "calendar patch" {
+                put(root, ONE, &linked(TIMED, &format!("'{QUOTED}'")));
+            }
+            unconfirmed(root, &id, QUOTED, "the record holds \"\\\"evt-odd");
+        }
     }
 
     // The receipt of another change can still move what a confirmation reads, so
@@ -7605,6 +7661,18 @@ mod gws_recovery {
                 |root, _| {
                     let mut ledger = get(root, LEDGER);
                     ledger["events"]["evt-2"] = ledger["events"][ODD].clone();
+                    save(root, LEDGER, &ledger);
+                },
+            ),
+            (
+                "calendar patch",
+                "event of the note on another calendar",
+                false,
+                |root, _| {
+                    let mut ledger = get(root, LEDGER);
+                    let mut entry = ledger["events"][ODD].clone();
+                    entry["calendarId"] = json!("elsewhere@example.com");
+                    ledger["events"]["evt-2"] = entry;
                     save(root, LEDGER, &ledger);
                 },
             ),
