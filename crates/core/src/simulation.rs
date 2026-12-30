@@ -556,7 +556,13 @@ fn a_calendar_change_goes_to_the_calendar_that_the_checks_resolved() {
             assert_eq!(called, Called::Done("evt".into()));
             let params: Value = serde_json::from_str(&fs::read_to_string(&sent).unwrap()).unwrap();
             assert_eq!(params["calendarId"], "team@example.com", "{op} {saved}");
-            // The receipt belongs to the record as it was saved.
+            // The receipt belongs to the record as it was saved. `receipt` also
+            // takes the one of an insert for a later record of its event.
+            let Backend::Gws(gws) = &sim.backend else {
+                unreachable!()
+            };
+            let staged = gws.receipt(record["id"].as_str().unwrap()).unwrap();
+            assert_eq!(staged["intent"], intent(&record));
             assert_eq!(sim.receipt(&record).unwrap().as_deref(), Some("evt"));
         }
     }

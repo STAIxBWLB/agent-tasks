@@ -89,18 +89,42 @@ const APPROVE: &str = " google approve --intent ";
 const SHOW_NEXT: &str = "Then run google drain --dry-run again, which shows the next step.";
 // Said with every hold of a change whose saved event has no ledger entry.
 #[cfg(unix)]
-const UNSENT: &str = "atask changes no event with provider: gws yet, it confirms no change of one, and no approval or option lifts that (issue #59). To give this change up instead, follow \"Ending a record\" in docs/live-run.md";
+const UNSENT: &str = "atask changes no event with provider: gws yet, and no approval or option lifts that (issue #59)";
 #[cfg(unix)]
 const NOT_YET: &str = "atask changes no event with provider: gws yet";
 /// The one reason of a calendar change without a receipt, with provider: gws.
+/// It offers the confirmation, and leaves to the command whether it takes that.
 #[cfg(unix)]
-fn calendar_hold(id: &str, unknown: bool) -> String {
-    let call = if unknown {
-        "Its gws call may or may not have been applied. "
-    } else {
-        ""
+fn calendar_hold(root: &Path, id: &str, unknown: bool) -> String {
+    let record = get(root, &record_path(id));
+    let gone = record["op"] == "calendarDelete"
+        && record["status"] != "prepared"
+        && (record["lastError"].as_str())
+            .is_some_and(|e| e.starts_with("provider_rejected_not_found: Google"));
+    let give_up = "To give this change up instead, follow \"Ending a record\" in docs/live-run.md";
+    let (call, check, item) = match (unknown, gone) {
+        (true, _) => (
+            "Its gws call may or may not have been applied",
+            "First follow steps 1 to 3 of \"Recovering an uncertain live call\" in docs/live-run.md. If the change was applied",
+            "the ID of the event it changed",
+        ),
+        (false, true) => (
+            "The provider did not find the event it deletes",
+            "Check the calendarId and the googleTaskId in google status, and that the gws login can open that calendar. If all of that is right and only the event is gone",
+            "that googleTaskId",
+        ),
+        (false, false) => return format!("record {id} is held. {UNSENT}. {give_up}"),
     };
-    format!("record {id} is held. {call}{UNSENT}")
+    let name = name_of(root, id);
+    let place = root.canonicalize().unwrap().display().to_string();
+    let command = format!(
+        "atask --workspace '{}' google confirm --intent {} --remote-id=\"$REMOTE_ID\" -- {id}",
+        place.replace('\'', r"'\''"),
+        name.split_once('=').unwrap().1
+    );
+    format!(
+        "record {id} is held. {call}. {UNSENT}. {check}, set REMOTE_ID to {item} and run `{command}`, then google drain --dry-run --settle-only and google drain --settle-only with the name it shows for {id}. google confirm checks the record, the notes and the ledger first, and says why if it does not take the record. {give_up}"
+    )
 }
 const NO_APPROVAL: &str = "As it is now, it cannot be approved, because ";
 #[cfg(unix)]
@@ -5295,7 +5319,7 @@ fn gws_holds_an_earlier_wording_like_the_present_one() {
         shown,
         format!(
             "provider_permission_denied: the signed-in account may not change this event or calendar. Nothing was applied. {}",
-            UNSENT.split_once(". ").unwrap().0
+            UNSENT
         )
     );
 }
@@ -5897,25 +5921,45 @@ mod gws_recovery {
     }
 
     fn confirm(root: &Path, id: &str, remote: &str) -> Result<(), String> {
+        let name = name_of(root, id);
         let command = format!(
             "atask --workspace . google confirm --intent {} --remote-id=\"$REMOTE_ID\" -- {id}",
-            intent(root)
+            name.split_once('=').unwrap().1
         );
         shell(root, &command, remote)
     }
 
-    // No calendar change is confirmed, whatever ID is given (issue #59).
-    fn unconfirmed(root: &Path, id: &str, hold: &str) {
+    // Tries the confirmation of a calendar change in a copy. A record that the
+    // command takes settles in the next drain without a call, and is not taken
+    // twice. A refusal changes nothing, and that record can still be ended.
+    fn settles(root: &Path, id: &str, remote: &str) -> Result<(), String> {
+        let (_outer, copied) = copy(root);
+        let root = copied.as_path();
         let before = snapshot(root);
-        for remote in [FOUND, ODD, ""] {
-            let error = confirm(root, id, remote).unwrap_err();
-            assert_eq!(
-                error.trim_end(),
-                format!("atask: record {id} cannot be confirmed, so nothing was changed. {hold}")
-            );
+        if let Err(error) = confirm(root, id, remote) {
+            assert_eq!(snapshot(root), before, "{error}");
+            ends(root, id, true);
+            return Err(error);
         }
-        assert_eq!(snapshot(root), before);
+        let (saved, calls) = (snapshot(root), call_count(root));
+        assert!(confirm(root, id, remote).is_err());
+        assert_eq!(snapshot(root), saved);
+        let report = viewed(root, SETTLE_ONLY, &[&name_of(root, id)]);
+        assert_eq!(report["synced"], json!([id]), "{report}");
+        assert_eq!(call_count(root), calls);
+        Ok(())
     }
+
+    // The refusal of a record that may have been applied, with its cause.
+    fn unconfirmed(root: &Path, id: &str, remote: &str, cause: &str) {
+        let error = settles(root, id, remote).unwrap_err();
+        let start = format!(
+            "atask: record {id} cannot be confirmed as it is, so nothing was changed. Keep it held and run google drain --dry-run, which shows the ways on. To give this change up instead, follow \"Ending a record\" in docs/live-run.md. Cause: {cause}"
+        );
+        assert!(error.starts_with(&start), "{error}");
+    }
+    const UNTRACKED: &str = "the ledger has no entry for its event";
+    const KEYED: &str = "the record names its calendar by the key";
 
     fn table(op: &str) {
         let stub = Stub::new();
@@ -5998,12 +6042,18 @@ mod gws_recovery {
                 let (_outer, root) = stuck(status, marker);
                 let text = refusal(&root, &retry);
                 if op.starts_with("calendar") {
-                    // One text, whatever the marker says, and no way to
-                    // confirm (issue #59). The record can be ended.
-                    let hold = calendar_hold(&id, true);
+                    // One text, whatever the marker says. The command takes
+                    // what the ledger has an entry for. The record can be ended.
+                    let hold = calendar_hold(&root, &id, true);
                     assert_eq!(text.trim_end(), format!("atask: {hold}"), "{at}");
                     let calls = stub.calls().len();
-                    unconfirmed(&root, &id, &hold);
+                    if op == "calendar unbound" {
+                        unconfirmed(&root, &id, remote, UNTRACKED);
+                    } else {
+                        settles(&root, &id, remote).unwrap_or_else(|e| panic!("{at}: {e}"));
+                        let other = settles(&root, &id, "").unwrap_err();
+                        assert!(other.contains("remote ID for"), "{at}: {other}");
+                    }
                     held(&root, &id, &hold);
                     ends(&root, &id, true);
 
@@ -6016,7 +6066,7 @@ mod gws_recovery {
                     // Without that error nothing in the record tells of a call,
                     // but the release of a delete with no attempts marks it.
                     let marked = op == "calendar delete" && *status != "ready" && attempts == 0;
-                    let hold = calendar_hold(&id, marked);
+                    let hold = calendar_hold(&root, &id, marked);
                     assert_eq!(
                         held_reason(&viewed_drain(&root, &[]), &id),
                         Some(hold),
@@ -6202,7 +6252,7 @@ mod gws_recovery {
                 if op != "task complete" {
                     assert_eq!(
                         why,
-                        calendar_hold(&id, status == "syncing"),
+                        calendar_hold(root, &id, status == "syncing"),
                         "{op}, {status}"
                     );
                     let plan = ok(root, PREVIEW);
@@ -6422,11 +6472,6 @@ mod gws_recovery {
                     assert_eq!(get(root, &file), record, "{op}");
                     assert_eq!(stub.calls().len(), sent, "{op}");
 
-                    if applied && op.starts_with("calendar") {
-                        unconfirmed(root, &id, &calendar_hold(&id, true));
-                        ends(root, &id, true);
-                        continue;
-                    }
                     if applied {
                         let remote = if op.ends_with("insert") { FOUND } else { ODD };
                         confirm(root, &id, remote).unwrap();
@@ -6485,10 +6530,6 @@ mod gws_recovery {
                     assert_eq!(get(&root, &file), record, "{at}");
                     assert_eq!(stub.calls().len(), sent, "{at}");
 
-                    if end == "confirm" && op.starts_with("calendar") {
-                        unconfirmed(&root, &id, &calendar_hold(&id, true));
-                        continue;
-                    }
                     if end == "release" {
                         record.as_object_mut().unwrap().remove("lastError");
                         save(&root, &file, &record);
@@ -6622,8 +6663,11 @@ mod gws_recovery {
                 assert!(why.contains(cause), "{report}");
                 let shown = planned(root, id, &report["held"][id]);
                 assert_eq!(plan["held"][id], shown, "{error}");
-                super::no_release_step(why);
             }
+            super::no_release_step(report["held"]["c"].as_str().unwrap());
+            // The hold of the other leaves it to the command, which takes no
+            // record before the receipt is settled.
+            unconfirmed(root, "b", FOUND, "record z has a receipt");
         }
     }
 
@@ -6661,7 +6705,10 @@ mod gws_recovery {
             let row = rows.iter().find(|r| r["id"] == "c").unwrap();
             let why = row["reason"].as_str().unwrap();
             assert_eq!(plan["held"]["d"], pointer("d"));
-            assert_eq!(held_reason(&view, "d"), Some(calendar_hold("d", false)));
+            assert_eq!(
+                held_reason(&view, "d"),
+                Some(calendar_hold(root, "d", false))
+            );
             assert!(why.contains("record b no longer matches"), "{why}");
             assert_eq!(why.contains("--settle-only"), !is_web, "{why}");
             if is_web {
@@ -7006,7 +7053,7 @@ mod gws_recovery {
         assert_eq!(plan["held"], all_planned(root, &report["held"]));
         assert!(report["held"][&first].is_string(), "{report}");
         let why = report["held"]["second"].as_str().unwrap();
-        assert_eq!(why, calendar_hold("second", false));
+        assert_eq!(why, calendar_hold(root, "second", false));
         assert_eq!(get(root, &record_path("second")), retry);
         assert_eq!(stub.calls().len(), sent);
         assert!(!root.join(LEDGER).exists());
@@ -7220,9 +7267,10 @@ mod gws_recovery {
         assert_eq!(stub.calls().len(), 2);
     }
 
-    // A delete is held alike with and without the ledger entry of its event.
+    // A delete is held alike with and without the ledger entry of its event, but
+    // only the entry shows that atask made the event.
     #[test]
-    fn a_calendar_delete_is_not_confirmed_with_or_without_its_ledger_entry() {
+    fn a_calendar_delete_is_confirmed_only_with_its_ledger_entry() {
         let stub = Stub::new();
         let (tmp, id) = pending("calendar delete", &stub);
         let root = tmp.path();
@@ -7232,12 +7280,12 @@ mod gws_recovery {
         record["lastError"] = json!(MARKERS[0]);
         save(root, &record_path(&id), &record);
         let calls = stub.calls().len();
-        let hold = calendar_hold(&id, true);
-        for ledger in [get(root, LEDGER), json!({"schema":1,"events":{}})] {
-            save(root, LEDGER, &ledger);
-            unconfirmed(root, &id, &hold);
-            assert_eq!(held_reason(&run(root, VIEW), &id), Some(hold.clone()));
-        }
+        let hold = calendar_hold(root, &id, true);
+        settles(root, &id, ODD).unwrap();
+        assert_eq!(held_reason(&run(root, VIEW), &id), Some(hold.clone()));
+        save(root, LEDGER, &json!({"schema":1,"events":{}}));
+        unconfirmed(root, &id, ODD, UNTRACKED);
+        assert_eq!(held_reason(&run(root, VIEW), &id), Some(hold));
         assert_eq!(stub.calls().len(), calls);
     }
 
@@ -7420,7 +7468,213 @@ mod gws_recovery {
             .to_owned()
     }
 
-    // Everything the command refuses, and with it every change of an event.
+    // An insert returned its ID only to the call that was lost. What the note or
+    // the ledger already names for the path is the one ID that can settle.
+    #[test]
+    fn an_applied_insert_is_confirmed_only_with_an_event_that_fits() {
+        let stub = Stub::new();
+        let (tmp, id) = pending("calendar insert", &stub);
+        let root = tmp.path();
+        let mut record = get(root, &record_path(&id));
+        record["status"] = json!("syncing");
+        record["attempts"] = json!(1);
+        save(root, &record_path(&id), &record);
+        settles(root, &id, FOUND).unwrap();
+        for no_id in ["", "a b", ODD] {
+            unconfirmed(root, &id, no_id, "remote ID for ");
+        }
+        let entry = |path: &str| {
+            let mut ledger = parse(TRACKED)["ledger"].clone();
+            let mut entry = ledger["events"]["evt-a"].clone();
+            entry["relPath"] = json!(path);
+            ledger["events"] = json!({ (PLAIN): entry });
+            ledger
+        };
+        // The person may name an event that another note has.
+        save(root, LEDGER, &entry(TWO));
+        settles(root, &id, FOUND).unwrap();
+        unconfirmed(
+            root,
+            &id,
+            PLAIN,
+            "event \"evt-odd\" already has a ledger entry",
+        );
+        save(root, LEDGER, &entry(ONE));
+        unconfirmed(root, &id, FOUND, "calendar note");
+        settles(root, &id, PLAIN).unwrap();
+        // A note has one event at most, also over two calendars.
+        let foreign = |path: &str| {
+            let mut ledger = entry(path);
+            ledger["events"][PLAIN]["calendarId"] = json!("elsewhere@example.com");
+            ledger
+        };
+        let second =
+            |path: &str| format!("calendar note {path:?} already has event {PLAIN:?} on calendar");
+        save(root, LEDGER, &foreign(ONE));
+        unconfirmed(root, &id, FOUND, &second(ONE));
+        unconfirmed(root, &id, PLAIN, "receipt event evt-odd has a conflicting");
+        let (_outer, after) = copy(root);
+        ends(&after, &id, true);
+        // An entry can spell the path in another way, where that is one file.
+        let other = "tasks/active/ONE.md";
+        for ledger in [entry(other), foreign(other)] {
+            save(root, LEDGER, &ledger);
+            if root.join(other).exists() {
+                unconfirmed(root, &id, FOUND, &second(ONE));
+            } else {
+                settles(root, &id, FOUND).unwrap();
+            }
+        }
+        fs::remove_file(root.join(LEDGER)).unwrap();
+        put(root, ONE, &linked(TIMED, PLAIN));
+        unconfirmed(root, &id, FOUND, "note now points at another event");
+        settles(root, &id, PLAIN).unwrap();
+    }
+
+    // A drain follows the event of a waiting receipt to a note that moved. A new
+    // confirmation waits until the note is back.
+    #[test]
+    fn a_change_is_confirmed_only_while_its_note_is_at_its_path() {
+        for (op, remote) in [("calendar insert", FOUND), ("calendar patch", ODD)] {
+            let stub = Stub::new();
+            let (tmp, id) = pending(op, &stub);
+            let root = tmp.path();
+            let mut record = get(root, &record_path(&id));
+            record["status"] = json!("syncing");
+            record["attempts"] = json!(1);
+            save(root, &record_path(&id), &record);
+            let note = fs::read_to_string(root.join(ONE)).unwrap();
+            fs::remove_file(root.join(ONE)).unwrap();
+            let bound = if op.ends_with("insert") {
+                linked(TIMED, remote)
+            } else {
+                note.clone()
+            };
+            put(root, MOVED, &bound);
+            let why = format!("the note of this change is not at {ONE:?}, and [{MOVED:?}] links");
+            unconfirmed(root, &id, remote, &why);
+            fs::remove_file(root.join(MOVED)).unwrap();
+            put(root, ONE, &note);
+            settles(root, &id, remote).unwrap();
+        }
+    }
+
+    // Nothing shows which event a call with a damaged ID changed, also where the
+    // ledger and the note have the same one.
+    #[test]
+    fn a_calendar_change_with_a_damaged_event_id_is_not_confirmed() {
+        const QUOTED: &str = "\"evt-odd\"";
+        for op in ["calendar patch", "calendar delete"] {
+            let stub = Stub::new();
+            let (tmp, id) = pending(op, &stub);
+            let root = tmp.path();
+            let mut record = get(root, &record_path(&id));
+            record["status"] = json!("syncing");
+            record["attempts"] = json!(1);
+            record["googleTaskId"] = json!(QUOTED);
+            save(root, &record_path(&id), &record);
+            let mut ledger = get(root, LEDGER);
+            let entry = ledger["events"][ODD].clone();
+            ledger["events"] = json!({ (QUOTED): entry });
+            save(root, LEDGER, &ledger);
+            if op == "calendar patch" {
+                put(root, ONE, &linked(TIMED, &format!("'{QUOTED}'")));
+            }
+            unconfirmed(root, &id, QUOTED, "the record holds \"\\\"evt-odd");
+            if op == "calendar delete" {
+                record["googleTaskId"] = json!("");
+                for error in [MARKERS[0], GONE] {
+                    record["status"] = json!("authBlocked");
+                    record["lastError"] = json!(error);
+                    save(root, &record_path(&id), &record);
+                    unconfirmed(root, &id, "", UNTRACKED);
+                }
+            }
+        }
+    }
+
+    // The receipt of another change can still move what a confirmation reads, so
+    // it is settled first, whatever its ID or its note is.
+    #[test]
+    fn a_waiting_receipt_comes_before_a_confirmation() {
+        for op in ["calendar patch", "calendar insert", "calendar delete"] {
+            for (other, path) in [("0", ONE), ("0", TWO), ("zz", ONE), ("zz", TWO)] {
+                let at = format!("{op}, {other}, {path}");
+                let stub = Stub::new();
+                let (tmp, id) = pending(op, &stub);
+                let root = tmp.path();
+                put(root, TWO, TIMED);
+                let mut record = get(root, &record_path(&id));
+                record["status"] = json!("syncing");
+                record["attempts"] = json!(1);
+                save(root, &record_path(&id), &record);
+                let remote = if op == "calendar insert" { FOUND } else { ODD };
+                settles(root, &id, remote).unwrap_or_else(|e| panic!("{at}: {e}"));
+                save(root, &record_path(other), &insert_record(true, other, path));
+                leave_receipt(root, other, PLAIN);
+                let hold = calendar_hold(root, &id, true);
+                for drain in [DRAIN, SETTLE_ONLY] {
+                    let report = viewed(root, drain, &[&name_of(root, &id)]);
+                    let why = report["held"][&id].as_str().unwrap();
+                    assert_eq!(why, hold, "{at}: {report}");
+                }
+                unconfirmed(root, &id, remote, &format!("record {other} has a receipt"));
+                let (_outer, after) = copy(root);
+                let settled = viewed(&after, SETTLE_ONLY, &[&name_of(&after, other)]);
+                if path == TWO {
+                    assert_eq!(settled["synced"], json!([other]), "{at}: {settled}");
+                    settles(&after, &id, remote).unwrap_or_else(|e| panic!("{at}: {e}"));
+                }
+                // Either way one of the two can be given up.
+                ends(&after, &id, true);
+            }
+        }
+    }
+
+    // The reason of each waiting delete is looked up beside the other one, also
+    // while a claim can replace it.
+    #[test]
+    fn two_waiting_deletes_and_a_claim_refuse_a_confirmation() {
+        let stub = Stub::new();
+        let (tmp, id) = pending("calendar patch", &stub);
+        let root = tmp.path();
+        let mut record = get(root, &record_path(&id));
+        record["status"] = json!("syncing");
+        record["attempts"] = json!(1);
+        save(root, &record_path(&id), &record);
+        put(
+            root,
+            TWO,
+            "---\ntitle: T\nstatus: active\ntaskId: t2\n---\n",
+        );
+        let claim = json!({"taskId":"t2","taskPath":TWO,"lifecycle":"active"});
+        save(root, ".maru/task-execution/t2.json", &claim);
+        for (other, event) in [("0", "evt-0"), ("1", "evt-1")] {
+            let mut delete = insert_record(true, other, "tasks/active/gone.md");
+            delete["op"] = json!("calendarDelete");
+            delete["googleTaskId"] = json!(event);
+            delete["status"] = json!("authBlocked");
+            delete["attempts"] = json!(1);
+            delete["lastError"] = json!(GONE);
+            save(root, &record_path(other), &delete);
+        }
+        for (other, event) in [("0", "evt-0"), ("1", "evt-1")] {
+            leave_receipt(root, other, event);
+        }
+        unconfirmed(root, &id, ODD, "record 0 has a receipt");
+        for (other, event) in [("0", "evt-0"), ("1", "evt-1")] {
+            assert!(confirm(root, other, event).is_err());
+        }
+        viewed(
+            root,
+            SETTLE_ONLY,
+            &[&name_of(root, "0"), &name_of(root, "1")],
+        );
+        settles(root, &id, ODD).unwrap();
+    }
+
+    // Of a task the command is offered only where it takes the record. The hold of
+    // a calendar change leaves that to the command.
     #[test]
     fn a_confirmation_is_offered_only_after_all_its_checks() {
         type Change = fn(&Path, &mut Value);
@@ -7434,7 +7688,7 @@ mod gws_recovery {
             put(root, TWO, &note);
         }
         let cases: &[(&str, &str, bool, Change)] = &[
-            ("calendar patch", "as it is", false, |_, _| {}),
+            ("calendar patch", "as it is", true, |_, _| {}),
             (
                 "calendar patch",
                 "entry of another note",
@@ -7463,17 +7717,29 @@ mod gws_recovery {
             ),
             (
                 "calendar patch",
+                "event of the note on another calendar",
+                false,
+                |root, _| {
+                    let mut ledger = get(root, LEDGER);
+                    let mut entry = ledger["events"][ODD].clone();
+                    entry["calendarId"] = json!("elsewhere@example.com");
+                    ledger["events"]["evt-2"] = entry;
+                    save(root, LEDGER, &ledger);
+                },
+            ),
+            (
+                "calendar patch",
                 "calendar named by its key",
                 false,
                 |_, r| {
                     r["calendarId"] = json!("team");
                 },
             ),
-            ("calendar insert", "as it is", false, |_, _| {}),
+            ("calendar insert", "as it is", true, |_, _| {}),
             ("calendar insert", "note missing", false, |root, _| {
                 fs::remove_file(root.join(ONE)).unwrap();
             }),
-            ("calendar insert", "note linked", false, |root, _| {
+            ("calendar insert", "note linked", true, |root, _| {
                 put(root, ONE, &linked(TIMED, "evt-1"));
             }),
             ("calendar insert", "impossible link", false, |root, _| {
@@ -7532,11 +7798,11 @@ mod gws_recovery {
                     put(root, TWO, "---\nbase: &b {x: 1}\n<<: *b\n---\n");
                 },
             ),
-            ("calendar delete", "as it is", false, |_, _| {}),
+            ("calendar delete", "as it is", true, |_, _| {}),
             (
                 "calendar delete",
                 "second event of the note",
-                false,
+                true,
                 |root, _| {
                     rival(root);
                 },
@@ -7583,8 +7849,12 @@ mod gws_recovery {
             } else {
                 [false; 5]
             };
-            let mut expected = [*fits; 5];
-            expected[1] = false;
+            // The hold of a calendar change always offers the command, which
+            // says why if it does not take the record. The refusal to end one
+            // has asked it.
+            let calendar = op.starts_with("calendar");
+            let shown = *fits || (calendar && readable);
+            let expected = [shown, false, shown, *fits, shown];
             assert_eq!(offered, expected, "{at}");
             if *fits {
                 let why = if op.ends_with("insert") {
@@ -7618,7 +7888,6 @@ mod gws_recovery {
             "calendar patch",
         ] {
             let (template, id) = pending(op, &stub);
-            // Nothing confirms a calendar change, whatever the ledger has of it.
             let calendar = op.starts_with("calendar");
             for (status, error) in [
                 ("syncing", None),
@@ -7675,11 +7944,11 @@ mod gws_recovery {
                     let accepted = confirm(&copied, &id, ODD);
                     let open = status == "syncing"
                         || matches!(error, Some(e) if e.is_empty() || e == MARKERS[0])
-                        || (error == Some(GONE) && op == "task delete");
-                    assert_eq!(accepted.is_ok(), !calendar && open, "{at}: {accepted:?}");
-                    let mut expected = [accepted.is_ok(); 5];
-                    expected[1] = false;
-                    assert_eq!(offers, expected, "{at}");
+                        || (error == Some(GONE) && op.ends_with("delete"));
+                    let fits = open && bound == "here";
+                    assert_eq!(accepted.is_ok(), fits, "{at}: {accepted:?}");
+                    // Only the command reads the ledger for a calendar change.
+                    assert_eq!(offers, [open, false, open, fits, open], "{at}");
                     assert_eq!(snapshot(root), before, "{at}");
                     // What cannot be confirmed can be given up.
                     if calendar {
@@ -8041,9 +8310,21 @@ mod gws_recovery {
                     let shown = planned(root, &id, &json!(view));
                     assert_eq!(run(root, PREVIEW)["held"][&id], shown, "{at}");
                     assert_eq!(view.contains("execution claim"), same, "{at}: {view}");
-                    let hold = calendar_hold(&id, false);
+                    let hold = calendar_hold(root, &id, false);
                     assert_eq!(view == hold, !same, "{at}: {view}");
-                    unconfirmed(root, &id, &view);
+                    let error = settles(root, &id, ODD).unwrap_err();
+                    let cause = if same {
+                        "execution claim"
+                    } else if saved == MISSING {
+                        "missing calendarId"
+                    } else if target != DEFAULT {
+                        "calendar_destination_"
+                    } else if saved != target {
+                        KEYED
+                    } else {
+                        UNTRACKED
+                    };
+                    assert!(error.contains(cause), "{at}: {error}");
                 }
             }
         }
@@ -8320,7 +8601,7 @@ mod gws_recovery {
                 let before = snapshot(root);
                 let report = held(root, &id, UNSENT);
                 let why = report["held"][&id].as_str().unwrap();
-                assert_eq!(why, calendar_hold(&id, !error.is_null()), "{at}");
+                assert_eq!(why, calendar_hold(root, &id, !error.is_null()), "{at}");
                 // No state of the notes changes that it stays held.
                 for cause in ["duplicate backref", "is inactive", "all-day", "local time"] {
                     assert!(!why.contains(cause), "{at}: {why}");
@@ -8341,7 +8622,8 @@ mod gws_recovery {
                     assert!(text.contains(UNSENT), "{at}: {text}");
                     let unknown = text.contains("may or may not have been applied");
                     assert_eq!(unknown, !error.is_null(), "{at}: {text}");
-                    for step in [APPROVE, "google confirm", "link it", SHOW_NEXT, NO_APPROVAL] {
+                    assert_eq!(text.contains("google confirm"), unknown, "{at}: {text}");
+                    for step in [APPROVE, "link it", SHOW_NEXT, NO_APPROVAL] {
                         assert!(!text.contains(step), "{step}, {at}: {text}");
                     }
                 }
@@ -8451,9 +8733,9 @@ mod gws_recovery {
         record["lastError"] = json!(MARKERS[0]);
         save(root, &record_path(&id), &record);
         fs::remove_file(root.join(ONE)).unwrap();
-        let hold = calendar_hold(&id, true);
+        let hold = calendar_hold(root, &id, true);
         assert_eq!(held(root, &id, &hold)["held"][&id], hold);
-        unconfirmed(root, &id, &hold);
+        unconfirmed(root, &id, ODD, UNTRACKED);
         let record = web(record);
         save(root, &record_path(&id), &record);
         let report = held(root, &id, LEAVE);
@@ -9274,7 +9556,8 @@ mod gws_recovery {
                 record["status"] = json!("syncing");
                 record["attempts"] = json!(1);
                 save(root, &record_path(&id), &record);
-                unconfirmed(root, &id, &calendar_hold(&id, true));
+                let remote = if op == "calendar insert" { FOUND } else { ODD };
+                unconfirmed(root, &id, remote, KEYED);
                 assert_eq!(call_count(root), calls);
                 ends(root, &id, true);
             }
@@ -9874,14 +10157,18 @@ mod gws_recovery {
                 ledger["events"]["unrelated"] = entry;
                 save(root, LEDGER, &ledger);
                 refused(root, PREVIEW, "calendar");
-                let hold = calendar_hold(&id, earlier == MARKERS[0]);
+                let hold = calendar_hold(root, &id, earlier == MARKERS[0]);
                 for options in [&[][..], &["--not-applied"], &["--new-item"]] {
                     not_approved(root, &id, options, &format!("Cause: {hold}"));
                 }
                 let intent = name_of(root, &id);
                 let intent = intent.split_once('=').unwrap().1;
                 let confirm = ["google", "confirm", "--intent", intent, "--remote-id=item"];
-                let why = format!("nothing was changed. {hold}");
+                let why = if hold.contains("google confirm") {
+                    "nothing was changed. Keep it held".to_owned()
+                } else {
+                    format!("nothing was changed. {hold}")
+                };
                 shipped_refused(root, &[&confirm[..], &[id.as_str()]].concat(), &why);
                 // A settled one is answered as such, also without a receipt.
                 let saved = get(root, &record_path(&id));
@@ -10221,7 +10508,7 @@ mod gws_recovery {
             record["attempts"] = json!(attempts);
             record["lastError"] = error;
             save(root, &record_path(&id), &record);
-            let hold = calendar_hold(&id, false);
+            let hold = calendar_hold(root, &id, false);
             assert_eq!(one_reason(&at), hold, "{at}");
         }
         // Nor do these say more: the record names its calendar by a key, or its
@@ -10272,11 +10559,19 @@ mod gws_recovery {
             record[field] = json!(value);
             save(root, &record_path(&id), &record);
             let hold = one_reason(&at);
-            assert_eq!(hold, calendar_hold(&id, error != json!(GONE)), "{at}");
+            assert_eq!(hold, calendar_hold(root, &id, error != json!(GONE)), "{at}");
             let old = "0".repeat(64);
             let item = format!("--remote-id={ODD}");
             let confirm = ["google", "confirm", "--intent", &old, &item, "--", &id];
-            shipped_refused(root, &confirm, &hold);
+            shipped_refused(root, &confirm, "changed since its intent was shown");
+            // The delete that waits can change the ledger, so it comes first.
+            let keyed = field == "calendarId";
+            let remote = if keyed { ODD } else { value };
+            unconfirmed(root, &id, remote, &format!("record {delete} has a receipt"));
+            let (_outer, alone) = copy(root);
+            fs::remove_file(alone.join(GWS_RECEIPTS)).unwrap();
+            fs::remove_file(alone.join(record_path(&delete))).unwrap();
+            unconfirmed(&alone, &id, remote, if keyed { KEYED } else { UNTRACKED });
         }
     }
 
@@ -10298,7 +10593,7 @@ mod gws_recovery {
                 save(root, &record_path(&id), &record);
                 let report = viewed_drain(root, &[&name_of(root, &id)]);
                 let hold = report["held"][&id].as_str().unwrap().to_owned();
-                assert_eq!(hold, calendar_hold(&id, false), "{op}, {attempts}");
+                assert_eq!(hold, calendar_hold(root, &id, false), "{op}, {attempts}");
                 let plan = run(root, PREVIEW);
                 assert_eq!(plan["held"][&id], pointer(&id), "{op}: {plan}");
                 not_approved(root, &id, &[], &format!("Cause: {hold}"));
@@ -10690,8 +10985,20 @@ mod gws_recovery {
                     let report = viewed_drain(&root, &[&name_of(&root, &id)]);
                     let why = report["held"][&id].as_str().unwrap().to_owned();
                     // One reason for all of these, in every command.
-                    assert_eq!(why, calendar_hold(&id, unknown), "{at}");
-                    unconfirmed(&root, &id, &why);
+                    assert_eq!(why, calendar_hold(&root, &id, unknown), "{at}");
+                    let gone = op == "calendar delete" && error == GONE;
+                    let remote = if op == "calendar insert" { FOUND } else { ODD };
+                    // What was applied is confirmed, unless this part of the
+                    // workspace no longer shows what it was.
+                    let lost: &[&str] = match op {
+                        "calendar insert" => &["no note"],
+                        "calendar patch" => &["no note", "no link", "no ledger entry", breaks[5].0],
+                        "calendar delete" => &["another state of the note", "no ledger entry"],
+                        _ => &["nothing", what],
+                    };
+                    let fits = (unknown || gone) && what != BY_KEY && !lost.contains(&what);
+                    let tried = settles(&root, &id, remote);
+                    assert_eq!(tried.is_ok(), fits, "{at}: {tried:?}");
                     let old = "0".repeat(64);
                     let confirm = [
                         "google",
@@ -10702,7 +11009,12 @@ mod gws_recovery {
                         "--",
                         &id,
                     ];
-                    shipped_refused(&root, &confirm, &why);
+                    let changed = "changed since its intent was shown";
+                    shipped_refused(
+                        &root,
+                        &confirm,
+                        if unknown || gone { changed } else { &why },
+                    );
                     stays(&root, &id, &why);
                     let plan = shipped(&root, PREVIEW);
                     assert_eq!(plan["held"][&id], pointer(&id), "{at}: {plan}");

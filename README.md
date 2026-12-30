@@ -102,9 +102,9 @@ and retry can change the local outbox. MCP refuses to drain through a
 configured live client. A later CLI drain can send queued operations on
 the fixture. With `provider: gws` atask calls Google only for a Google Tasks
 record that a person approved with `google approve`, for one hour and one call.
-It publishes no calendar plan and sends or confirms no calendar change there
-yet (issue #59), and MCP gives no approval. `docs/live-run.md` has the steps and
-approvals.
+It publishes no calendar plan and sends no calendar change there yet (issue #59).
+`google confirm` records one that a person found applied. MCP gives no approval
+and confirms nothing. `docs/live-run.md` has the steps and approvals.
 
 ## Storage boundaries
 
