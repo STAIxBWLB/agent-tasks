@@ -31,10 +31,16 @@ fn on_destination(entry: &Value, dest: &str) -> bool {
     entry["calendarId"] == dest
 }
 
+/// Whether the entry has the mark of a decision. Damaged text is none.
+fn marked(entry: &Value) -> bool {
+    let mark = entry[RELEASED].as_str();
+    mark.is_some_and(|at| DateTime::parse_from_rfc3339(at).is_ok())
+}
+
 /// Counts only while a plan would show the delete, so an event is held again
 /// after `default_calendar` was changed.
 fn released(entry: &Value, dest: &str) -> bool {
-    entry[RELEASED].is_string() && on_destination(entry, dest)
+    marked(entry) && on_destination(entry, dest)
 }
 
 /// The event belongs to the note at this path from now on.

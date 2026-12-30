@@ -62,11 +62,12 @@ impl Workspace {
         Ok(workspace)
     }
 
-    /// The same workspace for one replay, on copies when it is a preview.
+    /// The same workspace for one replay, on copies when it is a preview. It
+    /// begins with what this one has projected.
     pub(crate) fn replay(&self, preview: bool) -> Self {
         Self {
             root: self.root.clone(),
-            projected: BTreeMap::new(),
+            projected: self.projected.clone(),
             preview,
             nested: self.nested,
             on_disk: Arc::default(),

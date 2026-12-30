@@ -14471,13 +14471,154 @@ mod note_events {
         settle(root, &["--forget", "evt-a", "--forget", "evt-rival"]);
         assert_eq!(actions(root, A), ["insert"]);
 
-        // The note itself can be ignored. No plan asks for a new event then.
+        // The note itself can be ignored. No plan asks for a new event then,
+        // and its link would only hold the delete of the event that it keeps.
         let tmp = two(DEFAULT);
         let root = tmp.path();
         put(root, ".maruignore", A);
-        settle(root, &["--keep", "evt-rival", "--delete", "evt-a"]);
+        gives_up_both(root);
+    }
+
+    // The next plan would hold either event if the note kept it.
+    #[test]
+    fn no_default_event_stays_with_an_all_day_note() {
+        let tmp = two(DEFAULT);
+        let root = tmp.path();
+        let day = note(root).replace("2026-07-21T10:00:00+09:00", "2026-07-21");
+        assert_ne!(day, note(root));
+        put(root, A, &day);
+        gives_up_both(root);
+        assert_eq!(actions(root, A), ["skipAllDay"]);
+    }
+
+    /// Neither event can stay with the note as it is, and none has to.
+    fn gives_up_both(root: &Path) {
+        for event in view(root)["events"].as_array().unwrap() {
+            assert_eq!(event["keepable"], false, "{event}");
+            assert_eq!(event["deletable"], true, "{event}");
+        }
+        for (keep, rest) in [("evt-a", "evt-rival"), ("evt-rival", "evt-a")] {
+            not_settled(
+                root,
+                &["--keep", keep, "--forget", rest],
+                "it can only be deleted or forgotten",
+            );
+        }
+        settle(root, &["--delete", "evt-a", "--forget", "evt-rival"]);
+        assert!(!note(root).contains("calendarEventId"));
+        settle(root, &["--forget", "evt-a"]);
+        let events = get(root, LEDGER)["events"].clone();
+        assert!(events["evt-a"].is_null() && events["evt-rival"].is_null());
+    }
+
+    // The entry of another note stays at this path while something holds that
+    // note, and then no plan has room for a new event here.
+    #[test]
+    fn an_event_that_does_not_leave_the_path_comes_first() {
+        let tmp = two(EARLIER);
+        let root = tmp.path();
+        let linked = note(root);
+        put(root, A, &linked.replace("calendarEventId: evt-a\n", ""));
+        put(root, TWO, &linked);
+        put(root, AWAY, &linked);
+        put(root, ".maruignore", AWAY);
+        waits(root, "does not leave it");
+        put(root, ".maruignore", "nothing");
+        waits(root, "does not leave it");
+        fs::remove_file(root.join(AWAY)).unwrap();
+        settle(root, &["--forget", "evt-rival"]);
+        assert!(actions(root, A).contains(&"insert".into()));
+    }
+
+    // The literal ID of one calendar is also the key of another. A name in a
+    // note is a key first, and one in the ledger is an ID.
+    #[test]
+    fn a_name_is_read_as_the_note_or_the_ledger_means_it() {
+        const OTHER: &str = "other@calendar.example.invalid";
+        const ARCHIVE: &str = "archive@calendar.example.invalid";
+        let named = |root: &Path, on: &str| {
+            let mut lines: Vec<_> = (note(root).lines())
+                .filter(|line| !line.starts_with("calendarId:"))
+                .map(str::to_owned)
+                .collect();
+            lines.insert(1, format!("calendarId: {on}"));
+            lines.join("\n") + "\n"
+        };
+
+        // Two notes name one calendar in two ways, for an event without an entry.
+        let tmp = two(EARLIER);
+        let root = tmp.path();
+        collide(root);
+        let mut ledger = get(root, LEDGER);
+        ledger["events"].as_object_mut().unwrap().remove("evt-a");
+        save(root, LEDGER, &ledger);
+        let (first, second) = (named(root, OTHER), named(root, ARCHIVE));
+        put(root, A, &first);
+        put(root, TWO, &second);
+        waits(root, "nothing here decides which of them");
+
+        // The other note names another calendar than the entry, so the event is
+        // not its own.
+        let tmp = two(OTHER);
+        let root = tmp.path();
+        collide(root);
+        let foreign = named(root, OTHER).replace("evt-a", "evt-rival");
+        put(root, TWO, &foreign);
+        let shown = view(root);
+        assert_eq!(shown["elsewhere"], json!([]), "{shown}");
+        assert_eq!(shown["events"][1]["linkedBy"], json!([TWO]), "{shown}");
         settle(root, &["--keep", "evt-a", "--forget", "evt-rival"]);
-        assert_eq!(actions(root, A), Vec::<String>::new());
+
+        // The note that keeps the event names its calendar by a key that means it.
+        let tmp = two(OTHER);
+        let root = tmp.path();
+        collide(root);
+        settle(root, &["--keep", "evt-rival", "--forget", "evt-a"]);
+        assert!(note(root).contains("calendarId: other\n"), "{}", note(root));
+        assert_eq!(view(root)["events"].as_array().unwrap().len(), 1);
+
+        // Without such a key it cannot stay.
+        let tmp = two(OTHER);
+        let root = tmp.path();
+        collide(root);
+        let config = fs::read_to_string(root.join("workspace.config.yaml")).unwrap();
+        let gone = config.replacen(
+            "      read_only:\n",
+            &format!("      read_only:\n        other: {{ id: {ARCHIVE} }}\n"),
+            1,
+        );
+        assert_ne!(gone, config);
+        put(root, "workspace.config.yaml", &gone);
+        not_settled(
+            root,
+            &["--keep", "evt-rival", "--forget", "evt-a"],
+            "no name in a note stands for calendar",
+        );
+        assert_eq!(view(root)["events"][1]["keepable"], false);
+    }
+
+    // Only a date that can be read says that somebody gave the event up.
+    #[test]
+    fn a_damaged_mark_releases_nothing() {
+        let tmp = two(DEFAULT);
+        let root = tmp.path();
+        let mut ledger = get(root, LEDGER);
+        ledger["events"].as_object_mut().unwrap().remove("evt-a");
+        put(root, A, &note(root).replace("calendarEventId: evt-a\n", ""));
+        for mark in ["", "yes", "2026-07-21"] {
+            ledger["events"]["evt-rival"]["releasedAt"] = json!(mark);
+            save(root, LEDGER, &ledger);
+            assert!(!actions(root, A).contains(&"insert".into()), "{mark:?}");
+        }
+        // The decision replaces it.
+        put(
+            root,
+            A,
+            &note(root).replace("calendarStart", "status: cancelled\ncalendarStart"),
+        );
+        settle(root, &["--delete", "evt-rival"]);
+        let mark = get(root, LEDGER)["events"]["evt-rival"]["releasedAt"].clone();
+        assert!(mark.as_str().unwrap().len() > 20, "{mark}");
     }
 
     // No plan lists a delete while the folder of the entry is missing.
@@ -14500,8 +14641,7 @@ mod note_events {
         let out = (shipped_cli(root, &[&args[..], &choice].concat()).output()).unwrap();
         let error = String::from_utf8(out.stderr).unwrap();
         assert!(!out.status.success(), "{error}");
-        assert!(error.contains("folder of"), "{error}");
-        assert!(error.contains("is missing"), "{error}");
+        assert!(error.contains("Restore the missing folder"), "{error}");
         assert_eq!(before, snapshot(root));
     }
 

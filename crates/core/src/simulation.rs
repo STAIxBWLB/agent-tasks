@@ -298,6 +298,16 @@ impl Simulation {
             .is_some_and(|note| self.calendar_id(note, false) == self.calendar_id(record, true))
     }
 
+    /// A name that stands in a note for the calendar with this saved ID. The ID
+    /// itself can be the key of another calendar.
+    pub fn note_name<'a>(&'a self, saved: &'a str) -> Option<&'a str> {
+        let config = self.calendars();
+        let keys = config.map(|c| c.calendars.keys().chain(c.read_only.keys()));
+        std::iter::once(saved)
+            .chain(keys.into_iter().flatten().map(String::as_str))
+            .find(|name| self.same_calendar(Some(name), saved))
+    }
+
     fn calendars(&self) -> Option<&Calendars> {
         self.settings.google.as_ref()?.calendar.as_ref()
     }
