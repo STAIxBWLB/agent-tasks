@@ -151,8 +151,9 @@ does not restate it.
 After v0.2.0, `atask calendar settle` marks a ledger entry in
 `.maru/today/calendar-sync.json` with `releasedAt`, a time in RFC 3339, when the
 person gives that event of a note up. The entry keeps its `relPath`, or gets the
-new path if the note has moved, and the mark says that the event no longer counts as an event of that note: atask can
-insert or bind another one there. The next plan lists the delete of the event.
+new path if the note has moved, and the mark says that the event no longer
+counts as an event of that note: atask can insert or bind another one there. The
+next plan lists the delete of the event.
 atask removes the mark when a note links the event again, and the entry when the
 delete is settled. The mark counts only on the default calendar: after
 `default_calendar` was changed, no plan deletes the event and the entry stays.
