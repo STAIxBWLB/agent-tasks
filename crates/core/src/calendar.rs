@@ -910,11 +910,14 @@ fn plan_sync(
     // With the real client a calendar change without a receipt gets no reason
     // here: what holds it depends on the whole outbox, which a drain judges.
     let drains = |r: &Record| sim.live() && r.calendar() && !sim.has_receipt(r.id());
-    let left = (records.iter()).filter(|r| !settled.contains(r.id()) && !drains(r));
+    // The holds of a task are not listed here, and judging one that is approved
+    // would read every note again.
+    let events = || records.iter().filter(|r| r.calendar());
+    let left = events().filter(|r| !settled.contains(r.id()) && !drains(r));
     let mut holds = Holds::inspect(&view, sim, &after, left);
     holds.reasons.extend(failed);
     // New work still waits for every unfinished insert, settled or not.
-    let insert_waits = Holds::inspect(ws, sim, ledger, records)
+    let insert_waits = Holds::inspect(ws, sim, ledger, events())
         .calendar_insert
         .is_some();
     // Reserve every event a stored receipt names. A receipt that no longer

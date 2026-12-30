@@ -313,6 +313,15 @@ impl Record {
         sim.live() && self.calendar() && !sim.has_receipt(self.id())
     }
 
+    // Google refused this task change, so it had no effect. The record stays
+    // held, but nothing has to wait for it.
+    fn refused_task(&self, sim: &Simulation) -> bool {
+        let error = self.data["lastError"].as_str().unwrap_or_default();
+        sim.live()
+            && !self.calendar()
+            && (error == crate::provider::NOT_FOUND || crate::provider::permission_denied(error))
+    }
+
     // A saved ID without a binding remains unfinished in every unsynced
     // state. Only an empty-ID insert needs evidence of an attempted call.
     fn unfinished_insert(&self, ws: &Workspace, sim: &Simulation, ledger: &Ledger) -> bool {
@@ -322,7 +331,7 @@ impl Record {
         }
         if self.new_insert() {
             return (r["status"] == "syncing" && !self.replaces_task())
-                || self.uncertain(sim)
+                || (self.uncertain(sim) && !self.refused_task(sim))
                 || sim.has_receipt(self.id())
                 || (r["status"] == "prepared" && !self.preparation_conflicts(sim).is_empty());
         }
@@ -1714,6 +1723,15 @@ impl Workspace {
                     && data["googleTaskId"].is_string(),
                 "unsupported outbox record {id}. Check its operation, status, taskPath and googleTaskId"
             );
+            // Every check takes a missing value for the default list or for an
+            // unknown calendar, so a damaged one must not look like it.
+            for key in ["googleTaskListId", "calendarId"] {
+                ensure!(
+                    data[key].is_null() || data[key].is_string(),
+                    "invalid {key} in outbox record {id}. It is neither text nor null. Restore the original value in {}. No command reads the outbox until then",
+                    path.display()
+                );
+            }
             records.push(Record { path, data });
         }
         records.sort_by(|a, b| a.id().cmp(b.id()));
@@ -1742,30 +1760,33 @@ impl Workspace {
                 let v = r.data;
                 // The present wording, so that no live record tells its reader
                 // to retry. The two texts of a fixture run keep their cause.
-                let error = v["lastError"].as_str().map(|e| match e {
+                let saved = &v["lastError"];
+                let error = saved.as_str().map(|e| match e {
                     FAILED | RELEASED_DELETE if sim.live() => e.split_once(". ").unwrap().0,
                     _ => crate::provider::present_wording(e),
                 });
-                // Any text of an earlier call can name a step, and only the
-                // desktop app may take one. Nothing sends a calendar change again.
+                // Nothing sends a calendar change again.
                 let error = error.map(|e| {
                     let known = crate::provider::no_effect(e)
                         || e == crate::provider::NOT_FOUND
                         || crate::provider::permission_denied(e);
                     match e.split_once(". ") {
-                        _ if web_hold.is_some() => WEB_ERROR.to_owned(),
                         Some((cause, _)) if known && never => {
                             format!("{cause}. Nothing was applied. {NOT_YET}")
                         }
                         _ => e.to_owned(),
                     }
                 });
+                let error = error.map_or(saved.clone(), Value::from);
+                // Any value of an earlier call can name a step, and only the
+                // desktop app may take one.
+                let hidden = web_hold.is_some() && !saved.is_null();
                 // The destination and record file are what a held live
                 // record's recovery tells the operator to inspect.
                 json!({
                     "id": v["id"], "op": v["op"], "status": v["status"],
                     "googleTaskId": v["googleTaskId"], "attempts": v["attempts"],
-                    "lastError": error.map_or(v["lastError"].clone(), Value::from),
+                    "lastError": if hidden { json!(WEB_ERROR) } else { error },
                     "nextRetryAt": v["nextRetryAt"],
                     "calendarId": v["calendarId"], "googleTaskListId": v["googleTaskListId"],
                     "taskPath": v["taskPath"], "recordFile": file,
@@ -2931,8 +2952,8 @@ impl Workspace {
                                 report.failed.push(id.clone());
                             } else {
                                 // A newly unresolved insert blocks every later
-                                // insert of its kind in this run, as it would
-                                // on the next one. The fixture says how to
+                                // insert of its kind in this run, also one that
+                                // was refused. The fixture says how to
                                 // recover now: the next drain would, but may
                                 // never run.
                                 let next = (!sim.live())
@@ -2942,7 +2963,9 @@ impl Workspace {
                                     Some(next) => format!("{error}. {next}"),
                                     None => error,
                                 };
-                                if record.unfinished_insert(self, &sim, &ledger) {
+                                if record.new_insert()
+                                    || record.unfinished_insert(self, &sim, &ledger)
+                                {
                                     holds.block_kind(self, &sim, record, &reason);
                                 }
                                 report.held.insert(id.clone(), reason);

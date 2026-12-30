@@ -9510,6 +9510,60 @@ mod gws_recovery {
         approved(root, "b", &[]);
     }
 
+    // A list or calendar that is no text must not pass for a missing one, so no
+    // command judges any record until it is repaired.
+    #[test]
+    fn a_list_or_calendar_that_is_no_text_stops_every_command() {
+        let stub = Stub::new();
+        let linked = "---\ngoogleTaskId: t1\n---\n";
+        let tmp = live(&json!({"notes":{(ONE):TIMED,(TWO):linked}}), &stub);
+        let root = tmp.path();
+        let mut task = task_upsert("t1");
+        task["id"] = json!("a");
+        task["taskPath"] = json!(ONE);
+        task["status"] = json!("syncing");
+        task["attempts"] = json!(1);
+        save(root, &record_path("b"), &insert_record(false, "b", ONE));
+        let approve = approve_args(root, "b", &[]);
+        let approve: Vec<_> = approve.iter().map(String::as_str).collect();
+        let event = insert_record(true, "a", ONE);
+        for (saved, key) in [(task, "googleTaskListId"), (event, "calendarId")] {
+            for wrong in [
+                json!(5),
+                json!(true),
+                json!(["@default"]),
+                json!({"id":"L"}),
+            ] {
+                let mut record = saved.clone();
+                record[key] = wrong;
+                for done in [false, true] {
+                    if done {
+                        record["status"] = json!("synced");
+                    }
+                    save(root, &record_path("a"), &record);
+                    let why = format!("invalid {key} in outbox record a.");
+                    for args in [&approve[..], STATUS, VIEW, PREVIEW] {
+                        shipped_refused(root, args, &why);
+                    }
+                    let name = format!("b={}", approve[3]);
+                    shipped_refused(root, &[DRAIN, &["--", &name]].concat(), &why);
+                }
+            }
+            // None at all is no damage.
+            let mut record = saved;
+            for missing in [true, false] {
+                if missing {
+                    record.as_object_mut().unwrap().remove(key);
+                } else {
+                    record[key] = Value::Null;
+                }
+                save(root, &record_path("a"), &record);
+                shipped(root, STATUS);
+            }
+        }
+        assert!(stub.calls().is_empty());
+    }
+
     // An approved insert waits for each saved ID that no note links, whatever
     // the order of the records, and so does a drain that names both.
     #[test]
@@ -9573,6 +9627,64 @@ mod gws_recovery {
         assert!(why.contains("insert a"), "{report}");
         sends_once(root, "a", &names[0]);
         sends_once(root, "b", &names[1]);
+    }
+
+    // Google refused these calls, so nothing was applied. Neither insert waits
+    // for the other, but the drain that made the call sends no further one.
+    #[test]
+    #[cfg_attr(not(debug_assertions), ignore = "needs the test switch")]
+    fn refused_inserts_do_not_wait_for_each_other() {
+        for (mode, refusal) in [
+            ("denied", "provider_permission_denied:"),
+            ("gone", "provider_rejected_not_found:"),
+        ] {
+            let stub = Stub::new();
+            let three = "tasks/active/three.md";
+            let notes = json!({"notes":{(ONE):TASK,(TWO):TASK,(three):TASK}});
+            let tmp = live(&notes, &stub);
+            let root = tmp.path();
+            for (id, path) in [("a", ONE), ("b", TWO), ("c", three)] {
+                save(root, &record_path(id), &insert_record(false, id, path));
+            }
+            let names = ["a", "b", "c"].map(|id| approved(root, id, &[]));
+            stub.mode(mode);
+            for id in ["a", "b"] {
+                let calls = call_count(root);
+                let named: Vec<_> = (["a", "b", "c"].iter().zip(&names))
+                    .filter(|(name, _)| **name >= id)
+                    .map(|(_, name)| name.as_str())
+                    .collect();
+                let report = shipped(root, &[DRAIN, &["--"], &named].concat());
+                assert_eq!(call_count(root), calls + 1, "{report}");
+                assert_eq!(report["synced"], json!([]), "{report}");
+                let why = held_reason(&report, id).unwrap_or_default();
+                assert!(why.contains(refusal), "{id}: {report}");
+                assert!(held_reason(&report, "c").is_some(), "{report}");
+            }
+            stub.mode("ok");
+            // Each still needs its own approval.
+            for id in ["a", "b"] {
+                let error = get(root, &record_path(id))["lastError"].clone();
+                assert!(error.as_str().unwrap().starts_with(refusal), "{error}");
+                stays(root, id, APPROVE);
+            }
+            let first = approved(root, "a", &[]);
+            let second = approved(root, "b", &[]);
+            // One whose outcome is not known still blocks both.
+            let mut unknown = get(root, &record_path("c"));
+            unknown["status"] = json!("authBlocked");
+            unknown["attempts"] = json!(1);
+            unknown["lastError"] = json!(MARKERS[0]);
+            save(root, &record_path("c"), &unknown);
+            let report = viewed_drain(root, &[&first, &second]);
+            for id in ["a", "b"] {
+                let why = held_reason(&report, id).unwrap_or_default();
+                assert!(why.contains("insert c"), "{report}");
+            }
+            ends(root, "c", true);
+            sends_once(root, "b", &second);
+            sends_once(root, "a", &first);
+        }
     }
 
     // The ledger can have a path that no step here needs. What is said of a
@@ -9745,6 +9857,20 @@ mod gws_recovery {
                 let status = shipped(root, STATUS);
                 assert_eq!(status[0]["lastError"], WEB_ERROR, "{op}: {error}");
                 assert!(status[0]["webHold"].is_string(), "{status}");
+                assert_eq!(get(root, &record_path("gone")), record);
+            }
+            // An error that is no text can hold the same advice.
+            let retry = "check the item and retry";
+            for error in [
+                json!({"message":retry}),
+                json!([retry]),
+                json!(7),
+                json!(false),
+            ] {
+                record["lastError"] = error;
+                save(root, &record_path("gone"), &record);
+                let status = shipped(root, STATUS);
+                assert_eq!(status[0]["lastError"], WEB_ERROR, "{op}: {status}");
                 assert_eq!(get(root, &record_path("gone")), record);
             }
             record["lastError"] = Value::Null;
