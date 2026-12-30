@@ -128,7 +128,10 @@ impl Ledger {
         );
     }
 
-    fn destination<'a>(sim: &'a Simulation, r: &Value) -> Result<&'a str> {
+    /// The ID of the calendar that a change is for. The checks and the call both
+    /// ask here: the record can name it by a key of the settings, and Google can
+    /// read that key, such as `primary`, as another calendar.
+    pub fn destination<'a>(sim: &'a Simulation, r: &Value) -> Result<&'a str> {
         let target = r["calendarId"]
             .as_str()
             .context("missing calendarId. Restore the outbox destination")?;

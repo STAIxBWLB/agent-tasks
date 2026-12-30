@@ -235,14 +235,15 @@ impl Gws {
 
     /// Run one call. A confirmed effect is recorded in memory together with
     /// its intent; the caller saves it before settling anything locally.
-    pub(crate) fn call(&mut self, record: &Value, intent: String) -> Called {
+    /// `calendar` is the ID that the checks resolved, empty for a task.
+    pub(crate) fn call(&mut self, record: &Value, calendar: &str, intent: String) -> Called {
         let key = record["id"].as_str().unwrap().to_owned();
         let op = record["op"].as_str().unwrap_or_default();
         let existing = record["googleTaskId"]
             .as_str()
             .unwrap_or_default()
             .to_owned();
-        let outcome = self.run(&args(record));
+        let outcome = self.run(&args(record, calendar));
         let called = match outcome {
             Run::Spawn => blocked(NOT_STARTED.into()),
             Run::Cut { exited, stopped } => {
@@ -935,13 +936,13 @@ fn s(v: &str) -> String {
 
 /// Same argument shape as the desktop's gws_args, except that a completion or
 /// reopening patches. The desktop sends its status-only body through `update`,
-/// a PUT, which can clear the fields the body leaves out.
-pub(crate) fn args(r: &Value) -> Vec<String> {
+/// a PUT, which can clear the fields the body leaves out. A calendar change goes
+/// to `cal`, never to the `calendarId` of the record, which can be a key.
+pub(crate) fn args(r: &Value, cal: &str) -> Vec<String> {
     let op = r["op"].as_str().unwrap_or_default();
     let id = r["googleTaskId"].as_str().unwrap_or_default();
     let mut a: Vec<String>;
     if op.starts_with("calendar") {
-        let cal = r["calendarId"].as_str().unwrap_or_default();
         let c = &r["calendar"];
         let body = json!({
             "summary": c["summary"],
@@ -1051,7 +1052,10 @@ mod tests {
                 json!({"calendarId":"cal","eventId":"evt"}),
             ),
         ] {
-            let a = args(&json!({"op":op,"googleTaskId":id,"calendarId":"cal","calendar":times}));
+            let a = args(
+                &json!({"op":op,"googleTaskId":id,"calendarId":"key","calendar":times}),
+                "cal",
+            );
             assert_eq!(a[..4], ["calendar", "events", method, "--params"]);
             assert_eq!(serde_json::from_str::<Value>(&a[4]).unwrap(), params);
             let body = a.iter().position(|a| a == "--json").map(|i| &a[i + 1]);
