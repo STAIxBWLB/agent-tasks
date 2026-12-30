@@ -12434,7 +12434,11 @@ fn calendar_sync_options_that_do_not_go_together_are_a_usage_error() {
         (&["--simulate", "--dry-run", "--plan", "x"], MODES),
     ] {
         let args = [&["calendar", "sync"], options].concat();
+        // Refused before the workspace is opened: a missing one changes nothing.
+        let missing = cli(&tmp.path().join("missing"), &args).output().unwrap();
         let out = cli(tmp.path(), &args).output().unwrap();
+        assert_eq!(missing, out, "{args:?}");
+        assert!(out.stdout.is_empty(), "{args:?}");
         let error = String::from_utf8(out.stderr).unwrap();
         assert_eq!(out.status.code(), Some(2), "{args:?}: {error}");
         for part in [
@@ -12456,6 +12460,9 @@ fn calendar_sync_options_that_do_not_go_together_are_a_usage_error() {
             "'--wrong'",
         ),
         (&["--plan", "x", "--wrong"], "'--wrong'"),
+        (&["--dry-run", "--simulat"], "'--simulat'"),
+        (&["--dry-run", "--pla", "x"], "'--pla'"),
+        (&["--simulate", "--dry-ru"], "'--dry-ru'"),
     ] {
         let args = [&["calendar", "sync"], options].concat();
         let out = cli(tmp.path(), &args).output().unwrap();
@@ -12464,7 +12471,14 @@ fn calendar_sync_options_that_do_not_go_together_are_a_usage_error() {
         for part in [why, "Usage: atask calendar sync [OPTIONS]\n"] {
             assert!(error.contains(part), "{args:?}: {error}");
         }
+        assert!(!error.contains("tip:"), "{args:?}: {error}");
     }
+    // Other commands keep the tip of clap.
+    let out = cli(tmp.path(), &["google", "drain", "--dry-ru"])
+        .output()
+        .unwrap();
+    let error = String::from_utf8(out.stderr).unwrap();
+    assert!(error.contains("tip:"), "{error}");
     assert_eq!(snapshot(tmp.path()), before);
 }
 

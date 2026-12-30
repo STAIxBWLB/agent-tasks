@@ -1,7 +1,7 @@
 use anyhow::Result;
 use atask_core::{Change, Clock, Status, Workspace};
 use chrono::NaiveDate;
-use clap::{Args, CommandFactory, Parser, Subcommand};
+use clap::{Args, CommandFactory, Parser, Subcommand, error::ContextKind};
 use std::path::PathBuf;
 
 #[derive(Parser)]
@@ -102,7 +102,7 @@ enum CalendarCommand {
     /// With provider: gws only the preview works yet (issue #59).
     // The usage that clap makes repeats the options that were given, also those
     // that do not go together.
-    #[command(verbatim_doc_comment, override_usage = "atask calendar sync [OPTIONS]")]
+    #[command(verbatim_doc_comment, override_usage = SYNC_USAGE)]
     Sync {
         // `run` refuses it together with --simulate or --plan.
         #[arg(long, required_unless_present_any = ["simulate", "plan"])]
@@ -200,11 +200,24 @@ enum GoogleCommand {
     },
 }
 
+const SYNC_USAGE: &str = "atask calendar sync [OPTIONS]";
+
 // CLI Output Standard v1: failures print one `atask: <what>: <why>` line on
 // stderr (each cause joined with ": ") and exit 1. Usage errors stay with
 // clap, which exits 2. MCP reserves stdout for its JSON-RPC stream.
 fn main() -> std::process::ExitCode {
-    match run(Cli::parse()) {
+    let cli = Cli::try_parse().unwrap_or_else(|mut error| {
+        // clap offers the nearest option, also one that `calendar sync` refuses
+        // beside the others or with provider: gws.
+        if error
+            .get(ContextKind::Usage)
+            .is_some_and(|usage| usage.to_string().contains(SYNC_USAGE))
+        {
+            error.remove(ContextKind::SuggestedArg);
+        }
+        error.exit()
+    });
+    match run(cli) {
         Ok(()) => std::process::ExitCode::SUCCESS,
         Err(error) => {
             eprintln!("atask: {error:#}");
