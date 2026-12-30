@@ -18,7 +18,30 @@ use std::{
 };
 use walkdir::WalkDir;
 
+mod note_events;
+
 const LEDGER: &str = ".maru/today/calendar-sync.json";
+// On an entry whose event a person gave up for its note (`calendar settle`). The
+// next plan shows its delete, and until then the event is no longer one of the
+// note. A program that drops the field brings the hold back.
+const RELEASED: &str = "releasedAt";
+
+/// Whether a plan for this calendar shows the delete of an entry without a note.
+fn on_destination(entry: &Value, dest: &str) -> bool {
+    entry["calendarId"] == dest
+}
+
+/// Counts only while a plan would show the delete, so an event is held again
+/// after `default_calendar` was changed.
+fn released(entry: &Value, dest: &str) -> bool {
+    entry[RELEASED].is_string() && on_destination(entry, dest)
+}
+
+/// The event belongs to the note at this path from now on.
+fn move_entry(entry: &mut Value, path: &str) {
+    entry["relPath"] = json!(path);
+    entry.as_object_mut().unwrap().remove(RELEASED);
+}
 
 fn require_parent(ws: &Workspace, path: &str) -> Result<()> {
     let file = ws.checked(path)?;
@@ -76,7 +99,7 @@ impl Ledger {
     }
     fn bind(&mut self, id: &str, path: &str, dest: &str, payload: &Value) {
         let entry = &mut self.0["events"][id];
-        entry["relPath"] = json!(path);
+        move_entry(entry, path);
         entry["calendarId"] = json!(dest);
         entry["payload"] = payload.clone();
         entry["syncedAt"] = json!(Utc::now().to_rfc3339());
@@ -100,7 +123,8 @@ impl Ledger {
         let mut events = self.0["events"].as_object().unwrap().iter();
         events
             .find(|(event, entry)| {
-                entry["calendarId"] == dest
+                on_destination(entry, dest)
+                    && !released(entry, dest)
                     && entry["relPath"] == path
                     && Some(event.as_str()) != receipt
             })
@@ -116,14 +140,14 @@ impl Ledger {
         }
         let entries = self.0["events"].as_object().unwrap().iter();
         let events: Vec<_> = entries
-            .filter(|(_, entry)| entry["relPath"] == path)
+            .filter(|(_, entry)| entry["relPath"] == path && !released(entry, dest))
             .map(|(event, entry)| format!("{event:?} on calendar {}", entry["calendarId"]))
             .collect();
         let own = receipt.map_or(String::new(), |id| {
             format!(". This record is for event {id:?}")
         });
         bail!(
-            "calendar note {path:?} already has a ledger event: {}{own}. Leave the link of the note and the ledger as they are and keep any record of this note held, until the person has decided which event belongs to the note",
+            "calendar note {path:?} already has a ledger event: {}{own}. Leave the link of the note and the ledger as they are and keep any record of this note held, until the person has decided which event belongs to the note (\"A note with two events\" in docs/live-run.md)",
             events.join(" and ")
         );
     }
@@ -184,15 +208,24 @@ impl Ledger {
     /// A note has one event at most, on whatever calendars and however an entry
     /// spells its path. The checks of a receipt look at the calendar of the
     /// record and at the path as written only.
-    pub fn check_only_event(&self, ws: &Workspace, note: &str, id: &str) -> Result<()> {
+    pub fn check_only_event(
+        &self,
+        ws: &Workspace,
+        sim: &Simulation,
+        note: &str,
+        id: &str,
+    ) -> Result<()> {
+        let (_, dest) = sim.destination(None)?;
         let file = ws.identity(note);
         let mut events = self.0["events"].as_object().unwrap().iter();
         let other = events.find(|(event, entry)| {
-            *event != id && ws.identity(entry["relPath"].as_str().unwrap()) == file
+            *event != id
+                && !released(entry, dest)
+                && ws.identity(entry["relPath"].as_str().unwrap()) == file
         });
         if let Some((event, entry)) = other {
             bail!(
-                "calendar note {note:?} already has event {event:?} on calendar {} in the ledger, and a note has one event at most. This record is for event {id:?}",
+                "calendar note {note:?} already has event {event:?} on calendar {} in the ledger, and a note has one event at most (\"A note with two events\" in docs/live-run.md). This record is for event {id:?}",
                 entry["calendarId"]
             );
         }
@@ -1266,7 +1299,7 @@ fn plan_sync(
             match entry {
                 None => "adopt",
                 Some(e) if e["payload"] == data => {
-                    if e["relPath"] != path {
+                    if e["relPath"] != path || released(e, destination) {
                         moved.push((id.clone(), path));
                     }
                     unchanged += 1;
@@ -1308,7 +1341,7 @@ fn plan_sync(
         if live.contains(id) {
             continue;
         }
-        if e["calendarId"] != destination {
+        if !on_destination(e, destination) {
             if !actions.iter().any(|a| a.event_id.as_ref() == Some(id)) {
                 actions.push(CalendarAction {
                     rel_path: e["relPath"].as_str().unwrap().into(),
@@ -1345,13 +1378,19 @@ fn plan_sync(
     for a in &actions {
         if matches!(a.action, "patch" | "delete")
             && let Some(id) = &a.event_id
-            && ledger.0["events"][id]["relPath"] != a.rel_path
+            && (ledger.0["events"][id]["relPath"] != a.rel_path
+                || a.action == "patch" && released(&ledger.0["events"][id], destination))
         {
             moved.push((id.clone(), a.rel_path.clone()));
         }
     }
     for (id, path) in &moved {
-        ledger.0["events"][id]["relPath"] = json!(path);
+        let entry = &mut ledger.0["events"][id];
+        if live.contains(id) {
+            move_entry(entry, path);
+        } else {
+            entry["relPath"] = json!(path);
+        }
     }
     actions.retain(|a| {
         if a.action == "insert"

@@ -13931,3 +13931,436 @@ fn the_release_check_finds_the_test_switch_and_unreadable_archives() {
         assert_eq!(run(last), (false, format!("{why}\n")), "{last}");
     }
 }
+
+/// `calendar settle`: a person says which event belongs to a note (issue #59).
+mod note_events {
+    use super::*;
+
+    const A: &str = "tasks/active/a.md";
+    const AWAY: &str = "tasks/backlog/a.md";
+    const EARLIER: &str = "earlier@example.com";
+
+    /// The note at A links evt-a, and the ledger also gives it to evt-rival.
+    fn two(calendar: &str) -> TempDir {
+        let tmp = fixture(&parse(TRACKED));
+        add_rival(tmp.path(), calendar);
+        tmp
+    }
+
+    fn add_rival(root: &Path, calendar: &str) {
+        let mut ledger = get(root, LEDGER);
+        ledger["events"]["evt-rival"] = ledger["events"]["evt-a"].clone();
+        ledger["events"]["evt-rival"]["calendarId"] = json!(calendar);
+        save(root, LEDGER, &ledger);
+    }
+
+    fn view(root: &Path) -> Value {
+        let before = snapshot(root);
+        let view = shipped(root, &["calendar", "settle", A, "--dry-run"]);
+        assert_eq!(before, snapshot(root));
+        view
+    }
+
+    fn state(root: &Path) -> String {
+        let view = view(root);
+        let state = view["state"].as_str();
+        state.unwrap_or_else(|| panic!("{view}")).to_owned()
+    }
+
+    fn settle(root: &Path, choice: &[&str]) {
+        let state = state(root);
+        let args = [&["calendar", "settle", A, "--state", &state], choice].concat();
+        let calls = call_count(root);
+        shipped(root, &args);
+        assert_eq!(call_count(root), calls);
+    }
+
+    #[track_caller]
+    fn refused_with(root: &Path, choice: &[&str], state: &str, why: &str) {
+        let args = [&["calendar", "settle", A, "--state", state], choice].concat();
+        let before = snapshot(root);
+        let out = shipped_cli(root, &args).output().unwrap();
+        let error = String::from_utf8(out.stderr).unwrap();
+        assert!(!out.status.success(), "{choice:?}");
+        assert!(error.contains(why), "{choice:?}: {error}");
+        assert!(error.contains("nothing was changed"), "{error}");
+        no_live_send(root, &error);
+        assert_eq!(before, snapshot(root));
+    }
+
+    #[track_caller]
+    fn not_settled(root: &Path, choice: &[&str], why: &str) {
+        refused_with(root, choice, &state(root), why);
+    }
+
+    /// The view shows why nothing can be stated, and no state for a statement.
+    #[track_caller]
+    fn waits(root: &Path, why: &str) {
+        let view = view(root);
+        assert!(view["state"].is_null(), "{view}");
+        assert!(view["held"].to_string().contains(why), "{view}");
+        no_live_send(root, &view["held"].to_string());
+        refused_with(root, &["--keep", "evt-a", "--forget", "evt-rival"], "", why);
+    }
+
+    /// What the next plan does to one event, or to the note at a path.
+    fn actions(root: &Path, key: &str) -> Vec<String> {
+        let plan = shipped(root, PREVIEW);
+        (plan["actions"].as_array().unwrap().iter())
+            .filter(|a| a["eventId"] == key || a["relPath"] == key)
+            .map(|a| a["action"].as_str().unwrap().to_owned())
+            .collect()
+    }
+
+    fn inserts(root: &Path) -> Value {
+        shipped(root, PREVIEW)["counts"]["inserts"].clone()
+    }
+
+    fn note(root: &Path) -> String {
+        fs::read_to_string(root.join(A)).unwrap()
+    }
+
+    // Case 1 and 2. The next plan deletes exactly the event that was given up.
+    #[test]
+    fn a_released_event_is_deleted_by_the_next_plan() {
+        let tmp = two(DEFAULT);
+        let root = tmp.path();
+        let (old_note, planned) = (note(root), inserts(root));
+        settle(root, &["--keep", "evt-a", "--delete", "evt-rival"]);
+        assert_eq!(note(root), old_note);
+        let entry = get(root, LEDGER)["events"]["evt-rival"].clone();
+        assert!(entry["releasedAt"].is_string(), "{entry}");
+        assert_eq!(entry["relPath"], A);
+        assert_eq!(actions(root, "evt-rival"), ["delete"]);
+        assert_eq!(inserts(root), planned);
+        // It can still be taken back, and a plan alone keeps the mark.
+        assert_eq!(view(root)["events"].as_array().unwrap().len(), 2);
+        not_settled(
+            root,
+            &["--keep", "evt-a", "--delete", "evt-rival"],
+            "already say this",
+        );
+
+        let released = get(root, LEDGER);
+        ok(root, PUBLISH);
+        assert_eq!(
+            get(root, LEDGER)["events"]["evt-rival"],
+            released["events"]["evt-rival"]
+        );
+        viewed_drain(root, &[]);
+        let ledger = get(root, LEDGER);
+        assert!(ledger["events"]["evt-rival"].is_null(), "{ledger}");
+        assert!(ledger["events"]["evt-a"].is_object(), "{ledger}");
+        assert_eq!(note(root), old_note);
+        assert_eq!(actions(root, A), Vec::<String>::new());
+    }
+
+    // The desktop app may write the ledger without the field.
+    #[test]
+    fn an_event_without_its_release_belongs_to_the_note_again() {
+        let tmp = two(DEFAULT);
+        let root = tmp.path();
+        let plain = "---\ntitle: Same\ncalendarStart: '2026-07-21T10:00:00+09:00'\n---\n";
+        let mut ledger = get(root, LEDGER);
+        ledger["events"].as_object_mut().unwrap().remove("evt-a");
+        ledger["events"]["evt-rival"]["releasedAt"] = json!("2026-07-21T10:00:00Z");
+        save(root, LEDGER, &ledger);
+        put(root, A, plain);
+        assert_eq!(actions(root, A), ["insert", "delete"]);
+        ledger["events"]["evt-rival"]["releasedAt"] = Value::Null;
+        save(root, LEDGER, &ledger);
+        assert!(!actions(root, A).contains(&"insert".into()));
+        let why = shipped(root, PREVIEW)["held"][format!("calendarInsert:{A}")].to_string();
+        assert!(why.contains("A note with two events"), "{why}");
+    }
+
+    // A note that asks for a released event again takes it back.
+    #[test]
+    fn a_link_to_a_released_event_ends_its_release() {
+        for edited in [false, true] {
+            let tmp = two(DEFAULT);
+            let root = tmp.path();
+            settle(root, &["--keep", "evt-a", "--delete", "evt-rival"]);
+            let mut linked = note(root).replace("evt-a", "evt-rival");
+            if edited {
+                linked = linked.replace("title: Same", "title: Edited");
+            }
+            put(root, TWO, &linked);
+            assert_eq!(
+                actions(root, "evt-rival"),
+                if edited { vec!["patch"] } else { vec![] }
+            );
+            ok(root, PUBLISH);
+            let entry = get(root, LEDGER)["events"]["evt-rival"].clone();
+            assert_eq!(entry["relPath"], TWO, "{entry}");
+            assert!(entry["releasedAt"].is_null(), "{entry}");
+        }
+    }
+
+    // Case 3 and 4. The other event may be the right one, also on another
+    // calendar, and then the note names both.
+    #[test]
+    fn the_note_links_the_event_that_stays() {
+        for calendar in [DEFAULT, EARLIER] {
+            for gone in ["--delete", "--forget"] {
+                let tmp = two(calendar);
+                let root = tmp.path();
+                let planned = inserts(root);
+                if calendar == EARLIER {
+                    not_settled(
+                        root,
+                        &["--keep", "evt-a", "--delete", "evt-rival"],
+                        "only an event of the default calendar",
+                    );
+                }
+                let before = get(root, LEDGER);
+                settle(root, &["--keep", "evt-rival", gone, "evt-a"]);
+                let text = note(root);
+                assert!(text.contains("calendarEventId: evt-rival"), "{text}");
+                assert!(text.contains(calendar), "{text}");
+                assert_eq!(inserts(root), planned);
+                let deleted = actions(root, "evt-a");
+                if gone == "--delete" {
+                    assert_eq!(deleted, ["delete"]);
+                } else {
+                    assert!(deleted.is_empty(), "{deleted:?}");
+                    assert!(get(root, LEDGER)["events"]["evt-a"].is_null());
+                }
+
+                // Power lost between the two files: the note alone is written.
+                // No plan inserts, and the same statement can be repeated.
+                save(root, LEDGER, &before);
+                assert_eq!(inserts(root), planned, "{calendar} {gone}");
+                assert_eq!(actions(root, "evt-rival").contains(&"delete".into()), false);
+                settle(root, &["--keep", "evt-rival", gone, "evt-a"]);
+                assert_eq!(note(root), text);
+            }
+        }
+    }
+
+    // A note with no link gets one, and one whose linked event the ledger does
+    // not have keeps it without a new entry.
+    #[test]
+    fn a_link_can_be_missing_or_unknown_to_the_ledger() {
+        let tmp = two(DEFAULT);
+        let root = tmp.path();
+        put(
+            root,
+            A,
+            &note(root).replace("calendarEventId: evt-a\n", "calendar_event_id: evt-x\n"),
+        );
+        let ids = view(root)["events"].clone();
+        assert_eq!(ids.as_array().unwrap().len(), 3, "{ids}");
+        not_settled(
+            root,
+            &["--keep", "evt-a", "--delete=evt-rival", "--delete=evt-x"],
+            "has no entry for it",
+        );
+        settle(
+            root,
+            &["--keep=evt-x", "--delete=evt-rival", "--forget=evt-a"],
+        );
+        assert!(note(root).contains("calendar_event_id: evt-x"));
+        assert!(get(root, LEDGER)["events"]["evt-x"].is_null());
+
+        let plain = note(root).replace("calendar_event_id: evt-x\n", "");
+        put(root, A, &plain);
+        settle(root, &["--keep=evt-rival"]);
+        assert!(note(root).contains("calendarEventId: evt-rival"));
+        assert!(get(root, LEDGER)["events"]["evt-rival"]["releasedAt"].is_null());
+        assert_eq!(actions(root, "evt-rival"), Vec::<String>::new());
+    }
+
+    // Case 6. The entries of a note that moved are still at its old path.
+    #[test]
+    fn a_moved_or_removed_note_can_be_settled() {
+        let tmp = two(DEFAULT);
+        let root = tmp.path();
+        fs::create_dir_all(root.join("tasks/backlog")).unwrap();
+        fs::rename(root.join(A), root.join(AWAY)).unwrap();
+        let view = shipped(root, &["calendar", "settle", AWAY, "--dry-run"]);
+        assert_eq!(view["events"].as_array().unwrap().len(), 2, "{view}");
+        let state = view["state"].as_str().unwrap();
+        let args = ["calendar", "settle", AWAY, "--state", state];
+        let choice = ["--keep", "evt-a", "--delete", "evt-rival"];
+        shipped(root, &[&args[..], &choice].concat());
+        assert_eq!(get(root, LEDGER)["events"]["evt-a"]["relPath"], AWAY);
+        assert_eq!(actions(root, "evt-rival"), ["delete"]);
+        assert_eq!(actions(root, "evt-a"), Vec::<String>::new());
+
+        // Nothing can stay with a note that is gone.
+        let tmp = two(EARLIER);
+        let root = tmp.path();
+        fs::remove_file(root.join(A)).unwrap();
+        not_settled(
+            root,
+            &["--keep", "evt-a", "--forget", "evt-rival"],
+            "there is no note",
+        );
+        settle(root, &["--delete", "evt-a", "--forget", "evt-rival"]);
+        assert_eq!(actions(root, "evt-a"), ["delete"]);
+        assert_eq!(actions(root, "evt-rival"), Vec::<String>::new());
+    }
+
+    // Without an event on the default calendar nothing has to stay, and the
+    // next plan of a note with a time asks for a new event.
+    #[test]
+    fn a_note_without_an_event_here_can_start_again() {
+        let tmp = two(EARLIER);
+        let root = tmp.path();
+        not_settled(
+            root,
+            &["--forget", "evt-a", "--forget", "evt-rival"],
+            "one event has to stay",
+        );
+        let mut ledger = get(root, LEDGER);
+        ledger["events"]["evt-a"]["calendarId"] = json!(EARLIER);
+        save(root, LEDGER, &ledger);
+        put(root, A, &note(root).replace(DEFAULT, EARLIER));
+        settle(root, &["--forget", "evt-a", "--forget", "evt-rival"]);
+        assert!(!note(root).contains("calendarEventId"), "{}", note(root));
+        assert_eq!(get(root, LEDGER)["events"]["evt-a"], Value::Null);
+    }
+
+    // The statement is about what the person saw, all of it.
+    #[test]
+    fn a_statement_is_complete_and_current() {
+        let tmp = two(DEFAULT);
+        let root = tmp.path();
+        let all = ["--keep", "evt-a", "--delete", "evt-rival"];
+        for part in [
+            &["--keep", "evt-a"][..],
+            &["--keep", "evt-a", "--delete", "evt-a"],
+            &["--keep", "evt-a", "--delete", "evt-b"],
+            &[&all[..], &["--forget", "evt-rival"]].concat(),
+        ] {
+            not_settled(root, part, "exactly once");
+        }
+        let seen = state(root);
+        let (old, ledger) = (note(root), get(root, LEDGER));
+        let gone = "no longer as you reviewed them";
+        put(root, A, &old.replace("evt-a", "evt-rival"));
+        refused_with(root, &all, &seen, gone);
+        put(root, A, &old);
+        let mut changed = ledger.clone();
+        changed["events"]["evt-rival"]["payload"]["summary"] = json!("Other");
+        save(root, LEDGER, &changed);
+        refused_with(root, &all, &seen, gone);
+        save(root, LEDGER, &ledger);
+        assert_eq!(state(root), seen);
+        // A choice needs the state, and the view takes none.
+        for args in [
+            &["calendar", "settle", A][..],
+            &["calendar", "settle", A, "--keep", "evt-a"],
+            &["calendar", "settle", A, "--dry-run", "--keep", "evt-a"],
+            &["calendar", "settle", A, "--dry-run", "--state", &seen],
+        ] {
+            let out = cli(root, args).output().unwrap();
+            assert_eq!(out.status.code(), Some(2), "{args:?}");
+        }
+    }
+
+    // Another note that links an event has a say in it.
+    #[test]
+    fn an_event_of_another_note_is_not_settled_here() {
+        let tmp = two(DEFAULT);
+        let root = tmp.path();
+        put(root, TWO, &note(root).replace("evt-a", "evt-rival"));
+        let shown = view(root);
+        assert_eq!(shown["events"].as_array().unwrap().len(), 1, "{shown}");
+        assert_eq!(
+            shown["elsewhere"],
+            json!([{"eventId":"evt-rival","linkedBy":[TWO]}])
+        );
+        put(root, TWO, &note(root));
+        waits(root, "nothing here decides which of them");
+        put(root, TWO, "---\ntitle: [\n---\n");
+        shipped_fails(root, TWO);
+    }
+
+    fn shipped_fails(root: &Path, why: &str) {
+        let before = snapshot(root);
+        let args = ["calendar", "settle", A, "--dry-run"];
+        let out = shipped_cli(root, &args).output().unwrap();
+        let error = String::from_utf8(out.stderr).unwrap();
+        assert!(!out.status.success() && error.contains(why), "{error}");
+        assert_eq!(before, snapshot(root));
+    }
+
+    // Case 5. A queued change of the note or of one of its events comes first,
+    // and one of a desktop web action is not touched.
+    #[test]
+    fn queued_changes_come_first() {
+        for status in ["ready", "syncing", "retryNeeded", "authBlocked"] {
+            for (path, event) in [(A, "evt-z"), (TWO, "evt-rival"), (A, "")] {
+                for web in [false, true] {
+                    let tmp = two(DEFAULT);
+                    let root = tmp.path();
+                    let mut record = insert_record(true, "queued", path);
+                    record["googleTaskId"] = json!(event);
+                    record["status"] = json!(status);
+                    if web {
+                        record["webActionId"] = json!("web-1");
+                    }
+                    save(root, &record_path("queued"), &record);
+                    waits(root, if web { "webActionId" } else { "record queued" });
+                }
+            }
+        }
+        // Neither a finished record nor one for another note is in the way.
+        let tmp = two(DEFAULT);
+        let root = tmp.path();
+        let mut record = insert_record(true, "other", TWO);
+        save(root, &record_path("other"), &record);
+        record["id"] = json!("done");
+        record["taskPath"] = json!(A);
+        record["status"] = json!("synced");
+        save(root, &record_path("done"), &record);
+        settle(root, &["--keep", "evt-a", "--delete", "evt-rival"]);
+    }
+
+    // Only the desktop app may change a note that it works on.
+    #[test]
+    fn a_claimed_note_waits() {
+        let tmp = two(DEFAULT);
+        let root = tmp.path();
+        put(
+            root,
+            A,
+            &note(root).replacen("---\n", "---\ntaskId: t1\n", 1),
+        );
+        let claim = json!({"taskId":"t1","taskPath":A,"lifecycle":"active"});
+        save(root, ".maru/task-execution/t1.json", &claim);
+        waits(root, "execution claim");
+    }
+
+    // With the real client the statement makes no call either, and the delete
+    // that the plan shows is still not published.
+    #[cfg(unix)]
+    #[test]
+    fn a_live_statement_makes_no_call() {
+        use super::gws_stub::*;
+        let stub = Stub::new();
+        let tmp = live(&parse(TRACKED), &stub);
+        let root = tmp.path();
+        add_rival(root, DEFAULT);
+        settle(root, &["--keep", "evt-rival", "--delete", "evt-a"]);
+        assert_eq!(actions(root, "evt-a"), ["delete"]);
+        assert_eq!(stub.calls(), Vec::<String>::new());
+        let plan = shipped(root, PREVIEW);
+        let print = plan["fingerprint"].as_str().unwrap();
+        let before = snapshot(root);
+        let out = cli(root, &[PUBLISH, &["--plan", print]].concat())
+            .output()
+            .unwrap();
+        assert!(!out.status.success());
+        assert_eq!(before, snapshot(root));
+        assert_eq!(stub.calls(), Vec::<String>::new());
+        // A queued delete of an event keeps the statement waiting.
+        let mut record = insert_record(true, "queued", A);
+        record["op"] = json!("calendarDelete");
+        record["googleTaskId"] = json!("evt-a");
+        save(root, &record_path("queued"), &record);
+        waits(root, "record queued");
+    }
+}

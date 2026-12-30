@@ -4,6 +4,7 @@ use anyhow::{Context, Result, ensure};
 use serde_yaml::{Mapping, Value};
 use std::ops::Range;
 
+#[derive(Clone)]
 pub struct Document {
     raw: String,
     header: Option<Range<usize>>,

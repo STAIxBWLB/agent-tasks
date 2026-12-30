@@ -116,6 +116,37 @@ enum CalendarCommand {
         #[arg(long)]
         destination: Option<String>,
     },
+    /// Say which event belongs to a note, without a call.
+    ///
+    /// For a note that the ledger gives to more than one event, or whose link
+    /// names another one. --dry-run shows its events and their state. "A note
+    /// with two events" in docs/live-run.md says how to choose.
+    #[command(
+        verbatim_doc_comment,
+        override_usage = "atask calendar settle <NOTE> --dry-run\n       atask calendar settle <NOTE> [--keep <EVENT>] [--delete <EVENT>]... [--forget <EVENT>]... --state <HASH>"
+    )]
+    Settle {
+        note: String,
+        /// Show the events of the note and change nothing
+        #[arg(
+            long,
+            required_unless_present = "state",
+            conflicts_with_all = ["keep", "delete", "forget", "state"]
+        )]
+        dry_run: bool,
+        /// The event that stays and that the note links from now on
+        #[arg(long, value_name = "EVENT", requires = "state")]
+        keep: Option<String>,
+        /// An event of the default calendar that the next plan shows as a delete
+        #[arg(long, value_name = "EVENT", requires = "state")]
+        delete: Vec<String>,
+        /// An event that stays in Google Calendar and that atask forgets
+        #[arg(long, value_name = "EVENT", requires = "state")]
+        forget: Vec<String>,
+        /// The state exactly as --dry-run showed it
+        #[arg(long, value_name = "HASH")]
+        state: Option<String>,
+    },
     /// Preview calendar-bridge-v1 operations from fixture pages.
     Bridge {
         #[arg(long,required=true,action=clap::ArgAction::SetTrue)]
@@ -287,6 +318,23 @@ fn run(cli: Cli) -> Result<()> {
                     simulate,
                     plan.as_deref(),
                 )?)?,
+                CalendarCommand::Settle {
+                    note,
+                    keep,
+                    delete,
+                    forget,
+                    state,
+                    ..
+                } => match state {
+                    None => workspace.note_events(&note)?,
+                    Some(state) => workspace.settle_note_events(
+                        &note,
+                        keep.as_deref(),
+                        &delete,
+                        &forget,
+                        &state,
+                    )?,
+                },
                 CalendarCommand::Bridge { destination, .. } => {
                     workspace.calendar_bridge(destination.as_deref())?
                 }

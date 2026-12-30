@@ -2167,7 +2167,7 @@ impl Workspace {
         let ledger = Ledger::load(&ws)?;
         let (r, id) = (&record.data, record.id());
         if record.calendar() {
-            ws.no_other_receipt(sim, id)?;
+            ws.no_other_receipt(sim, id, "confirmation")?;
             ledger.check_tracked(sim, r, remote_id)?;
         }
         let saved = r["googleTaskId"].as_str().unwrap();
@@ -2224,7 +2224,7 @@ impl Workspace {
                 targets == [path],
                 "the note of this change is not at {path:?}, and {targets:?} links the event now"
             );
-            ledger.check_only_event(&ws, path, &result)?;
+            ledger.check_only_event(&ws, sim, path, &result)?;
         }
         Ok(result)
     }
@@ -2232,7 +2232,7 @@ impl Workspace {
     /// A receipt that waits can still change the ledger and the notes, and it can
     /// be what the confirmation would wait for. The checks of a calendar change
     /// need both as they are when it settles, so the other one is settled first.
-    fn no_other_receipt(&self, sim: &Simulation, id: &str) -> Result<()> {
+    fn no_other_receipt(&self, sim: &Simulation, id: &str, what: &str) -> Result<()> {
         for other in self.records()? {
             if other.id() == id
                 || other.data["status"] == "synced"
@@ -2245,11 +2245,51 @@ impl Workspace {
                 continue;
             };
             bail!(
-                "record {} has a receipt that is not settled, and that can change what this confirmation depends on, so it comes first: {why:#}",
+                "record {} has a receipt that is not settled, and that can change what this {what} depends on, so it comes first: {why:#}",
                 other.id()
             );
         }
         Ok(())
+    }
+
+    /// The records that have to be settled or ended before a person states what
+    /// becomes of these events and of the note at these paths.
+    pub(crate) fn unsettled_for(
+        &self,
+        sim: &Simulation,
+        ledger: &Ledger,
+        events: &[&str],
+        notes: &[PathBuf],
+    ) -> Result<Vec<String>> {
+        let mut held = Vec::new();
+        for record in self.records()? {
+            let r = &record.data;
+            // A receipt that no longer matches its record can name another event.
+            let receipt = sim.receipt_result(record.id());
+            let mut items = record.items(sim);
+            items.extend(receipt.map(str::to_owned));
+            let path = r["taskPath"].as_str().unwrap();
+            if !record.calendar()
+                || r["status"] == "synced"
+                || !(notes.contains(&self.identity(path))
+                    || items.iter().any(|id| events.contains(&id.as_str())))
+                || self.discards(sim, ledger, &record)
+            {
+                continue;
+            }
+            held.push(record.web_hold(sim).unwrap_or_else(|| {
+                format!(
+                    "record {} for {path:?} is not settled and names this note or one of its events, so it comes first. Run google drain --dry-run, which shows what it needs",
+                    record.id()
+                )
+            }));
+        }
+        if held.is_empty()
+            && let Err(receipt) = self.no_other_receipt(sim, "", "statement")
+        {
+            held.push(format!("{receipt:#}"));
+        }
+        Ok(held)
     }
 
     /// The only ID that can confirm this insert when its note or the ledger
