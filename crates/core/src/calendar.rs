@@ -274,7 +274,7 @@ impl Ledger {
         );
         // The queued times are stale. A verified receipt still settles locally.
         if receipt.is_none() && !cancelled(&doc) && all_day(&doc, path)? {
-            anyhow::bail!(all_day_hold(original, path, sim.live(), true, None));
+            anyhow::bail!(all_day_hold(original, path, sim.live(), None));
         }
         // An upsert may fill missing links only on its original note.
         Ok(vec![path.to_owned()])
@@ -415,19 +415,18 @@ fn all_day(doc: &Document, path: &str) -> Result<bool> {
         .is_some_and(|s| NaiveDate::parse_from_str(&s, "%Y-%m-%d").is_ok()))
 }
 
-// `queued`: a change of the event waits for a call. With gws nothing is sent, so
-// no step here changes a note.
-fn all_day_hold(id: &str, path: &str, live: bool, queued: bool, delete: Option<&str>) -> String {
+// With gws no change of an event is sent, so no step here changes a note.
+fn all_day_hold(id: &str, path: &str, live: bool, delete: Option<&str>) -> String {
     let what = if id.is_empty() {
         "an event is queued".to_owned()
     } else {
         format!("event {id} is synced")
     };
-    let next = match (live, queued) {
-        (true, _) if delete.is_some() => delete.unwrap_or_default(),
-        (true, _) => LINKS_STAY,
-        (false, _) if id.is_empty() => "Restore a time in calendarStart",
-        (false, _) => {
+    let next = match live {
+        true if delete.is_some() => delete.unwrap_or_default(),
+        true => LINKS_STAY,
+        false if id.is_empty() => "Restore a time in calendarStart",
+        false => {
             "Restore a time in calendarStart. To delete the event instead, set status: cancelled and keep the note at this path until google drain has sent any queued update, then run calendar sync --simulate and google drain"
         }
     };
@@ -694,7 +693,7 @@ fn delete_targets(
     let (_, dest) = sim.destination(None)?;
     // With the real client only a delete whose event is gone gets here.
     let next = if sim.live() {
-        "If the event is gone, remove that link (calendarEventId or calendar_event_id) from the note first"
+        "If the event is gone and the note file carries that link (calendarEventId or calendar_event_id), remove that link first. If the file does not carry it yet, settle the earlier receipt that writes it, then run google drain --dry-run again"
     } else {
         UNLINK
     };
@@ -1048,16 +1047,12 @@ fn plan_sync(
         |id: &str, all_day: bool, tracked: bool| links[id].len() > 1 || (all_day && tracked);
     let hold_reason = |id: &str, path: &str| {
         let paths = &links[id];
-        // A receipt needs no call, so its record does not count as waiting.
-        let queued = pending.iter().any(|r| {
-            !sim.has_receipt(r.id())
-                && (r.data["googleTaskId"] == id || paths.iter().any(|p| r.data["taskPath"] == *p))
-        });
         // A delete that only has to settle wants the link gone. Without a receipt
-        // it changes nothing with the real client, so the links stay.
+        // it changes nothing with the real client, so the links stay. A record that
+        // no longer matches its receipt does not show which event that was for.
         let delete = pending.iter().find(|r| {
             sim.live()
-                && sim.has_receipt(r.id())
+                && matches!(sim.receipt(&r.data), Ok(Some(_)))
                 && r.data["op"] == "calendarDelete"
                 && r.data["googleTaskId"] == id
                 && (r.data["calendarId"].as_str())
@@ -1065,7 +1060,7 @@ fn plan_sync(
         });
         let delete = delete.map(|r| format!("Its delete waits as record {}. {DRAIN_VIEW}", r.id()));
         if paths.len() == 1 {
-            return all_day_hold(id, path, sim.live(), queued, delete.as_deref());
+            return all_day_hold(id, path, sim.live(), delete.as_deref());
         }
         let next = match &delete {
             Some(delete) => delete,

@@ -323,8 +323,7 @@ impl Record {
                 || sim.has_receipt(self.id())
                 || (r["status"] == "prepared" && !self.preparation_conflicts(sim).is_empty());
         }
-        ledger.unbound(r)
-            || (r["op"] == "upsert" && !ws.task_linked(r["googleTaskId"].as_str().unwrap()))
+        ledger.unbound(r) || (r["op"] == "upsert" && !ws.task_linked(r))
     }
 
     fn missing_calendar_note(&self, ws: &Workspace, sim: &Simulation) -> Option<String> {
@@ -1066,6 +1065,8 @@ pub(crate) struct Unsettled {
     mismatched: bool,
     /// Only Maru may finish it, so no drain settles it.
     web: bool,
+    /// With the real client nothing settles or ends a preparation with a receipt.
+    stuck: bool,
 }
 
 impl Unsettled {
@@ -1100,6 +1101,7 @@ impl Unsettled {
             assumed: false,
             mismatched,
             web: record.web_action(),
+            stuck: sim.live() && r["status"] == "prepared" && sim.has_receipt(record.id()),
         }
     }
 
@@ -1211,6 +1213,12 @@ impl Unsettled {
         if self.mismatched {
             return format!(
                 "record {} no longer matches its receipt, so what its call changed is unknown and other records wait for it. Restore the original values of that record, settle it in a drain of its own with --settle-only and the name google drain --dry-run then shows for it, then run google drain --dry-run again for this record",
+                self.id
+            );
+        }
+        if self.stuck {
+            return format!(
+                "record {} is prepared but has a receipt for the same note or item, and no command settles or ends such a record. This record waits for it, so leave both as they are",
                 self.id
             );
         }
@@ -1790,9 +1798,14 @@ impl Workspace {
         Ok(doc)
     }
 
-    // Only a readable note with valid links proves an insert has settled.
-    fn task_linked(&self, id: &str) -> bool {
-        let links = |doc: &Document| text(doc, "googleTaskId").as_deref() == Some(id);
+    // Only a readable note with valid links proves an insert has settled. A task
+    // ID names one task only within its list.
+    fn task_linked(&self, record: &Value) -> bool {
+        let (id, list) = (&record["googleTaskId"], &record["googleTaskListId"]);
+        let links = |doc: &Document| {
+            text(doc, "googleTaskId").as_deref() == id.as_str()
+                && !distinct_task_lists(list.as_str(), text(doc, "googleTaskListId").as_deref())
+        };
         if self.nested {
             let notes = (self.on_disk.tasks).get_or_init(|| self.task_notes());
             let mut docs = notes

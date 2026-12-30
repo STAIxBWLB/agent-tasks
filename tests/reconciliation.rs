@@ -9427,6 +9427,102 @@ mod gws_recovery {
         save(root, &record_path(id), &record);
     }
 
+    fn save_receipts(root: &Path, all: &[(&str, &str)]) {
+        let mut receipts = json!({"schema":"atask.gws-receipts.v1","receipts":{}});
+        for (id, result) in all {
+            let name = name_of(root, id);
+            let intent = name.split_once('=').unwrap().1;
+            receipts["receipts"][id] = json!({"intent":intent,"result":result});
+        }
+        save(root, RECEIPTS, &receipts);
+    }
+
+    // No command settles or ends a preparation with a receipt, so what waits for
+    // it is not told to settle it.
+    #[test]
+    fn a_change_behind_a_prepared_receipt_gets_no_step() {
+        let stub = Stub::new();
+        let note = "---\ntitle: Initial\nstatus: active\ngoogleTaskId: t1\ngoogleTaskListId: resolved\n---\n";
+        let tmp = live(&json!({"notes":{(ONE):note}}), &stub);
+        let root = tmp.path();
+        let mut second = task_upsert("t1");
+        second["id"] = json!("b");
+        second["taskPath"] = json!(ONE);
+        second["attempts"] = json!(0);
+        save(root, &record_path("b"), &second);
+        let mut first = insert_record(false, "a", ONE);
+        first["status"] = json!("prepared");
+        save(root, &record_path("a"), &first);
+        save_receipts(root, &[("a", "made-1")]);
+        const WHY: &str = "no command settles or ends";
+        let why = held_reason(&shipped(root, VIEW), "b").unwrap();
+        assert!(why.contains(WHY), "{why}");
+        assert!(!why.contains("settle it with"), "{why}");
+        not_approved(root, "b", &[], WHY);
+    }
+
+    // The same ID on another list is another task, so a note that links it does
+    // not show that this change has landed.
+    #[test]
+    fn a_link_to_another_list_finishes_no_change() {
+        let stub = Stub::new();
+        let two = "---\ngoogleTaskId: t1\ngoogleTaskListId: other\n---\n";
+        let tmp = live(&json!({"notes":{(ONE):TIMED,(TWO):two}}), &stub);
+        let root = tmp.path();
+        let mut first = task_upsert("t1");
+        first["id"] = json!("a");
+        first["taskPath"] = json!(ONE);
+        first["status"] = json!("syncing");
+        first["attempts"] = json!(1);
+        save(root, &record_path("a"), &first);
+        save(root, &record_path("b"), &insert_record(false, "b", ONE));
+        not_approved(root, "b", &[], "");
+        // On the list of the change it is the same task.
+        put(root, TWO, &two.replace("other", "resolved"));
+        approved(root, "b", &[]);
+    }
+
+    // The receipt of an insert links the note in the view only, so the text on
+    // the delete does not say that the file has the link.
+    #[test]
+    fn a_delete_behind_the_receipt_of_an_insert_does_not_presume_the_link() {
+        let stub = Stub::new();
+        let tmp = live(&json!({"notes":{(ONE):TIMED}}), &stub);
+        let root = tmp.path();
+        save(root, &record_path("a"), &insert_record(true, "a", ONE));
+        let mut second = insert_record(true, "b", ONE);
+        second["op"] = json!("calendarDelete");
+        second["googleTaskId"] = json!("made-1");
+        second.as_object_mut().unwrap().remove("calendar");
+        save(root, &record_path("b"), &second);
+        save_receipts(root, &[("a", "made-1"), ("b", "made-1")]);
+        let why = held_reason(&shipped(root, VIEW), "b").unwrap();
+        assert!(why.contains("If the file does not carry it yet"), "{why}");
+    }
+
+    // A changed record does not show which event its receipt was for.
+    #[test]
+    fn a_changed_delete_is_not_named_for_an_all_day_note() {
+        let stub = Stub::new();
+        let tmp = live(&parse(TRACKED), &stub);
+        let root = tmp.path();
+        let note = fs::read_to_string(root.join(NOTE_A)).unwrap();
+        let note = note.replace("T10:00:00+09:00", "");
+        put(root, NOTE_A, &note.replace("T11:00:00+09:00", ""));
+        for (event, waits) in [("evt-a", true), ("evt-b", false)] {
+            queue_delete(root, "gone", event);
+            save_receipts(root, &[("gone", event)]);
+            queue_delete(root, "gone", "evt-a");
+            let plan = shipped(root, PREVIEW).to_string();
+            assert!(plan.contains("all-day note"), "{plan}");
+            assert_eq!(
+                plan.contains("Its delete waits as record gone"),
+                waits,
+                "{plan}"
+            );
+        }
+    }
+
     // A view settles the receipt of the other event only in memory. On disk the
     // ledger still gives the note to two events, so its link stays.
     #[test]
