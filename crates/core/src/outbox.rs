@@ -1107,7 +1107,7 @@ pub(crate) struct Unsettled {
     mismatched: bool,
     /// Only Maru may finish it, so no drain settles it.
     web: bool,
-    /// With the real client nothing settles or ends a preparation with a receipt.
+    /// No command settles or ends a preparation with a receipt.
     stuck: bool,
 }
 
@@ -1143,7 +1143,7 @@ impl Unsettled {
             assumed: false,
             mismatched,
             web: record.web_action(),
-            stuck: sim.live() && r["status"] == "prepared" && sim.has_receipt(record.id()),
+            stuck: r["status"] == "prepared" && sim.has_receipt(record.id()),
         }
     }
 
@@ -1252,22 +1252,23 @@ impl Unsettled {
                 }
             );
         }
-        // No restored value gets this one settled, so it is asked for first.
-        if self.stuck && self.mismatched {
+        // No restored value gets this one settled, so it is asked for first. What
+        // to do about it depends on the provider, and its own hold says that.
+        if self.stuck {
             return format!(
-                "record {} is prepared but has a receipt that it no longer matches, so what its call changed is unknown, and no command settles or ends such a record. Other records wait for it, so leave it as it is",
+                "record {} is prepared but has a receipt {}. No command settles or ends such a record. Run google drain --dry-run and go by what it shows for record {}",
+                self.id,
+                if self.mismatched {
+                    "that it no longer matches, so what its call changed is unknown and other records wait for it"
+                } else {
+                    "for the same note or item, so this record waits for it"
+                },
                 self.id
             );
         }
         if self.mismatched {
             return format!(
                 "record {} no longer matches its receipt, so what its call changed is unknown and other records wait for it. Restore the original values of that record, settle it in a drain of its own with --settle-only and the name google drain --dry-run then shows for it, then run google drain --dry-run again for this record",
-                self.id
-            );
-        }
-        if self.stuck {
-            return format!(
-                "record {} is prepared but has a receipt for the same note or item, and no command settles or ends such a record. This record waits for it, so leave both as they are",
                 self.id
             );
         }

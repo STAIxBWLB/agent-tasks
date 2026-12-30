@@ -2021,6 +2021,57 @@ fn an_unnamed_receipt_holds_an_insert_of_the_same_item_at_another_path() {
     assert!(why.contains("record a has a receipt"), "{report}");
 }
 
+// What waits for a preparation that no command settles or ends is sent to the
+// hold of that record, which alone says what to do about it.
+fn sent_to_its_hold(why: &str, id: &str) {
+    assert!(why.contains("No command settles or ends"), "{why}");
+    assert!(why.contains(&format!("go by what it shows for record {id}")));
+    for step in ["Restore", "ettle it", "--settle-only"] {
+        assert!(!why.contains(step), "{step}: {why}");
+    }
+    // An insert also quotes that hold, which can say to leave the record.
+    let own = why.split(". Also: ").next().unwrap();
+    assert!(!own.to_lowercase().contains("leave"), "{why}");
+}
+
+#[test]
+fn a_change_behind_a_prepared_receipt_of_the_fixture_is_sent_to_its_hold() {
+    let tmp = pair();
+    let root = tmp.path();
+    save(root, &record_path("a"), &insert_record(false, "a", ONE));
+    assert_eq!(ok(root, DRAIN)["synced"], json!(["a"]));
+    let item = get(root, &record_path("a"))["googleTaskId"].clone();
+    let mut first = insert_record(false, "a", ONE);
+    first["status"] = json!("prepared");
+    let mut second = task_upsert(item.as_str().unwrap());
+    second["id"] = json!("b");
+    second["taskPath"] = json!(ONE);
+    second["googleTaskListId"] = first["googleTaskListId"].clone();
+    save(root, &record_path("b"), &second);
+    let mut other = task_delete("c", "unrelated");
+    other["taskPath"] = json!(TWO);
+    save(root, &record_path("c"), &other);
+    for edited in [false, true] {
+        if edited {
+            first["payload"]["title"] = json!("Edited since");
+        }
+        save(root, &record_path("a"), &first);
+        let own = viewed_drain(root, &[&name_of(root, "a")])["held"]["a"].clone();
+        assert_prepared_hold(own.as_str().unwrap(), "a receipt exists");
+        // Only a changed record holds what is for another item.
+        for id in if edited { &["b", "c"][..] } else { &["b"] } {
+            let report = viewed_drain(root, &[&name_of(root, id)]);
+            let why = report["held"][id].as_str().unwrap();
+            assert_eq!(why.contains("no longer matches"), edited, "{why}");
+            sent_to_its_hold(why, "a");
+        }
+        let all = ok(root, VIEW);
+        let mut rows = all["records"].as_array().unwrap().iter();
+        let row = rows.find(|row| row["id"] == "a").unwrap();
+        assert_eq!(row["reason"], own);
+    }
+}
+
 #[test]
 fn a_link_changed_earlier_in_the_batch_holds_only_the_conflict() {
     let tmp = fixture(&parse(INITIAL));
@@ -9450,10 +9501,9 @@ mod gws_recovery {
         save(root, RECEIPTS, &receipts);
     }
 
-    // No command settles or ends a preparation with a receipt, so what waits for
-    // it is not told to settle it.
+    // The same with the real client, where that hold says to leave the record.
     #[test]
-    fn a_change_behind_a_prepared_receipt_gets_no_step() {
+    fn a_change_behind_a_prepared_receipt_is_sent_to_its_hold() {
         let stub = Stub::new();
         let note = "---\ntitle: Initial\nstatus: active\ngoogleTaskId: t1\ngoogleTaskListId: resolved\n---\n";
         let tmp = live(&json!({"notes":{(ONE):note}}), &stub);
@@ -9467,10 +9517,11 @@ mod gws_recovery {
         first["status"] = json!("prepared");
         save(root, &record_path("a"), &first);
         save_receipts(root, &[("a", "made-1")]);
-        const WHY: &str = "no command settles or ends";
-        let why = held_reason(&shipped(root, VIEW), "b").unwrap();
-        assert!(why.contains(WHY), "{why}");
-        assert!(!why.contains("settle it with"), "{why}");
+        const WHY: &str = "No command settles or ends";
+        const OWN: &str = "Leave the record as it is: no command settles or ends";
+        let view = shipped(root, VIEW);
+        sent_to_its_hold(&held_reason(&view, "b").unwrap(), "a");
+        assert!(held_reason(&view, "a").unwrap().contains(OWN), "{view}");
         not_approved(root, "b", &[], WHY);
 
         // Restored values would not get it settled either, so no record that
@@ -9491,12 +9542,10 @@ mod gws_recovery {
         for id in ["b", "c"] {
             let why = held_reason(&view, id).unwrap();
             assert!(why.contains("no longer matches"), "{id}: {why}");
-            assert!(why.contains(WHY), "{id}: {why}");
-            for step in ["Restore", "settle it", "--settle-only"] {
-                assert!(!why.contains(step), "{id}: {why}");
-            }
+            sent_to_its_hold(&why, "a");
             not_approved(root, id, &[], WHY);
         }
+        assert!(held_reason(&view, "a").unwrap().contains(OWN), "{view}");
         let plan = shipped(root, PREVIEW).to_string();
         assert!(plan.contains("google drain --dry-run"), "{plan}");
         assert!(!plan.contains("estore"), "{plan}");
