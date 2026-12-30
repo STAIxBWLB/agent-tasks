@@ -96,8 +96,7 @@ impl NoteEvents {
                 id: id.clone(),
                 entry: entry.clone(),
                 linked,
-                deletable: on_destination(entry, dest)
-                    && !(linked && !same(named.as_deref(), dest)),
+                deletable: on_destination(entry, dest) && (!linked || same(named.as_deref(), dest)),
                 on_default: on_destination(entry, dest)
                     || entry.is_null() && same(named.as_deref(), dest),
             });
