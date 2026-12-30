@@ -26,8 +26,8 @@ against the original record, including its path, before considering a move.
     With `provider: gws` the last one is an unknown outcome instead.
     A manually released calendar delete keeps its earlier outcome warning
     and cannot be superseded. Unrecognized errors cannot authorize a send.
-    With `provider: gws` no calendar change is sent, whatever its state
-    (issue #59).
+    With `provider: gws` no calendar change is sent or confirmed, whatever its
+    state (issue #59).
 - `Receipt` is absent (-), verified (yes), or present with a mismatched intent or result (bad).
   A verified insert may have the original empty-ID intent if the result matches
   the saved ID. A web action ID, an event in the fixture map and a matching title
@@ -416,8 +416,8 @@ With `provider: gws`, keep the desktop app and every scheduled sync stopped
 while a record is held. Where a step below or under "Reviewed decisions" above
 retries, releases or sends a record, follow "Sending one record" in
 [live-run.md](live-run.md) instead: clear no field and run no `google retry`.
-A calendar record is not sent at all (issue #59): it stays held, is
-confirmed or is ended.
+A calendar record is not sent or confirmed at all (issue #59): it stays held,
+is settled from its receipt or is ended.
 Any other `google drain` takes `--settle-only`, the name of the record and its
 own approval. See "Rules for every live drain" there.
 

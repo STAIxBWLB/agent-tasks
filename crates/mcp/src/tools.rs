@@ -129,7 +129,7 @@ fn property(key: &str) -> Value {
             json!({"type":"string","description":"Explicit Today logical day (YYYY-MM-DD). Otherwise use desktop settings."})
         }
         "plan" => {
-            json!({"type":"string","description":"Only with simulate: the fingerprint of the reviewed dry-run plan."})
+            json!({"type":"string","description":"Only with simulate, which provider gws refuses: the fingerprint of the reviewed dry-run plan."})
         }
         "mode" => json!({"type":"string","enum":["dry-run","simulate"]}),
         "bucket" => json!({"type":"string","enum":["active","backlog","archive","calendar"]}),

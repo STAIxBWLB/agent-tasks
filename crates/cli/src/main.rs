@@ -1,7 +1,7 @@
 use anyhow::Result;
 use atask_core::{Change, Clock, Status, Workspace};
 use chrono::NaiveDate;
-use clap::{Args, Parser, Subcommand};
+use clap::{Args, CommandFactory, Parser, Subcommand};
 use std::path::PathBuf;
 
 #[derive(Parser)]
@@ -111,13 +111,8 @@ enum CalendarCommand {
         /// Enqueue for google drain. Refused with provider: gws
         #[arg(long)]
         simulate: bool,
-        /// Publish only if the plan still has this --dry-run fingerprint
-        #[arg(
-            long,
-            value_name = "FINGERPRINT",
-            requires = "simulate",
-            conflicts_with = "dry_run"
-        )]
+        /// With --simulate: publish only if the plan still has this fingerprint
+        #[arg(long, value_name = "FINGERPRINT")]
         plan: Option<String>,
         #[arg(long)]
         destination: Option<String>,
@@ -148,7 +143,7 @@ enum GoogleCommand {
     },
     /// Release one record for the next drain (refused with gws).
     Retry { id: String },
-    /// Record that a gws change was applied, or its item already deleted.
+    /// Record that a gws task change was applied or its task is gone.
     ///
     /// For what you found at the provider after an unknown outcome, or after a
     /// delete that did not find its item.
@@ -220,6 +215,23 @@ fn main() -> std::process::ExitCode {
 }
 
 fn run(cli: Cli) -> Result<()> {
+    // The own message of clap would tell a reader of gws to use --simulate.
+    if let Command::Calendar {
+        command:
+            CalendarCommand::Sync {
+                simulate: false,
+                plan: Some(_),
+                ..
+            },
+    } = &cli.command
+    {
+        Cli::command()
+            .error(
+                clap::error::ErrorKind::ArgumentConflict,
+                "--plan goes only with --simulate, which publishes a plan with the offline fixture. With provider: gws nothing is published yet (issue #59). For a preview, use --dry-run without --plan",
+            )
+            .exit();
+    }
     let workspace = match &cli.command {
         Command::Manifest { json } => {
             debug_assert!(*json);

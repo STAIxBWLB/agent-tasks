@@ -1,7 +1,7 @@
 //! Plan from a complete synthetic note scan. Only simulation enqueues work.
 use crate::{
     Workspace,
-    outbox::{Claims, GIVE_UP, Holds, NOT_YET, Record, Replay, Unsettled, settlement_failed},
+    outbox::{Claims, Holds, NOT_YET, Record, Replay, Unsettled, settlement_failed},
     simulation::Simulation,
     storage::atomic,
     text,
@@ -93,46 +93,6 @@ impl Ledger {
     /// Whether the ledger has an entry for this event ID.
     pub fn owns(&self, id: &str) -> bool {
         self.0["events"].get(id).is_some()
-    }
-
-    /// The calendar of this record, unless it can be another one at Google.
-    pub fn check_calendar<'a>(sim: &'a Simulation, r: &Value) -> Result<&'a str> {
-        let dest = Self::destination(sim, r)?;
-        // Google knows no key of the settings, so with the real client a call may
-        // have gone to another calendar than the key stands for.
-        ensure!(
-            !sim.live() || r["calendarId"] == dest,
-            "record {} names its calendar {}, which is a key in workspace.config.yaml and not the ID of the calendar. Google may take it for another calendar, so atask does not confirm this record. {GIVE_UP}",
-            r["id"].as_str().unwrap_or_default(),
-            r["calendarId"]
-        );
-        Ok(dest)
-    }
-
-    /// Refuses a change to an event that the ledger does not have on the
-    /// record's calendar. The same ID on another calendar is another event.
-    pub fn check_tracked(&self, sim: &Simulation, r: &Value) -> Result<()> {
-        let dest = Self::check_calendar(sim, r)?;
-        let id = r["googleTaskId"].as_str().unwrap();
-        ensure!(
-            id.is_empty() || self.0["events"][id]["calendarId"] == dest,
-            "its saved event ID has no ledger entry on its calendar"
-        );
-        Ok(())
-    }
-
-    /// The event that the note of this insert links, or that the ledger already
-    /// has for it. No other ID can settle the insert.
-    pub fn known_event(
-        &self,
-        ws: &Workspace,
-        sim: &Simulation,
-        r: &Value,
-    ) -> Result<Option<String>> {
-        let path = r["taskPath"].as_str().unwrap();
-        let dest = Self::destination(sim, r)?;
-        let linked = backref(&read_replay_note(ws, path)?);
-        Ok(linked.or_else(|| self.other_event(path, dest, None).map(str::to_owned)))
     }
 
     // Another event the ledger already has for this note.
@@ -1093,11 +1053,11 @@ fn plan_sync(
             !sim.has_receipt(r.id())
                 && (r.data["googleTaskId"] == id || paths.iter().any(|p| r.data["taskPath"] == *p))
         });
-        // A delete that is confirmed, or only needs to be, wants the link gone.
-        // Only its own hold knows the step.
+        // A delete that only has to settle wants the link gone. Without a receipt
+        // it changes nothing with the real client, so the links stay.
         let delete = pending.iter().find(|r| {
-            (r.awaits_confirmation(sim)
-                || sim.live() && (r.nothing_to_delete() || sim.has_receipt(r.id())))
+            sim.live()
+                && sim.has_receipt(r.id())
                 && r.data["op"] == "calendarDelete"
                 && r.data["googleTaskId"] == id
                 && (r.data["calendarId"].as_str())
