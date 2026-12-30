@@ -154,7 +154,8 @@ person gives that event of a note up. The entry keeps its `relPath`, and the
 mark says that the event no longer counts as an event of that note: atask can
 insert or bind another one there. The next plan lists the delete of the event.
 atask removes the mark when a note links the event again, and the entry when the
-delete is settled.
+delete is settled. The mark counts only on the default calendar: after
+`default_calendar` was changed, no plan deletes the event and the entry stays.
 
 A desktop that adopts this ledger keeps the field when it rewrites an entry. The
 pinned revision does not know it. If the field is lost, the event counts as one

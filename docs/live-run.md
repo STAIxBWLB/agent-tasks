@@ -328,9 +328,9 @@ atask --workspace "$WS" calendar settle --state "$STATE" --keep="$KEEP" --delete
    It is refused, and changes nothing, if the note, its link or one of these entries is no longer as you saw it. Then begin again at step 2.
 6. Run `calendar sync --dry-run`. It lists a `delete` for each event that you gave up with `--delete`, and nothing for one that you forgot.
 
-The note is written before the ledger. If the run ends between the two, the note already has its new link and the ledger is unchanged. No plan inserts an event in that state, but one can list the delete of an event that you wanted to forget. Begin again at step 2 before anything else, and repeat the decision: it completes the ledger.
+The note is written before the ledger. If the run ends between the two, the note already has its new link and the ledger is unchanged. No plan inserts an event in that state, but one can list the delete of an event that you wanted to forget. Publish no plan until you have begun again at step 2 and repeated the decision, which completes the ledger.
 
-`--delete` can be taken back until the delete is queued. `calendar settle` shows the event again as long as its entry is there, and keeping it removes the mark. A note that links the event also ends the mark with the next plan that is published.
+`--delete` can be taken back until the delete is queued. `calendar settle` shows the event again as long as its entry is there, and keeping it removes the mark. A note that links the event also ends the mark with the next plan that is published. If `default_calendar` is changed before the delete is carried out, the plans show `skipForeign` for the event instead, and its entry stays. It can then only be kept or forgotten, and the person deletes it in Google Calendar.
 
 ### Records left by atask 0.2.0
 

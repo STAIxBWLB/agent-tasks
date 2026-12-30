@@ -7729,6 +7729,18 @@ mod gws_recovery {
             ),
             (
                 "calendar patch",
+                "event that a person gave up",
+                true,
+                |root, _| {
+                    let mut ledger = get(root, LEDGER);
+                    let mut entry = ledger["events"][ODD].clone();
+                    entry["releasedAt"] = json!("2026-07-21T10:00:00Z");
+                    ledger["events"]["evt-2"] = entry;
+                    save(root, LEDGER, &ledger);
+                },
+            ),
+            (
+                "calendar patch",
                 "calendar named by its key",
                 false,
                 |_, r| {
@@ -8185,10 +8197,14 @@ mod gws_recovery {
             "base: &b {calendarEventId: evt-b}\n<<: *b\n",
         ];
         let ledgers = [
-            &[("evt-a", DEFAULT)][..],
-            &[("evt-a", DEFAULT), ("evt-b", DEFAULT)],
-            &[("evt-a", DEFAULT), ("evt-b", OTHER)],
-            &[("evt-a", DEFAULT), ("evt\nRun this", DEFAULT)],
+            &[("evt-a", DEFAULT, false)][..],
+            &[("evt-a", DEFAULT, false), ("evt-b", DEFAULT, false)],
+            &[("evt-a", DEFAULT, false), ("evt-b", OTHER, false)],
+            &[("evt-a", DEFAULT, false), ("evt\nRun this", DEFAULT, false)],
+            // Events that a person gave up.
+            &[("evt-a", DEFAULT, true)],
+            &[("evt-a", DEFAULT, false), ("evt-b", DEFAULT, true)],
+            &[("evt-a", DEFAULT, true), ("evt-b", OTHER, true)],
         ];
         let stub = Stub::new();
         for status in ["ready", "syncing"] {
@@ -8204,8 +8220,11 @@ mod gws_recovery {
                 for events in ledgers {
                     let at = format!("{fields:?}, {events:?}, {status}");
                     let mut ledger = json!({"schema":1,"events":{}});
-                    for (event, calendar) in events {
+                    for (event, calendar, released) in events {
                         ledger["events"][event] = json!({"calendarId":calendar,"relPath":ONE,"payload":record["calendar"]});
+                        if *released {
+                            ledger["events"][event]["releasedAt"] = json!("2026-07-21T10:00:00Z");
+                        }
                     }
                     save(root, LEDGER, &ledger);
                     let held = held_reason(&run(root, VIEW), &id).unwrap();
@@ -14072,6 +14091,42 @@ mod note_events {
         assert!(!actions(root, A).contains(&"insert".into()));
         let why = shipped(root, PREVIEW)["held"][format!("calendarInsert:{A}")].to_string();
         assert!(why.contains("A note with two events"), "{why}");
+
+        // After `default_calendar` was changed no plan deletes the event, given
+        // up or not, and none of them holds the insert on the new calendar.
+        ledger["events"]["evt-rival"]["calendarId"] = json!(EARLIER);
+        for mark in [json!("2026-07-21T10:00:00Z"), Value::Null] {
+            ledger["events"]["evt-rival"]["releasedAt"] = mark;
+            save(root, LEDGER, &ledger);
+            assert_eq!(actions(root, A), ["insert", "skipForeign"]);
+            assert_eq!(actions(root, "evt-rival"), ["skipForeign"]);
+            assert_eq!(view(root)["events"][0]["deletable"], false);
+        }
+    }
+
+    // The mark lets the note have a new event while the old one is deleted.
+    #[test]
+    fn a_new_event_replaces_a_released_one() {
+        let tmp = two(DEFAULT);
+        let root = tmp.path();
+        let mut ledger = get(root, LEDGER);
+        ledger["events"].as_object_mut().unwrap().remove("evt-a");
+        ledger["events"]["evt-rival"]["releasedAt"] = json!("2026-07-21T10:00:00Z");
+        save(root, LEDGER, &ledger);
+        put(
+            root,
+            A,
+            "---\ntitle: Same\ncalendarStart: '2026-07-21T10:00:00+09:00'\n---\n",
+        );
+        ok(root, PUBLISH);
+        viewed_drain(root, &[]);
+        let ledger = get(root, LEDGER);
+        let events = ledger["events"].as_object().unwrap();
+        let own: Vec<_> = (events.iter()).filter(|(_, e)| e["relPath"] == A).collect();
+        assert_eq!(own.len(), 1, "{ledger}");
+        assert_ne!(own[0].0, "evt-rival");
+        assert!(note(root).contains(&format!("calendarEventId: {}", own[0].0)));
+        assert_eq!(actions(root, A), Vec::<String>::new());
     }
 
     // A note that asks for a released event again takes it back.
@@ -14132,8 +14187,11 @@ mod note_events {
                 save(root, LEDGER, &before);
                 assert_eq!(inserts(root), planned, "{calendar} {gone}");
                 assert!(!actions(root, "evt-rival").contains(&"delete".into()));
+                // So the guide says to publish no plan before the repetition.
+                assert_eq!(actions(root, "evt-a"), ["delete"]);
                 settle(root, &["--keep", "evt-rival", gone, "evt-a"]);
                 assert_eq!(note(root), text);
+                assert_eq!(actions(root, "evt-a"), deleted);
             }
         }
     }
@@ -14291,7 +14349,7 @@ mod note_events {
     // and one of a desktop web action is not touched.
     #[test]
     fn queued_changes_come_first() {
-        for status in ["ready", "syncing", "retryNeeded", "authBlocked"] {
+        for status in ["prepared", "ready", "syncing", "retryNeeded", "authBlocked"] {
             for (path, event) in [(A, "evt-z"), (TWO, "evt-rival"), (A, "")] {
                 for web in [false, true] {
                     let tmp = two(DEFAULT);
@@ -14317,6 +14375,67 @@ mod note_events {
         record["status"] = json!("synced");
         save(root, &record_path("done"), &record);
         settle(root, &["--keep", "evt-a", "--delete", "evt-rival"]);
+    }
+
+    // A preparation that never landed is dropped with or without a statement.
+    #[test]
+    fn a_preparation_that_never_landed_is_not_in_the_way() {
+        for settled in [false, true] {
+            let tmp = two(DEFAULT);
+            let root = tmp.path();
+            fs::remove_file(root.join(A)).unwrap();
+            let mut record = insert_record(true, "queued", A);
+            record["status"] = json!("prepared");
+            save(root, &record_path("queued"), &record);
+            if settled {
+                settle(root, &["--delete", "evt-a", "--forget", "evt-rival"]);
+            }
+            let calls = call_count(root);
+            viewed_drain(root, &[]);
+            assert!(!root.join(record_path("queued")).exists());
+            assert_eq!(call_count(root), calls);
+        }
+    }
+
+    // Settling a receipt can change any link or entry, also of another note.
+    #[test]
+    fn a_receipt_that_waits_comes_first() {
+        let tmp = two(DEFAULT);
+        let root = tmp.path();
+        put(root, TWO, TIMED);
+        let record = insert_record(true, "other", TWO);
+        save(root, &record_path("other"), &record);
+        let ledger = get(root, LEDGER);
+        ok(root, DRAIN);
+        put(root, TWO, TIMED);
+        save(root, LEDGER, &ledger);
+        save(root, &record_path("other"), &record);
+        waits(root, "has a receipt that is not settled");
+        ok(root, DRAIN);
+        settle(root, &["--keep", "evt-a", "--delete", "evt-rival"]);
+    }
+
+    // The guide prints the commands in this order.
+    #[test]
+    fn the_commands_of_the_guide_are_accepted() {
+        let tmp = two(DEFAULT);
+        let root = tmp.path();
+        let view = shipped(root, &["calendar", "settle", "--dry-run", "--", A]);
+        let state = view["state"].as_str().unwrap();
+        shipped(
+            root,
+            &[
+                "calendar",
+                "settle",
+                "--state",
+                state,
+                "--keep=evt-a",
+                "--delete=evt-rival",
+                "--",
+                A,
+            ],
+        );
+        assert_eq!(actions(root, "evt-rival"), ["delete"]);
     }
 
     // A task record does not depend on the event fields of its note.
@@ -14360,6 +14479,23 @@ mod note_events {
         let claim = json!({"taskId":"t1","taskPath":A,"lifecycle":"active"});
         save(root, ".maru/task-execution/t1.json", &claim);
         waits(root, "execution claim");
+
+        // Nor one that only a reason names: the claim stands there instead.
+        let tmp = two(DEFAULT);
+        let root = tmp.path();
+        let claim = json!({"taskId":"t2","taskPath":TWO,"lifecycle":"active"});
+        save(root, ".maru/task-execution/t2.json", &claim);
+        let claimed = note(root).replacen("---\n", "---\ntaskId: t2\n", 1);
+        put(root, TWO, &claimed);
+        waits(root, "execution claim");
+        assert!(!view(root)["held"].to_string().contains("is linked by"));
+
+        put(root, TWO, "---\ntaskId: t2\n---\n");
+        let mut record = insert_record(true, "queued", TWO);
+        record["googleTaskId"] = json!("evt-rival");
+        save(root, &record_path("queued"), &record);
+        waits(root, "execution claim");
+        assert!(!view(root)["held"].to_string().contains("record queued"));
     }
 
     // With the real client the statement makes no call either, and the delete
@@ -14381,7 +14517,9 @@ mod note_events {
         let out = cli(root, &[PUBLISH, &["--plan", print]].concat())
             .output()
             .unwrap();
-        assert!(!out.status.success());
+        assert_eq!(out.status.code(), Some(1));
+        let error = String::from_utf8(out.stderr).unwrap();
+        assert!(error.contains("issue #59"), "{error}");
         assert_eq!(before, snapshot(root));
         assert_eq!(stub.calls(), Vec::<String>::new());
         // A queued delete of an event keeps the statement waiting.

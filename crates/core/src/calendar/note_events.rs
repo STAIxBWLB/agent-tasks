@@ -303,7 +303,7 @@ impl Workspace {
         }
         next.save(self).with_context(|| {
             if changed {
-                "the note has its new link, but the ledger is unchanged. Run calendar settle with --dry-run again and repeat the statement"
+                "the note has its new link, but the ledger is unchanged. Publish no plan before you have run calendar settle with --dry-run again and repeated the statement"
             } else {
                 "nothing was changed"
             }
