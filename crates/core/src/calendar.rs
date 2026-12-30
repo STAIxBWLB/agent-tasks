@@ -147,6 +147,50 @@ impl Ledger {
         Ok(dest)
     }
 
+    /// What a confirmation needs beside the checks of a receipt: a call whose
+    /// event and calendar are known.
+    pub fn check_tracked(&self, sim: &Simulation, r: &Value, event: Option<&str>) -> Result<()> {
+        let dest = Self::destination(sim, r)?;
+        // An older version passed the key on, and Google may take it for another
+        // calendar.
+        ensure!(
+            r["calendarId"] == dest,
+            "the record names its calendar by the key {} of workspace.config.yaml, so its call may have changed another calendar than the one that key stands for now",
+            r["calendarId"]
+        );
+        let id = r["googleTaskId"].as_str().unwrap();
+        ensure!(
+            id.is_empty() || self.0["events"][id]["calendarId"] == dest,
+            "the ledger has no entry for its event {id:?} on its calendar, so nothing shows that atask made this event"
+        );
+        // A receipt follows an event to the note that links it now. An insert has
+        // no event yet, so one with an entry elsewhere belongs to that note.
+        if let Some(event) = event.filter(|_| id.is_empty()) {
+            let owner = &self.0["events"][event]["relPath"];
+            ensure!(
+                owner.is_null() || owner == &r["taskPath"],
+                "event {event:?} already has a ledger entry for the note at {owner}, so this record did not create it"
+            );
+        }
+        Ok(())
+    }
+
+    /// The event that the note of this insert links, or that the ledger has for
+    /// its path.
+    pub fn known_event(
+        &self,
+        ws: &Workspace,
+        sim: &Simulation,
+        r: &Value,
+    ) -> Result<Option<String>> {
+        let path = r["taskPath"].as_str().unwrap();
+        let dest = Self::destination(sim, r)?;
+        if let Some(linked) = backref(&read_replay_note(ws, path)?) {
+            return Ok(Some(linked));
+        }
+        Ok(self.other_event(path, dest, None).map(str::to_owned))
+    }
+
     // Resolve without writing. Only drain can adopt a pending event.
     pub fn confirmed_owner(&self, ws: &Workspace, sim: &Simulation, r: &Value) -> Result<String> {
         let dest = Self::destination(sim, r)?;
