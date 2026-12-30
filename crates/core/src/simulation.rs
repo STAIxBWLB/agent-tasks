@@ -527,7 +527,8 @@ fn a_calendar_change_goes_to_the_calendar_that_the_checks_resolved() {
     fs::create_dir_all(root.join(".maru/today")).unwrap();
     fs::write(root.join(".maru/atask.lock"), "").unwrap();
     let (stub, sent) = (root.join("gws"), root.join("sent"));
-    let script = "#!/bin/sh\nprintf '%s\\n' \"$5\" >> \"${0%/*}/sent\"\necho '{\"id\":\"evt\"}'\n";
+    // Google answers a delete with no body.
+    let script = "#!/bin/sh\nprintf '%s\\n' \"$5\" >> \"${0%/*}/sent\"\n[ \"$3\" = delete ] || echo '{\"id\":\"evt\"}'\n";
     fs::write(&stub, script).unwrap();
     fs::set_permissions(&stub, fs::Permissions::from_mode(0o755)).unwrap();
     let config = json!({"task_management":{"provider":"gws","gws_binary":stub,
@@ -543,11 +544,13 @@ fn a_calendar_change_goes_to_the_calendar_that_the_checks_resolved() {
             ("calendarUpsert", "evt"),
             ("calendarDelete", "evt"),
         ] {
-            let record = json!({"id":"a","op":op,"googleTaskId":event,"calendarId":saved,
+            let record = json!({"id":format!("{op} {event} {saved}"),"op":op,
+                "googleTaskId":event,"calendarId":saved,
                 "calendar":{"summary":"A","startIso":"2026-07-21T10:00:00+09:00",
                     "endIso":"2026-07-21T11:00:00+09:00","timeZone":"Asia/Seoul"}});
             let calendar = crate::calendar::Ledger::destination(&sim, &record).unwrap();
             let calendar = calendar.to_owned();
+            assert_eq!(sim.receipt(&record).unwrap(), None);
             fs::write(&sent, "").unwrap();
             let called = sim.call(&record, &calendar).unwrap();
             assert_eq!(called, Called::Done("evt".into()));
