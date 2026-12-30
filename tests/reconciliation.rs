@@ -12415,28 +12415,41 @@ fn a_live_drain_sends_the_plain_record_beside_a_ready_web_record() {
     assert!(format!("{calls:?}").contains("tasks"), "{calls:?}");
 }
 
-// The error says what the option is for, and does not lead a live workspace to a
-// command that it refuses.
+// The error says what each option is for, and leads to no command that is
+// refused too, also in a live workspace.
 #[test]
-fn a_plan_without_simulate_is_a_usage_error() {
+fn calendar_sync_options_that_do_not_go_together_are_a_usage_error() {
+    const PLAN: &str = "--plan goes only with --simulate.";
+    const MODES: &str = "--dry-run and --simulate do not go together.";
     let tmp = fixture(&parse(INITIAL));
-    for args in [
-        &["calendar", "sync", "--plan", "x"][..],
-        &["calendar", "sync", "--dry-run", "--plan", "x"],
+    let before = snapshot(tmp.path());
+    for (options, why) in [
+        (&["--plan", "x"][..], PLAN),
+        (&["--dry-run", "--plan", "x"], PLAN),
+        (&["--plan", "x", "--dry-run"], PLAN),
+        (&["--dry-run", "--simulate"], MODES),
+        (&["--simulate", "--dry-run"], MODES),
+        (&["--dry-run", "--simulate", "--plan", "x"], MODES),
+        (&["--simulate", "--dry-run", "--plan", "x"], MODES),
     ] {
-        let out = cli(tmp.path(), args).output().unwrap();
+        let args = [&["calendar", "sync"], options].concat();
+        let out = cli(tmp.path(), &args).output().unwrap();
         let error = String::from_utf8(out.stderr).unwrap();
         assert_eq!(out.status.code(), Some(2), "{args:?}: {error}");
         for part in [
-            "--plan goes only with --simulate, which publishes a plan with the offline fixture",
+            why,
+            "--simulate publishes a plan with the offline fixture",
             "With provider: gws nothing is published yet (issue #59)",
-            "use --dry-run without --plan",
+            "For a preview, use --dry-run without --simulate and --plan",
         ] {
-            assert!(error.contains(part), "{error}");
+            assert!(error.contains(part), "{args:?}: {error}");
         }
+        // The usage of clap keeps options that were given, refused ones too.
+        assert!(!error.contains("calendar sync"), "{args:?}: {error}");
     }
     let out = cli(tmp.path(), &["calendar", "sync"]).output().unwrap();
     assert_eq!(out.status.code(), Some(2));
+    assert_eq!(snapshot(tmp.path()), before);
 }
 
 #[cfg(unix)]

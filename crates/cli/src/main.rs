@@ -102,11 +102,8 @@ enum CalendarCommand {
     /// With provider: gws only the preview works yet (issue #59).
     #[command(verbatim_doc_comment)]
     Sync {
-        #[arg(
-            long,
-            required_unless_present_any = ["simulate", "plan"],
-            conflicts_with = "simulate"
-        )]
+        // `run` refuses it together with --simulate or --plan.
+        #[arg(long, required_unless_present_any = ["simulate", "plan"])]
         dry_run: bool,
         /// Enqueue for google drain. Refused with provider: gws
         #[arg(long)]
@@ -215,22 +212,33 @@ fn main() -> std::process::ExitCode {
 }
 
 fn run(cli: Cli) -> Result<()> {
-    // The own message of clap would tell a reader of gws to use --simulate.
+    // The own messages of clap would lead a reader of gws to --simulate, or to a
+    // usage that is refused too.
     if let Command::Calendar {
         command:
             CalendarCommand::Sync {
-                simulate: false,
-                plan: Some(_),
+                dry_run,
+                simulate,
+                plan,
                 ..
             },
     } = &cli.command
     {
-        Cli::command()
-            .error(
-                clap::error::ErrorKind::ArgumentConflict,
-                "--plan goes only with --simulate, which publishes a plan with the offline fixture. With provider: gws nothing is published yet (issue #59). For a preview, use --dry-run without --plan",
-            )
-            .exit();
+        let refusal = if *dry_run && *simulate {
+            Some("--dry-run and --simulate do not go together")
+        } else if plan.is_some() && !simulate {
+            Some("--plan goes only with --simulate")
+        } else {
+            None
+        };
+        if let Some(refusal) = refusal {
+            Cli::command()
+                .error(
+                    clap::error::ErrorKind::ArgumentConflict,
+                    format!("{refusal}. --simulate publishes a plan with the offline fixture. With provider: gws nothing is published yet (issue #59). For a preview, use --dry-run without --simulate and --plan"),
+                )
+                .exit();
+        }
     }
     let workspace = match &cli.command {
         Command::Manifest { json } => {
