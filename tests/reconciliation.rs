@@ -14058,6 +14058,7 @@ mod note_events {
         if state.is_empty() {
             let next = "Run calendar settle with --dry-run";
             assert!(error.contains(next), "{error}");
+            assert!(!error.contains(".."), "{error}");
         }
     }
 
@@ -14689,6 +14690,7 @@ mod note_events {
         for choice in ["--delete", "--forget"] {
             not_settled(root, &[choice, "evt-a"], "one event has to stay");
         }
+        not_settled(root, &["--delete", "evt-a"], "it can only be kept\n");
         // Nothing is left to say, and the text names the next step.
         not_settled(root, &["--keep", "evt-a"], "Run calendar sync --dry-run");
         put(

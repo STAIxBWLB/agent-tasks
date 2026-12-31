@@ -17,12 +17,15 @@ struct Event {
     no_keep: Option<String>,
     /// Why no plan can show its delete, even after the ledger has released it.
     no_delete: Option<String>,
+    /// No other event can stay, and one has to.
+    only: bool,
 }
 
 impl Event {
     /// The rest of a refusal of `--keep` or `--delete`.
     fn left(&self) -> &str {
         match (&self.no_keep, &self.no_delete) {
+            _ if self.only => "kept",
             (None, _) => "kept or forgotten",
             (_, None) => "deleted or forgotten",
             _ => "forgotten",
@@ -40,8 +43,6 @@ struct NoteEvents {
     /// The fingerprint of all that a statement depends on.
     state: String,
     held: Vec<String>,
-    /// Whether the next plan would ask for a new event although one can stay.
-    must_keep: bool,
 }
 
 impl NoteEvents {
@@ -77,7 +78,8 @@ impl NoteEvents {
         let no_event = match &doc {
             None => Some(format!("there is no note at {path:?}")),
             Some(_) if here != sim.calendar_id(dest, true) => Some(format!(
-                "the note names calendar {here:?}, and only an event of the default calendar {dest:?} is kept"
+                "the note names calendar {:?}, and only an event of the default calendar {dest:?} is kept",
+                named.as_deref().unwrap_or(dest)
             )),
             Some(_) => None,
         };
@@ -137,6 +139,7 @@ impl NoteEvents {
                 linked,
                 no_keep: no_event.clone().or_else(|| elsewhere.clone()),
                 no_delete: elsewhere.or_else(|| on.is_none().then(|| no_entry.into())),
+                only: false,
             });
         }
         if events.is_empty() {
@@ -176,7 +179,6 @@ impl NoteEvents {
             shown: Value::Null,
             state: String::new(),
             held,
-            must_keep: false,
         };
         seen.offer(ws, sim)?;
         let claims = Claims::read(ws);
@@ -243,17 +245,17 @@ impl NoteEvents {
                 });
             }
         }
-        self.must_keep = asks && !stay.is_empty();
         if let Some(error) = none
             && self.held.is_empty()
             && (self.events.iter()).all(|e| e.no_keep.is_some() && e.no_delete.is_some())
         {
             self.held.push(format!("{error:#}"));
         }
-        if let ([only], true) = (&stay[..], self.must_keep) {
+        if let ([only], true) = (&stay[..], asks) {
             let mut events = self.events.iter_mut();
             let only = events.find(|e| e.id == *only).unwrap();
-            only.no_delete = Some("it is the only one that can stay, and one has to stay".into());
+            only.no_delete = Some("no other can stay, and one event has to stay".into());
+            only.only = true;
         }
         Ok(())
     }
@@ -319,11 +321,6 @@ impl NoteEvents {
         ensure!(
             named == events,
             "the statement names {named:?}, and it has to name each event of the note exactly once: {events:?}"
-        );
-        ensure!(
-            keep.is_some() || !self.must_keep,
-            "the note at {:?} has an event that can stay, and the next plan would ask for a new one, so one event has to stay. Name it with --keep",
-            self.path
         );
         for e in &self.events {
             if keep == Some(e.id.as_str())
@@ -479,7 +476,8 @@ impl Workspace {
         let seen = NoteEvents::read(self, &sim, note).map_err(refused)?;
         if let Some(reason) = seen.held.first() {
             return Err(refused(anyhow::anyhow!(
-                "{reason}. Run calendar settle with --dry-run to see everything that holds the note"
+                "{}. Run calendar settle with --dry-run to see everything that holds the note",
+                reason.trim_end_matches('.')
             )));
         }
         ensure!(
@@ -489,7 +487,12 @@ impl Workspace {
         let plan = || {
             seen.check(keep, delete, forget)?;
             let records = self.records()?;
-            let (edit, next, _) = seen.outcome(self, &sim, &records, keep, delete, forget)?;
+            let (edit, next, asks) = seen.outcome(self, &sim, &records, keep, delete, forget)?;
+            ensure!(
+                keep.is_some() || !asks || seen.events.iter().all(|e| e.no_keep.is_some()),
+                "the note at {:?} has an event that can stay, and the next plan would ask for a new one, so one event has to stay. Name it with --keep",
+                seen.path
+            );
             ensure!(
                 edit.is_some() || next.0 != seen.ledger.0,
                 "the note and the ledger already say this, so no further statement is needed. Run calendar sync --dry-run to see what the next plan does"
@@ -520,7 +523,6 @@ mod tests {
             shown: Value::Null,
             state: String::new(),
             held: Vec::new(),
-            must_keep: false,
         }
     }
 
