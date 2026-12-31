@@ -1,4 +1,4 @@
-use anyhow::Result;
+use anyhow::{Context, Result};
 use atask_core::{Change, Clock, Status, Workspace};
 use chrono::NaiveDate;
 use clap::{Args, CommandFactory, Parser, Subcommand, error::ContextKind};
@@ -293,6 +293,10 @@ fn run(cli: Cli) -> Result<()> {
             return Ok(());
         }
         Command::Mcp => return atask_mcp::run(&cli.workspace),
+        // Every refusal of a statement says so, also one before it is read.
+        Command::Calendar {
+            command: CalendarCommand::Settle { state: Some(_), .. },
+        } => Workspace::open_fixture(&cli.workspace).context("nothing was changed")?,
         Command::Calendar { .. } | Command::Google { .. } => {
             Workspace::open_fixture(&cli.workspace)?
         }

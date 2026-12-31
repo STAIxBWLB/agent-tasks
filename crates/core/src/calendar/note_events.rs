@@ -43,6 +43,8 @@ struct NoteEvents {
     /// The fingerprint of all that a statement depends on.
     state: String,
     held: Vec<String>,
+    /// Whether the next plan leaves one of the events with the note if it stays.
+    can_stay: bool,
 }
 
 impl NoteEvents {
@@ -108,9 +110,11 @@ impl NoteEvents {
                     "event {id:?} is also linked by {others:?}, and nothing here decides which note it belongs to. Leave the links and the ledger as they are"
                 ));
             }
-            if let Some(on) = on.filter(|on| sim.names_another(on)) {
+            // Without an entry only the note says where the event is.
+            let at = on.unwrap_or(&here);
+            if sim.names_another(at) {
                 held.push(format!(
-                    "the ledger has event {id:?} on calendar {on:?}, and workspace.config.yaml uses that name as the key of another calendar, so nothing here can tell the two apart. Leave the note and the ledger as they are"
+                    "event {id:?} is on calendar {at:?}, and workspace.config.yaml uses that name as the key of another calendar, so nothing here can tell the two apart. Leave the note and the ledger as they are"
                 ));
             }
             // The ledger has one entry for an ID, and a statement names only IDs.
@@ -179,6 +183,7 @@ impl NoteEvents {
             shown: Value::Null,
             state: String::new(),
             held,
+            can_stay: false,
         };
         seen.offer(ws, sim)?;
         let claims = Claims::read(ws);
@@ -207,51 +212,60 @@ impl NoteEvents {
         Ok(seen)
     }
 
-    /// Find out what can be offered for each event: what the next plan carries
-    /// out and does not hold in some statement. If no statement passes, that
-    /// holds the note.
+    /// Find out what can be offered for each event: what some whole statement can
+    /// say. If no statement passes, that holds the note.
     // ponytail: a plan for each pair of events at most, and each reads every
     // note. Share the scan if notes ever have more than a few events.
     fn offer(&mut self, ws: &Workspace, sim: &Simulation) -> Result<()> {
         let records = ws.records()?;
         let all: Vec<_> = self.events.iter().map(|e| e.id.clone()).collect();
-        let mut asks = false;
-        let mut choice = |seen: &Self, keep: Option<&str>, delete: &[String]| {
-            let said = |id: &String| keep == Some(id.as_str()) || delete.contains(id);
-            let rest: Vec<_> = all.iter().filter(|id| !said(id)).cloned().collect();
-            let next = seen.outcome(ws, sim, &records, keep, delete, &rest);
-            next.map(|(.., new)| asks |= keep.is_none() && new)
+        // The events that a statement does not name otherwise are forgotten.
+        let rest = |keep: Option<&str>, delete: &[String]| -> Vec<String> {
+            let said = |id: &&String| keep == Some(id.as_str()) || delete.contains(id);
+            all.iter().filter(|id| !said(id)).cloned().collect()
         };
-        let none = choice(self, None, &[]).err();
         for (i, id) in all.iter().enumerate() {
             if self.events[i].no_keep.is_none() {
-                let kept = choice(self, Some(id), &[]);
+                let id = Some(id.as_str());
+                let kept = self.outcome(ws, sim, &records, id, &[], &rest(id, &[]));
                 self.events[i].no_keep = kept.err().map(|error| format!("{error:#}"));
             }
         }
-        let stay = |e: &&Event| e.no_keep.is_none();
-        let stay: Vec<_> = (self.events.iter().filter(stay))
-            .map(|e| e.id.clone())
-            .collect();
+        let stay = self.events.iter().filter(|e| e.no_keep.is_none());
+        let stay: Vec<_> = stay.map(|e| e.id.clone()).collect();
+        self.can_stay = !stay.is_empty();
+
+        let choice = |seen: &Self, keep: Option<&str>, delete: &[String]| {
+            seen.statement(ws, sim, &records, keep, delete, &rest(keep, delete))
+                .err()
+                .map(|error| format!("{error:#}"))
+        };
+        let none = choice(self, None, &[]);
+        let kept: Vec<_> = stay.iter().map(|id| choice(self, Some(id), &[])).collect();
         for (i, id) in all.iter().enumerate() {
             if self.events[i].no_delete.is_none() {
                 let gone = std::slice::from_ref(id);
-                // A link that cannot be removed stops only a statement without
-                // --keep, so try the delete beside each event that can stay too.
-                let beside = stay.iter().filter(|other| *other != id);
-                self.events[i].no_delete = choice(self, None, gone).err().and_then(|error| {
-                    let mut beside = beside.map(|other| choice(self, Some(other), gone));
-                    (!beside.any(|next| next.is_ok())).then(|| format!("{error:#}"))
-                });
+                let mut why = choice(self, None, gone);
+                // Beside an event that stays, the delete can pass or be a part of
+                // what was already stated.
+                for other in stay.iter().filter(|other| *other != id) {
+                    if why.is_some() {
+                        why = choice(self, Some(other), gone);
+                    }
+                }
+                self.events[i].no_delete = why;
             }
         }
-        if let Some(error) = none
-            && self.held.is_empty()
-            && (self.events.iter()).all(|e| e.no_keep.is_some() && e.no_delete.is_some())
-        {
-            self.held.push(format!("{error:#}"));
+        // If an event can stay, its reason is that nothing is left to state.
+        let refused = kept.iter().chain([&none]).all(Option::is_some);
+        if refused && self.held.is_empty() && self.events.iter().all(|e| e.no_delete.is_some()) {
+            self.held
+                .extend(kept.into_iter().chain([none]).flatten().next());
         }
-        if let ([only], true) = (&stay[..], asks) {
+        // Nothing but --keep passes for it, so its refusal says no more than that.
+        if let [only] = &stay[..]
+            && (self.outcome(ws, sim, &records, None, &[], &all)).is_ok_and(|(.., asks)| asks)
+        {
             let mut events = self.events.iter_mut();
             let only = events.find(|e| e.id == *only).unwrap();
             only.no_delete = Some("no other can stay, and one event has to stay".into());
@@ -306,6 +320,30 @@ impl NoteEvents {
         );
         let asks = (plan.actions.iter()).any(|a| a.rel_path == *path && a.action == "insert");
         Ok((edit, next, asks))
+    }
+
+    /// `outcome` with the checks that need the whole statement. The view offers
+    /// and a statement is taken by this alone, after `offer` has set `can_stay`.
+    fn statement(
+        &self,
+        ws: &Workspace,
+        sim: &Simulation,
+        records: &[Record],
+        keep: Option<&str>,
+        delete: &[String],
+        forget: &[String],
+    ) -> Result<(Option<NoteEdit>, Ledger)> {
+        let (edit, next, asks) = self.outcome(ws, sim, records, keep, delete, forget)?;
+        ensure!(
+            keep.is_some() || !asks || !self.can_stay,
+            "the note at {:?} has an event that can stay, and the next plan would ask for a new one, so one event has to stay. Name it with --keep",
+            self.path
+        );
+        ensure!(
+            edit.is_some() || next.0 != self.ledger.0,
+            "the note and the ledger already say this, so no further statement is needed. Run calendar sync --dry-run to see what the next plan does"
+        );
+        Ok((edit, next))
     }
 
     /// The statement names every event once, and says for each only what atask
@@ -401,9 +439,11 @@ impl NoteEvents {
         // A file can be replaced although its write reports an error, so no text
         // says that nothing was changed from the first write on.
         const PARTLY: &str = "the statement may have been carried out in part. Publish no plan before you have run calendar settle with --dry-run again and stated what is still missing";
+        // As text, because `Value` ignores the order of the entries.
+        let text = |ledger: &Ledger| ledger.0.to_string();
         let unchanged = |ledger: &Ledger| -> Result<()> {
             ensure!(
-                Ledger::load(ws)?.0 == ledger.0,
+                text(&Ledger::load(ws)?) == text(ledger),
                 "the ledger changed while the note was settled. Run calendar settle with --dry-run again"
             );
             Ok(())
@@ -476,7 +516,7 @@ impl Workspace {
         let seen = NoteEvents::read(self, &sim, note).map_err(refused)?;
         if let Some(reason) = seen.held.first() {
             return Err(refused(anyhow::anyhow!(
-                "{}. Run calendar settle with --dry-run to see everything that holds the note",
+                "{}. Run calendar settle with --dry-run to see what holds the note, and again after each change, because one reason can hide the next",
                 reason.trim_end_matches('.')
             )));
         }
@@ -487,17 +527,7 @@ impl Workspace {
         let plan = || {
             seen.check(keep, delete, forget)?;
             let records = self.records()?;
-            let (edit, next, asks) = seen.outcome(self, &sim, &records, keep, delete, forget)?;
-            ensure!(
-                keep.is_some() || !asks || seen.events.iter().all(|e| e.no_keep.is_some()),
-                "the note at {:?} has an event that can stay, and the next plan would ask for a new one, so one event has to stay. Name it with --keep",
-                seen.path
-            );
-            ensure!(
-                edit.is_some() || next.0 != seen.ledger.0,
-                "the note and the ledger already say this, so no further statement is needed. Run calendar sync --dry-run to see what the next plan does"
-            );
-            Ok((edit, next))
+            seen.statement(self, &sim, &records, keep, delete, forget)
         };
         let (edit, next) = plan().map_err(refused)?;
         seen.write(self, edit, &next)?;
@@ -523,6 +553,7 @@ mod tests {
             shown: Value::Null,
             state: String::new(),
             held: Vec::new(),
+            can_stay: false,
         }
     }
 
@@ -573,6 +604,17 @@ mod tests {
             refused(&seen, edit.clone(), "the note changed");
             let seen = start(Some(old));
             fs::write(&ledger, entry("other").to_string()).unwrap();
+            refused(&seen, edit.clone(), "the ledger changed");
+            // Only the order of the entries is another one.
+            let pair = |ids: [&str; 2]| {
+                let events: serde_json::Map<_, _> = (ids.iter())
+                    .map(|id| (id.to_string(), entry("old")["events"]["evt-a"].clone()))
+                    .collect();
+                json!({"schema": 1, "events": events}).to_string()
+            };
+            fs::write(&ledger, pair(["evt-a", "evt-b"])).unwrap();
+            let seen = reviewed(&ws, Some(old));
+            fs::write(&ledger, pair(["evt-b", "evt-a"])).unwrap();
             refused(&seen, edit, "the ledger changed");
         }
         let seen = start(None);

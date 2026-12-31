@@ -14327,35 +14327,57 @@ mod note_events {
             let tmp = two(calendar);
             let root = tmp.path();
             put(root, A, &text);
-            let before = (note(root), get(root, LEDGER));
-            let shown = view(root);
-            assert_eq!(shown["held"].is_array(), held, "{text}: {shown}");
-            if held {
-                continue;
-            }
-            let state = shown["state"].as_str().unwrap();
-            let mut accepted = BTreeSet::new();
-            for a in ["--keep", "--delete", "--forget"] {
-                for rival in ["--keep", "--delete", "--forget"] {
-                    if (a, rival) == ("--keep", "--keep") {
-                        continue;
-                    }
-                    let args = ["calendar", "settle", A, "--state", state];
-                    let choice = [a, "evt-a", rival, "evt-rival"];
-                    let mut run = shipped_cli(root, &[&args[..], &choice].concat());
-                    if run.output().unwrap().status.success() {
-                        accepted.extend([(0, a), (1, rival)]);
-                        put(root, A, &before.0);
-                        save(root, LEDGER, &before.1);
-                    }
-                }
-            }
-            assert!(!accepted.is_empty(), "{text}");
-            for (i, (keep, delete)) in offers(root).into_iter().enumerate() {
-                assert_eq!(keep, accepted.contains(&(i, "--keep")), "{i}: {text}");
-                assert_eq!(delete, accepted.contains(&(i, "--delete")), "{i}: {text}");
+            assert_eq!(
+                view(root)["held"].is_array(),
+                held,
+                "{text}: {}",
+                view(root)
+            );
+            // What a statement leaves behind is offered by the same rule.
+            for (left, ledger) in offers_what_is_accepted(root) {
+                put(root, A, &left);
+                save(root, LEDGER, &ledger);
+                offers_what_is_accepted(root);
             }
         }
+    }
+
+    /// Try every statement about the events of the note, compare the view with
+    /// it and return what each accepted one leaves.
+    #[track_caller]
+    fn offers_what_is_accepted(root: &Path) -> Vec<(String, Value)> {
+        let before = (note(root), get(root, LEDGER));
+        let shown = view(root);
+        let events = shown["events"].as_array().unwrap();
+        let state = shown["state"].as_str().unwrap_or_default();
+        let mut accepted = BTreeSet::new();
+        let mut left = Vec::new();
+        for number in 0..3_usize.pow(events.len() as u32) {
+            let choice: Vec<_> = (0..events.len())
+                .map(|i| ["--keep", "--delete", "--forget"][number / 3_usize.pow(i as u32) % 3])
+                .collect();
+            if choice.iter().filter(|c| **c == "--keep").count() > 1 {
+                continue;
+            }
+            let mut args = vec!["calendar", "settle", A, "--state", state];
+            for (event, choice) in events.iter().zip(&choice) {
+                args.extend([*choice, event["eventId"].as_str().unwrap()]);
+            }
+            if shipped_cli(root, &args).output().unwrap().status.success() {
+                accepted.extend(choice.into_iter().enumerate());
+                left.push((note(root), get(root, LEDGER)));
+                put(root, A, &before.0);
+                save(root, LEDGER, &before.1);
+            }
+        }
+        assert_eq!(shown["held"].is_array(), left.is_empty(), "{shown}");
+        if !left.is_empty() {
+            for (i, (keep, delete)) in offers(root).into_iter().enumerate() {
+                assert_eq!(keep, accepted.contains(&(i, "--keep")), "{i}: {shown}");
+                assert_eq!(delete, accepted.contains(&(i, "--delete")), "{i}: {shown}");
+            }
+        }
+        left
     }
 
     // A failure before anything is read is a refusal like any other.
@@ -14370,6 +14392,8 @@ mod note_events {
         put(root, "workspace.config.yaml", &changed);
         let choice = ["--keep", "evt-a", "--forget", "evt-rival"];
         refused_with(root, &choice, &seen, "gws_binary");
+        put(root, "workspace.config.yaml", "task_management: [");
+        refused_with(root, &choice, &seen, "workspace.config.yaml");
     }
 
     // A note with no link gets one, and one whose linked event the ledger does
@@ -14671,6 +14695,29 @@ mod note_events {
         }
     }
 
+    // The note alone says where an event without an entry is, so its calendar can
+    // have two meanings too.
+    #[test]
+    fn a_link_without_an_entry_waits_on_a_calendar_with_two_meanings() {
+        let by_id = format!("calendarId: {DEFAULT}\n");
+        for name in [&by_id, "calendarId: team\n", ""] {
+            let tmp = two(EARLIER);
+            let root = tmp.path();
+            let mut ledger = get(root, LEDGER);
+            ledger["events"].as_object_mut().unwrap().remove("evt-a");
+            save(root, LEDGER, &ledger);
+            let old = note(root).replace("evt-a", "evt-x");
+            assert!(old.contains(&by_id), "{old}");
+            put(root, A, &old.replace(&by_id, name));
+            // Without a second meaning each name leads to a statement.
+            let seen = state(root);
+            collide(root);
+            let choice = ["--keep", "evt-x", "--forget", "evt-rival"];
+            refused_with(root, &choice, &seen, "the key of another calendar");
+            waits(root, "the key of another calendar");
+        }
+    }
+
     // One event has to stay with a timed note, so the only one that can is not
     // shown as one to delete.
     #[test]
@@ -14685,14 +14732,18 @@ mod note_events {
                 .collect()
         };
         assert_eq!(deletable(root), [true, true]);
-        settle(root, &["--keep", "evt-a", "--forget", "evt-rival"]);
-        assert_eq!(deletable(root), [false]);
-        for choice in ["--delete", "--forget"] {
-            not_settled(root, &[choice, "evt-a"], "one event has to stay");
+        add_rival(root, EARLIER);
+        assert_eq!(deletable(root), [false, false]);
+        for (choice, why) in [
+            ("--delete", "one event has to stay"),
+            ("--delete", "it can only be kept\n"),
+            ("--forget", "one event has to stay"),
+        ] {
+            not_settled(root, &[choice, "evt-a", "--forget", "evt-rival"], why);
         }
-        not_settled(root, &["--delete", "evt-a"], "it can only be kept\n");
+        settle(root, &["--keep", "evt-a", "--forget", "evt-rival"]);
         // Nothing is left to say, and the text names the next step.
-        not_settled(root, &["--keep", "evt-a"], "Run calendar sync --dry-run");
+        waits(root, "Run calendar sync --dry-run");
         put(
             root,
             A,
@@ -14709,7 +14760,7 @@ mod note_events {
         let mut ledger = get(root, LEDGER);
         ledger["events"].as_object_mut().unwrap().remove("evt-a");
         put(root, A, &note(root).replace("calendarEventId: evt-a\n", ""));
-        for mark in ["", "yes", "2026-07-21"] {
+        for mark in ["", "yes", "2026-07-21", "2026-07-21T10:00:60Z"] {
             ledger["events"]["evt-rival"]["releasedAt"] = json!(mark);
             save(root, LEDGER, &ledger);
             assert!(!actions(root, A).contains(&"insert".into()), "{mark:?}");

@@ -8,7 +8,7 @@ use crate::{
 };
 use anyhow::{Context, Result, bail, ensure};
 use atask_frontmatter::Document;
-use chrono::{DateTime, Duration, NaiveDate, NaiveDateTime, TimeZone, Utc};
+use chrono::{DateTime, Duration, NaiveDate, NaiveDateTime, TimeZone, Timelike, Utc};
 use chrono_tz::Tz;
 use serde::Serialize;
 use serde_json::{Value, json};
@@ -31,10 +31,12 @@ fn on_destination(entry: &Value, dest: &str) -> bool {
     entry["calendarId"] == dest
 }
 
-/// Whether the entry has the mark of a decision. Damaged text is none.
+/// Whether the entry has the mark of a decision. Damaged text is none, and chrono
+/// reads a second 60, which atask never writes, as a longer second 59.
 fn marked(entry: &Value) -> bool {
     let mark = entry[RELEASED].as_str();
-    mark.is_some_and(|at| DateTime::parse_from_rfc3339(at).is_ok())
+    mark.and_then(|at| DateTime::parse_from_rfc3339(at).ok())
+        .is_some_and(|at| at.nanosecond() < 1_000_000_000)
 }
 
 /// Counts only while a plan would show the delete, so an event is held again
