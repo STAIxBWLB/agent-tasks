@@ -172,7 +172,8 @@ enum GoogleCommand {
         /// The record's intent exactly as google status shows it.
         #[arg(long, value_name = "HASH")]
         intent: String,
-        /// States that you checked: an earlier call left nothing at the provider
+        /// States for a task change that you checked: an earlier call left nothing
+        /// at the provider. An event update never needs it.
         #[arg(long)]
         not_applied: bool,
         /// Create a new task, because the saved one is gone for good

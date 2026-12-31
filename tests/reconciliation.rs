@@ -1645,6 +1645,25 @@ fn the_fixture_settles_its_own_call_for_a_calendar_named_by_its_key() {
     converged(root, 1, 1);
 }
 
+// Issue #59: the event of the record is on the calendar that had the saved ID.
+#[test]
+fn a_link_retry_is_never_sent_to_a_calendar_that_took_the_name_of_its_own() {
+    let tmp = fixture(&json!({"notes":{(ONE):linked(TIMED, "evt-a")}}));
+    let root = tmp.path();
+    let mut record = insert_record(true, "a", ONE);
+    record["googleTaskId"] = json!("evt-a");
+    record["status"] = json!("retryNeeded");
+    record["attempts"] = json!(1);
+    save(root, &record_path("a"), &record);
+    config(root, &renamed(CONFIG));
+    held(root, "a", "names its calendar by the key");
+    assert_eq!(call_count(root), 0);
+    assert!(!root.join(LEDGER).exists());
+    config(root, CONFIG);
+    assert_eq!(viewed_drain(root, &[])["synced"], json!(["a"]));
+    converged(root, 1, 1);
+}
+
 // From the status, which needs no ledger and no note.
 fn name_of(root: &Path, id: &str) -> String {
     let status = ok(root, STATUS);
@@ -7854,6 +7873,16 @@ mod gws_recovery {
             ("calendar insert", "impossible link", false, |root, _| {
                 put(root, ONE, &linked(TIMED, "'\"evt-1\"'"));
             }),
+            ("calendar unbound", "as it is", false, |_, _| {}),
+            ("calendar unbound", "no link", false, |root, _| {
+                put(root, ONE, TIMED);
+            }),
+            ("calendar unbound", "moved note", false, |root, _| {
+                fs::rename(root.join(ONE), root.join(TWO)).unwrap();
+            }),
+            ("calendar unbound", "linked twice", false, |root, _| {
+                twin(root)
+            }),
             ("task insert", "as it is", true, |_, _| {}),
             ("task insert", "note linked", true, |root, _| {
                 edit(root, "---\n", "---\ngoogleTaskId: evt-1\n");
@@ -11389,6 +11418,178 @@ mod gws_recovery {
                 assert_eq!(fs::read(root.join(ONE)).unwrap(), note, "{at}");
             }
         }
+    }
+
+    // The usual origin of such a record: the program that made the event could
+    // not write the link into the note. The person adds it after the comparison.
+    #[test]
+    fn an_update_whose_note_has_no_link_yet_is_sent_after_the_person_added_it() {
+        let stub = Stub::new();
+        let (template, id) = pending("calendar unbound", &stub);
+        let template = template.path();
+        let note = fs::read_to_string(template.join(ONE)).unwrap();
+        let bare: String = (note.split_inclusive('\n'))
+            .filter(|line| !line.starts_with("calendarEventId:"))
+            .collect();
+        assert_ne!(bare, note);
+        put(template, ONE, &bare);
+        let mut record = get(template, &record_path(&id));
+        record["status"] = json!("retryNeeded");
+        record["attempts"] = json!(1);
+        record["lastError"] = json!("write_back_failed: interrupted binding");
+        save(template, &record_path(&id), &record);
+        for rival in [false, true] {
+            let (_outer, root) = copy(template);
+            let root = root.as_path();
+            let why = if rival {
+                let entry =
+                    json!({"calendarId":DEFAULT,"relPath":ONE,"payload":record["calendar"]});
+                save(
+                    root,
+                    LEDGER,
+                    &json!({"schema":1,"events":{"evt-rival":entry}}),
+                );
+                "already has event \"evt-rival\""
+            } else {
+                "no live backref"
+            };
+            // No text asks for the link: atask cannot know whose event it is.
+            let refused = |options: &[&str]| {
+                let args = approve_args(root, &id, options);
+                let args: Vec<_> = args.iter().map(String::as_str).collect();
+                let text = refusal(root, &args);
+                assert!(text.contains(why), "{text}");
+                assert_eq!(text.contains("no live backref"), !rival, "{text}");
+                for step in [
+                    "Restore",
+                    "add the",
+                    "Add the",
+                    "link it",
+                    "calendarEventId",
+                ] {
+                    assert!(!text.contains(step), "{step}: {text}");
+                }
+            };
+            refused(&[]);
+            refused(&["--not-applied"]);
+            stays(root, &id, ONLY_UNBOUND);
+            put(root, ONE, &note);
+            if rival {
+                refused(&[]);
+                continue;
+            }
+            let name = approved(root, &id, &[]);
+            sends_once(root, &id, &name);
+            assert_eq!(get(root, LEDGER)["events"][ODD]["relPath"], ONE);
+            assert_eq!(fs::read_to_string(root.join(ONE)).unwrap(), note);
+        }
+    }
+
+    // An execution claim on the note comes before each of these reasons, also
+    // when the event is linked by another note than the queued one.
+    #[test]
+    fn a_claim_comes_before_what_an_update_without_a_ledger_entry_needs() {
+        let stub = Stub::new();
+        let (template, id) = pending("calendar unbound", &stub);
+        let template = template.path();
+        let before = get(template, &record_path(&id));
+        let name = approved(template, &id, &[]);
+        let note = fs::read_to_string(template.join(ONE)).unwrap();
+        let claimed = |text: &str| text.replacen("---\n", "---\ntaskId: t1\n", 1);
+        let all_day = note.replace("'2026-07-21T10:00:00Z'", "'2026-07-21'");
+        assert_ne!(all_day, note);
+        // The notes at ONE and TWO, and which of them has the claim.
+        let cases = [
+            ("as it is", Some(claimed(&note)), None, ONE),
+            ("all day", Some(claimed(&all_day)), None, ONE),
+            ("no link", Some(claimed(TIMED)), None, ONE),
+            ("moved", None, Some(claimed(&note)), TWO),
+            (
+                "moved, claim at the old path",
+                None,
+                Some(claimed(&note)),
+                ONE,
+            ),
+            ("two notes", Some(note.clone()), Some(claimed(&note)), TWO),
+            ("two notes", Some(claimed(&note)), Some(note.clone()), ONE),
+        ];
+        for (what, one, two, at) in cases {
+            for (lifecycle, approval) in [
+                ("active", true),
+                ("released", true),
+                ("active", false),
+                ("released", false),
+            ] {
+                let (_outer, root) = copy(template);
+                let root = root.as_path();
+                for (path, text) in [(ONE, &one), (TWO, &two)] {
+                    match text {
+                        Some(text) => put(root, path, text),
+                        None => _ = fs::remove_file(root.join(path)),
+                    }
+                }
+                let claim = json!({"taskId":"t1","taskPath":at,"lifecycle":lifecycle});
+                save(root, ".maru/task-execution/t1.json", &claim);
+                if !approval {
+                    save(root, &record_path(&id), &before);
+                    not_approved(root, &id, &[], "execution claim");
+                }
+                stays(root, &id, "execution claim");
+                let view = shipped(root, &[VIEW, &["--", &name]].concat());
+                let reason = view["records"][0]["reason"].as_str().unwrap();
+                for step in [
+                    "put it back",
+                    "Restore a time",
+                    "Reconcile",
+                    "google approve",
+                ] {
+                    assert!(!reason.contains(step), "{what}, {step}: {reason}");
+                }
+                let preview = shipped(root, PREVIEW);
+                assert_eq!(preview["held"][&id], reason, "{what}: {preview}");
+            }
+        }
+        sends_once(template, &id, &name);
+    }
+
+    // The plan never shows a second change for the note. It leads to the view,
+    // whatever that says about the record.
+    #[test]
+    fn a_plan_points_to_the_view_for_an_update_without_a_ledger_entry() {
+        let stub = Stub::new();
+        let (template, id) = pending("calendar unbound", &stub);
+        let template = template.path();
+        let name = name_of(template, &id);
+        let view = |root: &Path| {
+            let view = shipped(root, &[VIEW, &["--", &name]].concat());
+            view["records"][0].clone()
+        };
+        let planned = |root: &Path| {
+            let preview = shipped(root, PREVIEW);
+            assert_eq!(preview["held"], json!({(&id):pointer(&id)}), "{preview}");
+            let actions = preview["actions"].as_array().unwrap();
+            let waits = |action: &Value| action["action"] == "pending";
+            assert!(
+                !actions.is_empty() && actions.iter().all(waits),
+                "{preview}"
+            );
+        };
+        assert_eq!(view(template)["outcome"], "hold");
+        planned(template);
+        approved(template, &id, &[]);
+        assert_eq!(view(template)["outcome"], "send");
+        planned(template);
+        let (_outer, root) = copy(template);
+        fs::rename(root.join(ONE), root.join(TWO)).unwrap();
+        let row = view(&root);
+        assert_eq!(row["outcome"], "hold");
+        let why = row["reason"].as_str().unwrap();
+        assert!(why.contains("is linked by the note at"), "{why}");
+        planned(&root);
+        sends_once(template, &id, &name);
+        let preview = shipped(template, PREVIEW);
+        assert_eq!(preview["held"], json!({}), "{preview}");
+        assert_eq!(preview["actions"], json!([]), "{preview}");
     }
 
     // The call was made and nothing after it was written.
