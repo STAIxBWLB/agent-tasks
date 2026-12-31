@@ -14405,7 +14405,11 @@ mod note_events {
             if goes {
                 settle(root, &["--forget", "evt-a"]);
             } else {
-                not_settled(root, &["--forget", "evt-a"], "ask for a new event");
+                not_settled(
+                    root,
+                    &["--forget", "evt-a"],
+                    "although one of these fits the note",
+                );
             }
         }
     }
@@ -14553,7 +14557,7 @@ mod note_events {
         not_settled(
             root,
             &["--forget", "evt-a", "--forget", "evt-rival"],
-            "it has one that can stay",
+            "although one of these fits the note",
         );
         let mut ledger = get(root, LEDGER);
         ledger["events"]["evt-a"]["calendarId"] = json!(EARLIER);
@@ -14772,14 +14776,22 @@ mod note_events {
         let tmp = two(EARLIER);
         let root = tmp.path();
         for choice in ["--delete", "--forget"] {
-            let why = "it has one that can stay";
+            let why = "although one of these fits the note";
             not_settled(root, &[choice, "evt-a", "--forget", "evt-rival"], why);
         }
         settle(root, &["--keep", "evt-a", "--forget", "evt-rival"]);
         // Nothing is left to say, and the texts name no other statement.
         not_settled(root, &["--keep", "evt-a"], "already say this");
-        not_settled(root, &["--delete", "evt-a"], "it has one that can stay");
-        not_settled(root, &["--forget", "evt-a"], "it has one that can stay");
+        not_settled(
+            root,
+            &["--delete", "evt-a"],
+            "although one of these fits the note",
+        );
+        not_settled(
+            root,
+            &["--forget", "evt-a"],
+            "although one of these fits the note",
+        );
         put(
             root,
             A,

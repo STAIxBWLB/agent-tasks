@@ -249,7 +249,7 @@ impl NoteEvents {
     ) -> Result<(Option<NoteEdit>, Ledger)> {
         let (edit, next, asks) = self.outcome(ws, sim, records, keep, delete, forget)?;
         // Whether the next plan leaves this event with the note if it stays.
-        let can_stay = |e: &Event| {
+        let fits = |e: &Event| {
             let rest: Vec<_> = (self.events.iter())
                 .filter(|other| other.id != e.id)
                 .map(|other| other.id.clone())
@@ -260,8 +260,8 @@ impl NoteEvents {
                     .is_ok()
         };
         ensure!(
-            keep.is_some() || !asks || !self.events.iter().any(can_stay),
-            "the next plan would ask for a new event for the note at {:?}, although it has one that can stay, so atask does not take every event from it",
+            keep.is_some() || !asks || !self.events.iter().any(fits),
+            "this takes every event from the note at {:?}, and the next plan would ask for a new one although one of these fits the note",
             self.path
         );
         ensure!(
