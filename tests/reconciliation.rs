@@ -10277,7 +10277,8 @@ mod gws_recovery {
                 let tmp = live(&parse(TRACKED), &stub);
                 let root = tmp.path();
                 let note = fs::read_to_string(root.join(NOTE_A)).unwrap();
-                put(root, NOTE_A, &note.replace("title: Same", title));
+                let note = note.replace("title: Same", title);
+                put(root, NOTE_A, &note);
                 let mut ledger = get(root, LEDGER);
                 let mut rival = ledger["events"]["evt-a"].clone();
                 rival["calendarId"] = json!(calendar);
@@ -10297,6 +10298,8 @@ mod gws_recovery {
                 for field in ["actions", "held"] {
                     assert_eq!(after[field], before[field], "{calendar} {title}");
                 }
+                assert_eq!(fs::read_to_string(root.join(NOTE_A)).unwrap(), note);
+                assert!(stub.calls().is_empty());
             }
         }
     }

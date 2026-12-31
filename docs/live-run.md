@@ -94,7 +94,7 @@ This is a decision of its own that the person makes, and no other approval inclu
 
 - `google status` shows every record as `synced`.
 - `held` is empty in a new `calendar sync --dry-run`. It can name an event although no record waits, for example when the note of a synced event is now all-day. Do what each reason says first. If a reason leaves nothing to do before issue #59 is done, the app and the syncs stay stopped until then.
-- The person has read the `actions` of that preview and accepts each one. atask carries none of them out with `provider: gws`, but the app and the syncs can send calendar changes without an approval. A `delete` can stand there while `held` is empty ("Deleting an event" below). What the app and the syncs send can differ from this list. One case is known: for every ledger entry on another calendar than the default one, the sync of the desktop revision pinned in [desktop-adoption.md](desktop-adoption.md) can delete the event on that calendar, also when a note links it. atask lists no `delete` for it. Look for such entries in `.maru/today/calendar-sync.json` before you decide.
+- The person has read the `actions` of that preview and accepts each one. atask carries none of them out with `provider: gws`, but the app and the syncs can send calendar changes without an approval. A `delete` can stand there while `held` is empty ("Deleting an event" below). What the app and the syncs send can differ from this list. One case is known: a ledger entry on another calendar than the default one, where atask shows `skipForeign` or nothing. The sync of the desktop revision pinned in [desktop-adoption.md](desktop-adoption.md) can delete that event on the calendar of its entry, unless an active, timed note links it and names the default calendar or none. If such a note links it and its time or text has changed, the sync sends the change to the event with this ID on the default calendar instead, which may be another event. Look for such entries in `.maru/today/calendar-sync.json`, and look at the ID on both calendars before you decide.
 
 Until then the app and every scheduled sync, `maru calendar-sync` included, stay stopped, also when a run ends early. These checks are necessary, but they do not show that starting is safe: atask cannot see everything that the app and the syncs do. The person reads the risks under "Records of web actions" in `docs/outbox-recovery.md` before deciding.
 
@@ -300,7 +300,7 @@ Such an entry, in `actions` or under `held`, can keep the desktop app and every 
 
 ### A note with two events
 
-`.maru/today/calendar-sync.json` can give one note to two or more events, for example after `default_calendar` was changed. No command settles that (issue #59). `calendar sync --dry-run` shows such an event with the path of the note in `relPath`, although the note links another one: as `delete`, or as `skipForeign` if it is on another calendar. If the note links no event, it is under `held` as `calendarInsert:PATH`.
+`.maru/today/calendar-sync.json` can give one note to two or more events, for example after `default_calendar` was changed. No command settles that (issue #59). `calendar sync --dry-run` shows such an event with the path of the note in `relPath`, although the note links another one: as `delete`, or as `skipForeign` if it is on another calendar. A note that links no event can be under `held` as `calendarInsert:PATH`, but not in every case. Leave such a note alone also if nothing holds it.
 
 The person can repair this by hand in one case: **the event that the note links is the right one, and only the entries of the others go.** The link of the note stays as it is. An error in this file can delete an event or create a second one, so do it only if every condition holds. If one does not, or you cannot tell, change nothing. The preview then goes on showing the events, and the app and the syncs stay stopped.
 
@@ -308,11 +308,11 @@ The person can repair this by hand in one case: **the event that the note links 
 2. `google status` shows every record as `synced`. Settle or end the others first.
 3. Run `calendar sync --dry-run` and keep the output. Nothing under `held` names the note or one of its events, and the event that the note links is not in `actions` as `adopt`, `delete`, `skipAllDay` or `skipForeign`.
 4. In `.maru/today/calendar-sync.json`, find every entry under `events` whose `relPath` is the path of the note. The event that the note links has to be one of them, and the `calendarId` of its entry has to be the `id` of the `default_calendar` in `workspace.config.yaml`.
-5. Look for each of these event IDs in the notes, with `grep -rlF -- EVENT_ID tasks calendar`. No file but this note has one of them, also none that is ignored or cancelled.
+5. List the event links of all notes with `grep -rnE 'calendar(E|_e)vent(I|_i)d' tasks calendar`. No file but this note has one of these event IDs, also none that is ignored or cancelled. If the command reports an error, or a line does not show a whole ID in plain text, for example because the value has a backslash or goes on in the next line, you cannot tell.
 6. In `workspace.config.yaml`, no key under `calendars` or `read_only` is also the `id` of a calendar there or the `calendarId` of one of these entries.
 7. The note has no desktop execution claim: `.maru/task-execution/<taskId>.json` does not exist for its `taskId`.
 8. Do the check under "Checking the Google account", then look at each event on the `calendarId` of its entry. Go on only if the one that the note links is the one that belongs to it.
-9. **Approval: this change of the ledger.** The person approves the event IDs whose entries go.
+9. **Approval: this change of the ledger.** The person approves one statement that names the path of the note, the event that stays and each event whose entry goes, every event with its `calendarId` and its ID.
 10. Copy `.maru/today/calendar-sync.json` to a folder outside the workspace. Then remove these entries from the file, each with its ID, and change nothing else in it.
 11. Run `calendar sync --dry-run` again and compare `actions` and `held` with the output of step 3. Only the rows of the events whose entries you removed may be gone. If anything else differs, or the command reports an error, put the copy back and stop.
 
