@@ -6304,6 +6304,31 @@ mod gws_recovery {
         assert!(stub.calls().is_empty());
     }
 
+    // The view settles a waiting receipt on copies. The confirmation reads the
+    // note on disk, so the view offers it only once the link is there.
+    #[test]
+    fn a_link_that_only_the_view_has_written_confirms_nothing() {
+        let stub = Stub::new();
+        let tmp = live(&json!({"notes":{(ONE):TIMED}}), &stub);
+        let root = tmp.path();
+        save(root, &record_path("a"), &insert_record(false, "a", ONE));
+        leave_receipt(root, "a", "x");
+        let record = json!({"id":"b","op":"complete","taskPath":ONE,"googleTaskId":"x",
+            "googleTaskListId":"resolved","status":"syncing","attempts":1});
+        save(root, &record_path("b"), &record);
+        let offered = |root: &Path| {
+            let view = shipped(root, VIEW);
+            let why = held_reason(&view, "b").unwrap();
+            why.contains("google confirm --intent")
+        };
+        assert!(confirm(root, "b", "x").is_err());
+        assert!(!offered(root), "{}", shipped(root, VIEW));
+        ok(root, &[SETTLE_ONLY, &["--", &name_of(root, "a")]].concat());
+        assert!(offered(root), "{}", shipped(root, VIEW));
+        confirm(root, "b", "x").unwrap();
+        assert!(stub.calls().is_empty());
+    }
+
     // A target that was not found is checked by what the record does. The
     // steps printed for each kind release it once the target is back.
     #[test]
@@ -14382,7 +14407,7 @@ mod note_events {
         settle(root, &["--keep", "evt-a", "--forget", "evt-rival"]);
         save(root, LEDGER, &ledger);
         collide(root);
-        waits(root, "nothing here can tell them apart");
+        waits(root, "the key of another calendar");
     }
 
     // The next plan deletes the default event of a note that asks for none, so
@@ -14417,184 +14442,141 @@ mod note_events {
         }
     }
 
-    // A plan holds an ID that two notes link, whatever calendar they mean.
+    // Nothing here decides between two notes, so any other link holds this note:
+    // of a note at whatever calendar, status, time or ignore rule.
     #[test]
-    fn an_event_that_a_foreign_note_links_cannot_stay() {
-        let tmp = two(DEFAULT);
-        let root = tmp.path();
-        let foreign = note(root).replace(DEFAULT, "other");
-        put(root, TWO, &foreign.replace("evt-a", "evt-rival"));
-        assert_eq!(view(root)["events"][1]["linkedBy"], json!([TWO]));
-        not_settled(
-            root,
-            &["--keep", "evt-rival", "--forget", "evt-a"],
-            "it can only be deleted or forgotten",
-        );
-        settle(root, &["--keep", "evt-a", "--delete", "evt-rival"]);
-        // The link of this note does not make its event an exception.
-        put(root, TWO, &foreign);
-        add_rival(root, DEFAULT);
-        not_settled(
-            root,
-            &["--keep", "evt-a", "--forget", "evt-rival"],
-            "is also linked by",
-        );
-        settle(root, &["--keep", "evt-rival", "--delete", "evt-a"]);
-    }
-
-    // No plan gives an event to a note under an ignore rule. Its link only
-    // holds the delete.
-    #[test]
-    fn an_ignored_note_owns_no_event() {
+    fn an_event_that_another_note_links_waits() {
+        let timed = note(two(DEFAULT).path());
+        for event in ["evt-a", "evt-rival"] {
+            let linked = timed.replace("evt-a", event);
+            for text in [
+                linked.clone(),
+                linked.replace(DEFAULT, "other"),
+                linked.replace(&format!("calendarId: {DEFAULT}\n"), ""),
+                linked.replacen("---\n", "---\nstatus: cancelled\n", 1),
+                linked.replace("calendarStart", "formerStart"),
+                linked.replace("2026-07-21T10:00:00+09:00", "2026-07-21"),
+            ] {
+                for ignore in ["nothing", TWO] {
+                    let tmp = two(DEFAULT);
+                    let root = tmp.path();
+                    put(root, TWO, &text);
+                    put(root, ".maruignore", ignore);
+                    waits(root, "nothing here decides which note it belongs to");
+                    // Without the other link the note can be settled.
+                    fs::remove_file(root.join(TWO)).unwrap();
+                    settle(root, &["--keep", event, "--forget", other(event)]);
+                }
+            }
+        }
+        // An entry without a link of this note is no exception.
         let tmp = two(EARLIER);
         let root = tmp.path();
-        let linked = note(root);
-        let plain = linked.replace("calendarEventId: evt-a\n", "");
-        put(root, TWO, &linked);
-        put(root, A, &plain);
-        let elsewhere = view(root)["elsewhere"].clone();
-        assert_eq!(elsewhere[0]["eventId"], "evt-a", "{elsewhere}");
-        put(root, ".maruignore", TWO);
-        let shown = view(root);
-        assert_eq!(shown["elsewhere"], json!([]), "{shown}");
-        for option in ["keepable", "deletable"] {
-            assert_eq!(shown["events"][0][option], false, "{shown}");
+        put(root, A, &timed.replace("calendarEventId: evt-a\n", ""));
+        put(root, TWO, &timed);
+        waits(root, "nothing here decides which note it belongs to");
+        // A note that cannot be read may link one too.
+        put(root, TWO, "---\ntitle: [\n---\n");
+        shipped_fails(root, TWO);
+    }
+
+    fn other(event: &str) -> &str {
+        match event {
+            "evt-a" => "evt-rival",
+            _ => "evt-a",
         }
-        for choice in ["--keep", "--delete"] {
-            not_settled(
+    }
+
+    // Every plan holds the event of an all-day note, and reads no event of a note
+    // under an ignore rule.
+    #[test]
+    fn an_all_day_or_ignored_note_waits() {
+        for calendar in [DEFAULT, EARLIER] {
+            let tmp = two(calendar);
+            let root = tmp.path();
+            let timed = note(root);
+            let day = timed.replace("2026-07-21T10:00:00+09:00", "2026-07-21");
+            assert_ne!(day, timed);
+            put(root, A, &day);
+            waits(root, "has only a date");
+            // The next plan asks for no event of a cancelled note, whatever its date.
+            put(
                 root,
-                &[choice, "evt-a", "--forget", "evt-rival"],
-                "it can only be forgotten",
+                A,
+                &day.replacen("---\n", "---\nstatus: cancelled\n", 1),
             );
+            settle(root, &["--delete", "evt-a", "--forget", "evt-rival"]);
+
+            let tmp = two(calendar);
+            let root = tmp.path();
+            put(root, ".maruignore", A);
+            waits(root, "an ignore rule covers");
+            fs::remove_file(root.join(A)).unwrap();
+            waits(root, "an ignore rule covers");
         }
-        assert!(!actions(root, A).contains(&"insert".into()));
-        settle(root, &["--forget", "evt-a", "--forget", "evt-rival"]);
-        assert_eq!(actions(root, A), ["insert"]);
-
-        // The note itself can be ignored. No plan asks for a new event then,
-        // and its link would only hold the delete of the event that it keeps.
-        let tmp = two(DEFAULT);
-        let root = tmp.path();
-        put(root, ".maruignore", A);
-        gives_up_both(root);
     }
 
-    // The next plan would hold either event if the note kept it.
+    // The ledger names a calendar by its ID. If the settings use that name as the
+    // key of another one, nothing can write it into the note, and it can also be
+    // an ID that is no longer in the settings.
     #[test]
-    fn no_default_event_stays_with_an_all_day_note() {
-        let tmp = two(DEFAULT);
-        let root = tmp.path();
-        let day = note(root).replace("2026-07-21T10:00:00+09:00", "2026-07-21");
-        assert_ne!(day, note(root));
-        put(root, A, &day);
-        gives_up_both(root);
-        assert_eq!(actions(root, A), ["skipAllDay"]);
-    }
-
-    /// Neither event can stay with the note as it is, and none has to.
-    fn gives_up_both(root: &Path) {
-        for event in view(root)["events"].as_array().unwrap() {
-            assert_eq!(event["keepable"], false, "{event}");
-            assert_eq!(event["deletable"], true, "{event}");
-        }
-        for (keep, rest) in [("evt-a", "evt-rival"), ("evt-rival", "evt-a")] {
-            not_settled(
-                root,
-                &["--keep", keep, "--forget", rest],
-                "it can only be deleted or forgotten",
-            );
-        }
-        settle(root, &["--delete", "evt-a", "--forget", "evt-rival"]);
-        assert!(!note(root).contains("calendarEventId"));
-        settle(root, &["--forget", "evt-a"]);
-        let events = get(root, LEDGER)["events"].clone();
-        assert!(events["evt-a"].is_null() && events["evt-rival"].is_null());
-    }
-
-    // The entry of another note stays at this path while something holds that
-    // note, and then no plan has room for a new event here.
-    #[test]
-    fn an_event_that_does_not_leave_the_path_comes_first() {
-        let tmp = two(EARLIER);
-        let root = tmp.path();
-        let linked = note(root);
-        put(root, A, &linked.replace("calendarEventId: evt-a\n", ""));
-        put(root, TWO, &linked);
-        put(root, AWAY, &linked);
-        put(root, ".maruignore", AWAY);
-        waits(root, "does not leave it");
-        put(root, ".maruignore", "nothing");
-        waits(root, "does not leave it");
-        fs::remove_file(root.join(AWAY)).unwrap();
-        settle(root, &["--forget", "evt-rival"]);
-        assert!(actions(root, A).contains(&"insert".into()));
-    }
-
-    // The literal ID of one calendar is also the key of another. A name in a
-    // note is a key first, and one in the ledger is an ID.
-    #[test]
-    fn a_name_is_read_as_the_note_or_the_ledger_means_it() {
+    fn an_event_on_a_calendar_with_two_meanings_waits() {
         const OTHER: &str = "other@calendar.example.invalid";
-        const ARCHIVE: &str = "archive@calendar.example.invalid";
-        let named = |root: &Path, on: &str| {
-            let mut lines: Vec<_> = (note(root).lines())
-                .filter(|line| !line.starts_with("calendarId:"))
-                .map(str::to_owned)
-                .collect();
-            lines.insert(1, format!("calendarId: {on}"));
-            lines.join("\n") + "\n"
+        let two_meanings = "the key of another calendar";
+        for calendar in [DEFAULT, OTHER] {
+            let tmp = two(calendar);
+            let root = tmp.path();
+            settle(root, &["--keep", "evt-a", "--forget", "evt-rival"]);
+            add_rival(root, calendar);
+            collide(root);
+            waits(root, two_meanings);
+        }
+        for section in ["calendars", "read_only"] {
+            let tmp = two(EARLIER);
+            let root = tmp.path();
+            let config = fs::read_to_string(root.join("workspace.config.yaml")).unwrap();
+            for (id, held) in [(OTHER, true), (EARLIER, false)] {
+                let line = format!("      {section}:\n");
+                let key = format!("{line}        {EARLIER}: {{ id: {id} }}\n");
+                let changed = config.replacen(&line, &key, 1);
+                assert_ne!(changed, config);
+                put(root, "workspace.config.yaml", &changed);
+                if held {
+                    waits(root, two_meanings);
+                } else {
+                    assert!(view(root)["state"].is_string(), "{}", view(root));
+                }
+            }
+        }
+    }
+
+    // One event has to stay with a timed note, so the only one that can is not
+    // shown as one to delete.
+    #[test]
+    fn the_only_event_that_can_stay_is_not_deletable() {
+        let tmp = two(DEFAULT);
+        let root = tmp.path();
+        let deletable = |root: &Path| -> Vec<bool> {
+            let shown = view(root);
+            let events = shown["events"].as_array().unwrap();
+            (events.iter())
+                .map(|e| e["deletable"].as_bool().unwrap())
+                .collect()
         };
-
-        // Two notes name one calendar in two ways, for an event without an entry.
-        let tmp = two(EARLIER);
-        let root = tmp.path();
-        collide(root);
-        let mut ledger = get(root, LEDGER);
-        ledger["events"].as_object_mut().unwrap().remove("evt-a");
-        save(root, LEDGER, &ledger);
-        let (first, second) = (named(root, OTHER), named(root, ARCHIVE));
-        put(root, A, &first);
-        put(root, TWO, &second);
-        waits(root, "nothing here decides which of them");
-
-        // The other note names another calendar than the entry, so the event is
-        // not its own.
-        let tmp = two(OTHER);
-        let root = tmp.path();
-        collide(root);
-        let foreign = named(root, OTHER).replace("evt-a", "evt-rival");
-        put(root, TWO, &foreign);
-        let shown = view(root);
-        assert_eq!(shown["elsewhere"], json!([]), "{shown}");
-        assert_eq!(shown["events"][1]["linkedBy"], json!([TWO]), "{shown}");
+        assert_eq!(deletable(root), [true, true]);
         settle(root, &["--keep", "evt-a", "--forget", "evt-rival"]);
-
-        // The note that keeps the event names its calendar by a key that means it.
-        let tmp = two(OTHER);
-        let root = tmp.path();
-        collide(root);
-        settle(root, &["--keep", "evt-rival", "--forget", "evt-a"]);
-        assert!(note(root).contains("calendarId: other\n"), "{}", note(root));
-        assert_eq!(view(root)["events"].as_array().unwrap().len(), 1);
-
-        // Without such a key it cannot stay.
-        let tmp = two(OTHER);
-        let root = tmp.path();
-        collide(root);
-        let config = fs::read_to_string(root.join("workspace.config.yaml")).unwrap();
-        let gone = config.replacen(
-            "      read_only:\n",
-            &format!("      read_only:\n        other: {{ id: {ARCHIVE} }}\n"),
-            1,
-        );
-        assert_ne!(gone, config);
-        put(root, "workspace.config.yaml", &gone);
-        not_settled(
+        assert_eq!(deletable(root), [false]);
+        for choice in ["--delete", "--forget"] {
+            not_settled(root, &[choice, "evt-a"], "one event has to stay");
+        }
+        // Nothing is left to say, and the text names the next step.
+        not_settled(root, &["--keep", "evt-a"], "Run calendar sync --dry-run");
+        put(
             root,
-            &["--keep", "evt-rival", "--forget", "evt-a"],
-            "no name in a note stands for calendar",
+            A,
+            &note(root).replacen("---\n", "---\nstatus: cancelled\n", 1),
         );
-        assert_eq!(view(root)["events"][1]["keepable"], false);
+        assert_eq!(deletable(root), [true]);
     }
 
     // Only a date that can be read says that somebody gave the event up.
@@ -14621,9 +14603,9 @@ mod note_events {
         assert!(mark.as_str().unwrap().len() > 20, "{mark}");
     }
 
-    // No plan lists a delete while the folder of the entry is missing.
+    // Without its folder nothing shows that the note was removed.
     #[test]
-    fn a_delete_needs_a_plan_that_can_list_it() {
+    fn a_note_without_its_folder_waits() {
         let tmp = two(DEFAULT);
         let root = tmp.path();
         let mut ledger = get(root, LEDGER);
@@ -14634,15 +14616,13 @@ mod note_events {
         fs::remove_file(root.join(A)).unwrap();
         let args = ["calendar", "settle", "tasks/gone/a.md"];
         let view = shipped(root, &[&args[..], &["--dry-run"]].concat());
-        assert_eq!(view["events"][0]["deletable"], false, "{view}");
-        let state = view["state"].as_str().unwrap();
-        let choice = ["--state", state, "--delete=evt-a", "--forget=evt-rival"];
-        let before = snapshot(root);
-        let out = (shipped_cli(root, &[&args[..], &choice].concat()).output()).unwrap();
-        let error = String::from_utf8(out.stderr).unwrap();
-        assert!(!out.status.success(), "{error}");
-        assert!(error.contains("Restore the missing folder"), "{error}");
-        assert_eq!(before, snapshot(root));
+        let held = view["held"].to_string();
+        assert!(held.contains("Restore the missing folder"), "{view}");
+        assert!(view["state"].is_null(), "{view}");
+        // The person says with the empty folder that the note was removed.
+        fs::create_dir(root.join("tasks/gone")).unwrap();
+        let view = shipped(root, &[&args[..], &["--dry-run"]].concat());
+        assert_eq!(view["events"][0]["deletable"], true, "{view}");
     }
 
     // The statement is about what the person saw, all of it.
@@ -14703,48 +14683,6 @@ mod note_events {
         }
     }
 
-    // Another note that links an event has a say in it.
-    #[test]
-    fn an_event_of_another_note_is_not_settled_here() {
-        let tmp = two(DEFAULT);
-        let root = tmp.path();
-        put(root, TWO, &note(root).replace("evt-a", "evt-rival"));
-        let shown = view(root);
-        assert_eq!(shown["events"].as_array().unwrap().len(), 1, "{shown}");
-        assert_eq!(
-            shown["elsewhere"],
-            json!([{"eventId":"evt-rival","linkedBy":[TWO]}])
-        );
-        put(root, TWO, &note(root));
-        waits(root, "nothing here decides which of them");
-        put(root, TWO, "---\ntitle: [\n---\n");
-        shipped_fails(root, TWO);
-
-        // A note that is cancelled or has no time has no say: a plan deletes the
-        // event in spite of its link. But no event can stay beside that link.
-        let timed = note(root).replace("evt-a", "evt-rival");
-        let off = timed.replacen("---\n", "---\nstatus: cancelled\n", 1);
-        let open = timed.replace("calendarStart", "formerStart");
-        for text in [off, open] {
-            assert_ne!(text, timed);
-            for gone in ["--delete", "--forget"] {
-                let tmp = two(DEFAULT);
-                let root = tmp.path();
-                put(root, TWO, &text);
-                assert_eq!(view(root)["events"][1]["linkedBy"], json!([TWO]));
-                not_settled(
-                    root,
-                    &["--keep", "evt-rival", "--delete", "evt-a"],
-                    "is also linked by",
-                );
-                settle(root, &["--keep", "evt-a", gone, "evt-rival"]);
-                // The event that this note links is held for any second link.
-                put(root, TWO, &text.replace("evt-rival", "evt-a"));
-                waits(root, "nothing here decides which of them");
-            }
-        }
-    }
-
     fn shipped_fails(root: &Path, why: &str) {
         let before = snapshot(root);
         let args = ["calendar", "settle", A, "--dry-run"];
@@ -14777,6 +14715,7 @@ mod note_events {
         // Neither a finished record nor one for another note is in the way.
         let tmp = two(DEFAULT);
         let root = tmp.path();
+        put(root, TWO, TIMED);
         let mut record = insert_record(true, "other", TWO);
         save(root, &record_path("other"), &record);
         record["id"] = json!("done");
@@ -14785,23 +14724,28 @@ mod note_events {
         save(root, &record_path("done"), &record);
         settle(root, &["--keep", "evt-a", "--delete", "evt-rival"]);
 
-        // The same ID on another calendar is another event. A record that does
-        // not say its calendar may mean this one.
-        for (calendar, held) in [
-            (json!(EARLIER), false),
-            (json!(DEFAULT), true),
-            (json!("team"), true),
-            (json!(""), true),
-            (Value::Null, true),
-        ] {
+        // A plan compares only the ID of a queued change, not its calendar.
+        for calendar in [json!(EARLIER), json!(DEFAULT), json!("team"), Value::Null] {
             let tmp = two(DEFAULT);
             let root = tmp.path();
             let mut record = insert_record(true, "queued", TWO);
             record["googleTaskId"] = json!("evt-rival");
             record["calendarId"] = calendar;
             save(root, &record_path("queued"), &record);
+            waits(root, "record queued");
+        }
+
+        // An insert with an unknown result holds every other one, so nothing here
+        // can say whether the note gets a new event.
+        let tmp = two(EARLIER);
+        let root = tmp.path();
+        put(root, TWO, TIMED);
+        let mut record = insert_record(true, "other", TWO);
+        for (status, held) in [("syncing", true), ("ready", false)] {
+            record["status"] = json!(status);
+            save(root, &record_path("other"), &record);
             if held {
-                waits(root, "record queued");
+                waits(root, "insert other remains unresolved");
             } else {
                 assert!(view(root)["state"].is_string(), "{}", view(root));
             }
@@ -14917,7 +14861,7 @@ mod note_events {
         let claimed = note(root).replacen("---\n", "---\ntaskId: t2\n", 1);
         put(root, TWO, &claimed);
         waits(root, "execution claim");
-        assert!(!view(root)["held"].to_string().contains("is linked by"));
+        assert!(!view(root)["held"].to_string().contains("is also linked by"));
 
         put(root, TWO, "---\ntaskId: t2\n---\n");
         let mut record = insert_record(true, "queued", TWO);

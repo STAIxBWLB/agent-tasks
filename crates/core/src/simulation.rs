@@ -298,14 +298,14 @@ impl Simulation {
             .is_some_and(|note| self.calendar_id(note, false) == self.calendar_id(record, true))
     }
 
-    /// A name that stands in a note for the calendar with this saved ID. The ID
-    /// itself can be the key of another calendar.
-    pub fn note_name<'a>(&'a self, saved: &'a str) -> Option<&'a str> {
-        let config = self.calendars();
-        let keys = config.map(|c| c.calendars.keys().chain(c.read_only.keys()));
-        std::iter::once(saved)
-            .chain(keys.into_iter().flatten().map(String::as_str))
-            .find(|name| self.same_calendar(Some(name), saved))
+    /// Whether the settings have this saved calendar ID as the key of another
+    /// calendar. In a note it would then stand for that one.
+    pub fn names_another(&self, saved: &str) -> bool {
+        let saved = saved.trim();
+        self.calendars().is_some_and(|c| {
+            (c.calendars.iter().chain(&c.read_only))
+                .any(|(key, c)| key.trim() == saved && c.id.trim() != saved)
+        })
     }
 
     fn calendars(&self) -> Option<&Calendars> {

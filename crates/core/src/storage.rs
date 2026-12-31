@@ -62,12 +62,17 @@ impl Workspace {
         Ok(workspace)
     }
 
-    /// The same workspace for one replay, on copies when it is a preview. It
-    /// begins with what this one has projected.
+    /// The same workspace for one replay, on copies when it is a preview. Only a
+    /// preview begins with what this one has projected: the others read the files
+    /// that a command finds.
     pub(crate) fn replay(&self, preview: bool) -> Self {
         Self {
             root: self.root.clone(),
-            projected: self.projected.clone(),
+            projected: if preview {
+                self.projected.clone()
+            } else {
+                BTreeMap::new()
+            },
             preview,
             nested: self.nested,
             on_disk: Arc::default(),

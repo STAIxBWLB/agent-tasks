@@ -2253,31 +2253,26 @@ impl Workspace {
     }
 
     /// The records that have to be settled or ended before a person states what
-    /// becomes of these events, each with its calendar, and of the notes at these
-    /// paths.
+    /// becomes of the events with these IDs and of the notes at these paths. A plan
+    /// compares only the ID and the path of a queued record, so its calendar does
+    /// not matter here. An unfinished insert of any note holds the next one.
     pub(crate) fn unsettled_for(
         &self,
         sim: &Simulation,
-        events: &[(&str, &str)],
+        ledger: &Ledger,
+        events: &[&str],
         notes: &[PathBuf],
     ) -> Result<Vec<String>> {
         let mut held = Vec::new();
-        for record in self.records()? {
+        let records = self.records()?;
+        for record in &records {
             let r = &record.data;
             // A receipt that no longer matches its record can name another event.
             let receipt = sim.receipt_result(record.id());
             let mut items = record.items(sim);
             items.extend(receipt.map(str::to_owned));
             let path = r["taskPath"].as_str().unwrap();
-            // The same ID on another calendar is another event. A record that does
-            // not say its calendar, or not reliably, may mean this one.
-            let on = (r["calendarId"].as_str())
-                .filter(|on| !on.trim().is_empty() && sim.receipt(r).is_ok())
-                .map(|on| sim.calendar_id(on, true));
-            let named = |item: &String| {
-                (events.iter())
-                    .any(|(id, calendar)| item == id && on.as_ref().is_none_or(|on| on == calendar))
-            };
+            let named = |item: &String| events.contains(&item.as_str());
             if !record.calendar()
                 || r["status"] == "synced"
                 || !(notes.contains(&self.identity(path)) || items.iter().any(named))
@@ -2286,7 +2281,7 @@ impl Workspace {
             }
             held.push(record.web_hold(sim).unwrap_or_else(|| {
                 format!(
-                    "record {} for {path:?} is not settled and names this note or one of its events, so it comes first. Run google drain --dry-run, which shows what it needs",
+                    "record {} for {path:?} is not settled and names this note or the ID of one of its events, so it comes first. Run google drain --dry-run, which shows what it needs",
                     record.id()
                 )
             }));
@@ -2295,6 +2290,11 @@ impl Workspace {
             && let Err(receipt) = self.no_other_receipt(sim, "", "statement")
         {
             held.push(format!("{receipt:#}"));
+        }
+        if held.is_empty() {
+            let inserts = records.iter().filter(|r| r.calendar());
+            let insert = Holds::inspect(self, sim, ledger, inserts).calendar_insert;
+            held.extend(insert.map(|(_, why)| why));
         }
         Ok(held)
     }

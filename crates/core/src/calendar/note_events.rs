@@ -1,5 +1,9 @@
 //! What a person decides about the events that the ledger and the link give to
 //! one note. It changes only the note and the ledger and makes no call.
+//!
+//! Only a note in a simple state is settled. `NoteEvents::read` holds every other
+//! one, so that nothing in the outbox and no other note can change what the next
+//! plan does with a statement.
 use super::*;
 
 struct Event {
@@ -9,8 +13,6 @@ struct Event {
     /// Where the event is, as `Simulation::calendar_id` gives it.
     calendar: String,
     linked: bool,
-    /// Other notes that link its ID, on any calendar. None of them owns it.
-    linked_by: Vec<String>,
     /// Why the event cannot stay with this note, if a plan would delete or hold it.
     no_keep: Option<String>,
     /// Why no plan can show its delete, even after the ledger has released it.
@@ -51,15 +53,13 @@ impl NoteEvents {
         let file = ws.identity(note);
         let ignore = Ignore::load(ws)?;
         let mut own = None;
-        let mut links = Vec::new();
+        let mut links: BTreeMap<String, Vec<String>> = BTreeMap::new();
         for path in all_note_paths(ws)? {
             let doc = read_note(ws, &path)?;
             if ws.identity(&path) == file {
                 own = Some((path, doc));
             } else if let Some(id) = backref(&doc) {
-                let active = check_inactive(&doc, &path, sim, &id, UNLINK).is_err();
-                let ignored = ignore.matches(&path);
-                links.push((id, calendar(&doc), path, active, ignored));
+                links.entry(id).or_default().push(path);
             }
         }
         ensure!(
@@ -82,9 +82,7 @@ impl NoteEvents {
             files.push(ws.identity(old));
         }
         let mut events = Vec::new();
-        let mut elsewhere = Vec::new();
         let mut held = Vec::new();
-        let mut linking = Vec::new();
         let unlisted = link.iter().filter(|id| !ledger.owns(id));
         let entries = ledger.0["events"].as_object().unwrap().iter();
         for (id, entry) in entries.chain(unlisted.map(|id| (id, &Value::Null))) {
@@ -98,26 +96,14 @@ impl NoteEvents {
                 Some(on) => sim.calendar_id(on, true),
                 None => sim.calendar_id(named.as_deref().unwrap_or(dest), false),
             };
-            let others: Vec<_> = links.iter().filter(|(event, ..)| event == id).collect();
-            // A note that names no calendar may mean the one of the entry.
-            let same = |c: &str| sim.calendar_id(c, false) == here;
-            let at: Vec<_> = (others.iter().copied())
-                .filter(|(_, c, ..)| c.as_deref().is_none_or(same))
-                .collect();
-            let paths = |links: &[&(_, _, String, _, _)]| -> Vec<_> {
-                links.iter().map(|(_, _, path, ..)| path.clone()).collect()
-            };
-            let linked_by = paths(&others);
-            // A plan moves no entry to an ignored note. Its link only holds the delete.
-            if !linked && at.iter().any(|(.., active, ignored)| *active && !ignored) {
-                elsewhere.push(json!({"eventId": id, "linkedBy": paths(&at)}));
-                continue;
-            }
-            // A plan holds an event that two notes link, whatever they are.
-            if linked && !at.is_empty() {
+            if let Some(others) = links.get(id) {
                 held.push(format!(
-                    "event {id:?} is linked by {path:?} and {:?}, and nothing here decides which of them it belongs to. Leave the links and the ledger as they are",
-                    paths(&at)
+                    "event {id:?} is also linked by {others:?}, and nothing here decides which note it belongs to. Leave the links and the ledger as they are"
+                ));
+            }
+            if let Some(on) = on.filter(|on| sim.names_another(on)) {
+                held.push(format!(
+                    "the ledger has event {id:?} on calendar {on:?}, and workspace.config.yaml uses that name as the key of another calendar, so nothing here can tell the two apart. Leave the note and the ledger as they are"
                 ));
             }
             // The ledger has one entry for an ID, and a statement names only IDs.
@@ -133,15 +119,7 @@ impl NoteEvents {
                 ));
             }
             let at_dest = on_destination(entry, dest);
-            let no_keep = if doc.is_none() {
-                Some(format!("there is no note at {path:?}"))
-            } else {
-                (!linked_by.is_empty()).then(|| {
-                    format!(
-                        "it is also linked by {linked_by:?}, and a plan holds an event ID that two notes link"
-                    )
-                })
-            };
+            let no_keep = (doc.is_none()).then(|| format!("there is no note at {path:?}"));
             let no_delete = if entry.is_null() {
                 Some("the ledger has no entry for it, so nothing shows that atask made it".into())
             } else {
@@ -152,32 +130,45 @@ impl NoteEvents {
                     )
                 })
             };
-            linking.extend(paths(&at));
             events.push(Event {
                 id: id.clone(),
                 entry: entry.clone(),
                 on_default: at_dest || entry.is_null() && here == sim.calendar_id(dest, true),
                 calendar: here,
                 linked,
-                linked_by,
                 no_keep,
                 no_delete,
             });
         }
         if events.is_empty() {
             held.push(format!(
-                "the ledger has no event for {path:?} that is its own, and the note links none"
+                "the ledger has no event for {path:?}, and the note links none"
             ));
         }
         if let Some(Err(claim)) = doc.as_ref().map(|doc| ws.ensure_unclaimed(doc)) {
             held.push(claim.to_string());
         }
-        // A plan shows the delete of an event at the note that links it.
-        files.extend(linking.iter().map(|path| ws.identity(path)));
-        let ids: Vec<_> = (events.iter())
-            .map(|e| (e.id.as_str(), e.calendar.as_str()))
-            .collect();
-        held.extend(ws.unsettled_for(sim, &ids, &files)?);
+        // Without its folder nothing shows that the note was removed.
+        if doc.is_none()
+            && let Err(error) = require_parent(ws, &path)
+        {
+            held.push(format!("{error:#}"));
+        }
+        if ignore.matches(&path) {
+            held.push(format!(
+                "an ignore rule covers {path:?}, so no plan reads which event it has"
+            ));
+        }
+        // A plan holds the event of an all-day note. Fields that cannot be read
+        // stop the trial plan in `offer`, if they matter.
+        let day = |doc: &Document| !cancelled(doc) && all_day(doc, &path).unwrap_or(false);
+        if doc.as_ref().is_some_and(day) {
+            held.push(format!(
+                "the note at {path:?} has only a date, and every plan holds the event of an all-day note. Give it a time first, if it is meant to have one"
+            ));
+        }
+        let ids: Vec<_> = events.iter().map(|e| e.id.as_str()).collect();
+        held.extend(ws.unsettled_for(sim, &ledger, &ids, &files)?);
         let mut seen = Self {
             path,
             doc,
@@ -188,7 +179,7 @@ impl NoteEvents {
             held,
             must_keep: false,
         };
-        seen.offer(ws, sim, &elsewhere)?;
+        seen.offer(ws, sim)?;
         let claims = Claims::read(ws);
         for reason in &mut seen.held {
             *reason = format!("{:#}", claims.refusal(anyhow::anyhow!("{reason}")));
@@ -198,13 +189,13 @@ impl NoteEvents {
             .map(|e| {
                 json!({
                     "eventId": e.id, "linked": e.linked, "keepable": e.no_keep.is_none(),
-                    "deletable": e.no_delete.is_none(), "linkedBy": e.linked_by, "entry": e.entry
+                    "deletable": e.no_delete.is_none(), "entry": e.entry
                 })
             })
             .collect();
         seen.shown = json!({
             "note": seen.path, "exists": seen.doc.is_some(), "link": link, "calendarId": named,
-            "destination": dest, "events": rows, "elsewhere": elsewhere
+            "destination": dest, "events": rows
         });
         // Any edit of the note can change what a plan does with these events, and
         // the settings what a name in it stands for.
@@ -219,7 +210,7 @@ impl NoteEvents {
     /// follows carries out and does not hold.
     // ponytail: one plan for each choice, and each reads every note. Share the
     // scan if notes ever have more than a few events.
-    fn offer(&mut self, ws: &Workspace, sim: &Simulation, elsewhere: &[Value]) -> Result<()> {
+    fn offer(&mut self, ws: &Workspace, sim: &Simulation) -> Result<()> {
         let records = ws.records()?;
         let all: Vec<_> = self.events.iter().map(|e| e.id.clone()).collect();
         // Every other choice does more than to forget all events, so what stops
@@ -229,14 +220,7 @@ impl NoteEvents {
             Ok((.., asks)) => asks,
             Err(error) => {
                 if self.held.is_empty() {
-                    let others = match elsewhere {
-                        [] => String::new(),
-                        list => format!(
-                            ". The ledger also has events of other notes at this path: {}",
-                            json!(list)
-                        ),
-                    };
-                    self.held.push(format!("{error:#}{others}"));
+                    self.held.push(format!("{error:#}"));
                 }
                 false
             }
@@ -253,7 +237,12 @@ impl NoteEvents {
                 self.events[i].no_delete = deleted.err().map(|error| format!("{error:#}"));
             }
         }
-        self.must_keep = asks && (self.events.iter()).any(|e| e.on_default && e.no_keep.is_none());
+        let can_stay = |e: &&mut Event| e.no_keep.is_none();
+        self.must_keep = asks && (self.events.iter_mut().filter(can_stay)).any(|e| e.on_default);
+        let mut stay = self.events.iter_mut().filter(can_stay);
+        if let (true, Some(only), None) = (self.must_keep, stay.next(), stay.next()) {
+            only.no_delete = Some("it is the only one that can stay, and one has to stay".into());
+        }
         Ok(())
     }
 
@@ -280,46 +269,28 @@ impl NoteEvents {
             let mut actions = plan.actions.iter();
             actions.any(|a| a.action == "delete" && a.event_id.as_deref() == Some(id))
         };
-        let holds = |id: &str| {
-            let keys = [
-                format!("calendarEvent:{id}"),
-                format!("calendarDelete:{id}"),
-            ];
-            keys.iter().any(|key| plan.held.contains_key(key))
+        let unheld = |key: String| {
+            let why = plan.held.get(&key);
+            why.map_or(Ok(()), |why| {
+                Err(anyhow::anyhow!("the next plan would hold it: {why}"))
+            })
         };
         if let Some(id) = keep {
             ensure!(
                 !lists(id),
                 "the note at {path:?} is cancelled or has no time, so the next plan would delete it"
             );
-            ensure!(
-                !holds(id),
-                "the note at {path:?} is an all-day one or under an ignore rule, so every plan would hold the event"
-            );
+            unheld(format!("calendarEvent:{id}"))?;
         }
         for id in delete {
-            let by: Vec<_> = (self.events.iter().filter(|e| e.id == *id))
-                .flat_map(|e| &e.linked_by)
-                .collect();
-            ensure!(
-                !holds(id),
-                "an ignore rule covers a note that links it, and every plan holds the delete because of that link: {by:?}"
-            );
-            // A change of another calendar's event with this ID goes first.
-            let waits = |r: &Record| {
-                r.calendar() && r.data["status"] != "synced" && r.data["googleTaskId"] == **id
-            };
-            ensure!(
-                lists(id) || records.iter().any(waits),
-                "the next plan would not list its delete"
-            );
+            unheld(format!("calendarDelete:{id}"))?;
+            ensure!(lists(id), "the next plan would not list its delete");
         }
         ensure!(
             !plan.held.contains_key(&format!("calendarInsert:{path}")),
-            "the next plan would still hold a new event for the note at {path:?}, because an event at its path does not leave it. calendar sync --dry-run shows what holds that event"
+            "the next plan would still hold a new event for the note at {path:?}, because an event at its path does not leave it. calendar sync --dry-run shows why"
         );
-        let asks = (plan.actions.iter())
-            .any(|a| a.rel_path == *path && matches!(a.action, "insert" | "pending"));
+        let asks = (plan.actions.iter()).any(|a| a.rel_path == *path && a.action == "insert");
         Ok((edit, next, asks))
     }
 
@@ -410,13 +381,8 @@ impl NoteEvents {
         if let Some(on) = keep.and_then(|id| next.0["events"][id]["calendarId"].as_str())
             && !sim.same_calendar(calendar(&doc).as_deref(), on)
         {
-            let name = sim.note_name(on).with_context(|| {
-                format!(
-                    "no name in a note stands for calendar {on:?} of the event, because workspace.config.yaml uses that name for another one"
-                )
-            })?;
             doc.patch("calendar_id", None)?;
-            doc.patch("calendarId", Some(name))?;
+            doc.patch("calendarId", Some(on.trim()))?;
         }
         ensure!(
             backref(&doc).as_deref() == keep,
@@ -475,7 +441,7 @@ impl Workspace {
             let (edit, next, _) = seen.outcome(self, &sim, &records, keep, delete, forget)?;
             ensure!(
                 edit.is_some() || next.0 != seen.ledger.0,
-                "the note and the ledger already say this"
+                "the note and the ledger already say this, so no further statement is needed. Run calendar sync --dry-run to see what the next plan does"
             );
             Ok((edit, next))
         };

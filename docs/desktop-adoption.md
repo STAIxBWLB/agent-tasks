@@ -154,7 +154,8 @@ person gives that event of a note up. The entry keeps its `relPath`, or gets the
 new path if the note has moved, and the mark says that the event no longer
 counts as an event of that note: atask can insert or bind another one there. The
 next plan lists the delete of the event.
-atask removes the mark when a note links the event again, and the entry when the
+atask removes the mark when `calendar settle` keeps the event, or when a
+published plan accepts the link of a timed note to it, and the entry when the
 delete is settled. The mark counts only on the default calendar: after
 `default_calendar` was changed, no plan of atask deletes the event and the entry
 stays.
