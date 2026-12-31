@@ -147,17 +147,23 @@ impl Ledger {
         Ok(dest)
     }
 
+    /// The calendar that an earlier call of this record went to. An older version
+    /// passed a key on, which Google may take for another calendar. A saved ID
+    /// can also have become the key of another calendar since.
+    fn called<'a>(sim: &'a Simulation, r: &Value) -> Result<&'a str> {
+        let dest = Self::destination(sim, r)?;
+        ensure!(
+            r["calendarId"] == dest,
+            "the record names its calendar by the key {} of workspace.config.yaml, so its call may have changed another calendar than the one that key stands for now. If it was the ID of the calendar before these settings changed, restore them",
+            r["calendarId"]
+        );
+        Ok(dest)
+    }
+
     /// What a confirmation needs beside the checks of a receipt: a call whose
     /// event and calendar are known.
     pub fn check_tracked(&self, sim: &Simulation, r: &Value, event: Option<&str>) -> Result<()> {
-        let dest = Self::destination(sim, r)?;
-        // An older version passed the key on, and Google may take it for another
-        // calendar.
-        ensure!(
-            r["calendarId"] == dest,
-            "the record names its calendar by the key {} of workspace.config.yaml, so its call may have changed another calendar than the one that key stands for now",
-            r["calendarId"]
-        );
+        let dest = Self::called(sim, r)?;
         let id = r["googleTaskId"].as_str().unwrap();
         // Only an insert has no event yet.
         let insert = id.is_empty() && r["op"] == "calendarUpsert";
@@ -246,7 +252,10 @@ impl Ledger {
 
     // Some(id) means the effect already happened: local settlement only.
     pub fn authorize(&self, sim: &Simulation, r: &Value, receipt: Option<&str>) -> Result<()> {
-        let dest = Self::destination(sim, r)?;
+        let dest = match receipt {
+            Some(_) => Self::called(sim, r)?,
+            None => Self::destination(sim, r)?,
+        };
         let id = r["googleTaskId"].as_str().unwrap();
         if r["op"] == "calendarUpsert" {
             ensure!(
