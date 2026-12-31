@@ -55,6 +55,11 @@ Receipts for the same note or item settle in the order of their record IDs, befo
 
 A record that was changed after its call no longer matches its receipt, and none of its fields says what the call was for. It holds every call and every receipt of a later record ID, tasks and calendar events alike, so it stops unrelated records too. A prepared record whose change never landed is still discarded, whatever else is held, because that makes no call. The exception is a prepared record of a web action, which stays held. If the changed record belongs to a web action, leave it held (issue #49). If the changed record is `prepared`, leave it as it is: no command settles or ends a `prepared` record that has a receipt, also after its values are restored. Otherwise restore its original values, settle it with `--settle-only`, then run the view again. The fixture's drain without names does not wait for a receipt it cannot settle.
 
+A calendar receipt settles only while its record names the calendar by the ID that `default_calendar` has. The receipt does not say which calendar the call went to. If the `calendarId` of the record is a key of `workspace.config.yaml` now, the record is held:
+
+- If it was the ID of the calendar when the change was queued, and the settings were changed since, restore the earlier settings. Then run the view again and settle the record before you change them again.
+- Otherwise the record stays held, because `google end` refuses a record that has a receipt. Do not change the record, its receipt or the settings to get it settled.
+
 ## Checking for unfinished web actions
 
 A drain can write into a note, and the desktop app then refuses a web action that waits for the same note. The outbox does not show an action that the app has not applied yet, and the app's own list can be out of date. So look at the files, with the app closed and every sync and pull stopped, from the workspace root. The command leaves out only the app's own log, `applied.jsonl`, when that is a regular file:
@@ -218,7 +223,8 @@ It is refused, and changes nothing, unless the call of the record may have been 
 - **The note or the ledger names another event for the path**, on whatever calendar. Leave both as they are and end the record. No command settles a note with two events: see "A note with two events" below.
 - **An active note still links the event of a delete.** The message names the note. Leave its link as it is and end the record or keep it held: the note may ask for an event again, and no command settles that yet (issue #59).
 - **The event already has a ledger entry for another note.** The record did not create that event. Check the ID that you set as `REMOTE_ID`. If no other event fits, the insert left nothing that you can confirm: keep the record held or end it.
-- **The ledger has no entry for the event on its calendar, the record names its calendar by a key of `workspace.config.yaml`, or its event ID cannot be a Google ID**, such as a quoted one. The record cannot be confirmed. End it, and do not write the entry or the ID by hand.
+- **The record names its calendar by a key of `workspace.config.yaml`.** If this was the ID of its calendar when the change was queued, and the settings were changed since, restore the earlier settings, then run the same command again. Otherwise the record cannot be confirmed: end it.
+- **The ledger has no entry for the event on its calendar, or its event ID cannot be a Google ID**, such as a quoted one. The record cannot be confirmed. End it, and do not write the entry or the ID by hand.
 - **A `calendar_destination_...` reason.** `default_calendar` in `workspace.config.yaml` is missing or read-only, or it is another calendar than the one of the record. Correct the settings if they are wrong, then run the same command again. If they are right, end the record or keep it held, and do not change them only for this confirmation.
 - **The intent has changed.** Begin again at step 2: the record is not the one that you compared.
 - **A file cannot be read**, such as the ledger, the receipts or a note. Repair the file that the message names, then run the same command again.

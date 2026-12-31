@@ -1547,6 +1547,85 @@ fn relinking_or_switching_calendars_holds_only_the_affected_snapshot() {
     }
 }
 
+// The settings after a change that made the ID of the default calendar the key of
+// another calendar, which is the default now.
+fn renamed(config: &str) -> String {
+    let renamed = config
+        .replace(
+            "default_calendar: team",
+            &format!("default_calendar: {DEFAULT}"),
+        )
+        .replace(
+            "        other:",
+            &format!("        {DEFAULT}: {{ id: other@calendar.example.invalid }}\n        spare:"),
+        );
+    assert_eq!(renamed.matches(DEFAULT).count(), 3, "{renamed}");
+    renamed
+}
+
+// The event is on the calendar that had the saved ID when the call was made.
+#[test]
+fn a_receipt_never_settles_on_a_calendar_that_took_the_name_of_its_own() {
+    let tmp = fixture(&json!({"notes":{(ONE):TIMED}}));
+    let root = tmp.path();
+    // The call succeeds, and then the note cannot be written.
+    put(
+        root,
+        ONE,
+        &TIMED.replace("title:", "calendarEventId: &blank ''\ntitle:"),
+    );
+    save(root, &record_path("a"), &insert_record(true, "a", ONE));
+    assert_eq!(viewed_drain(root, &[])["synced"], json!([]));
+    assert_eq!(call_count(root), 1);
+    put(root, ONE, TIMED);
+    config(root, &renamed(CONFIG));
+    held(root, "a", "names its calendar by the key");
+    assert!(!root.join(LEDGER).exists());
+    config(root, CONFIG);
+    assert_eq!(viewed_drain(root, &[])["synced"], json!(["a"]));
+    converged(root, 1, 1);
+}
+
+// Not if that drain could not settle it: the receipt does not name the calendar.
+#[test]
+fn an_interrupted_settlement_for_a_calendar_named_by_its_key_stays_held() {
+    let tmp = pair();
+    let root = tmp.path();
+    put(
+        root,
+        ONE,
+        &TIMED.replace("title:", "calendarEventId: &blank ''\ntitle:"),
+    );
+    let mut record = insert_record(true, "a", ONE);
+    record["calendarId"] = json!("team");
+    save(root, &record_path("a"), &record);
+    assert_eq!(viewed_drain(root, &[])["synced"], json!([]));
+    assert_eq!(call_count(root), 1);
+    put(root, ONE, TIMED);
+    let mut patch = insert_record(true, "b", TWO);
+    patch["googleTaskId"] = json!("evt-b");
+    save(root, &record_path("b"), &patch);
+    put(root, TWO, &linked(TIMED, "evt-b"));
+    let entry =
+        json!({"calendarId":DEFAULT,"relPath":TWO,"payload":{},"syncedAt":"2026-07-20T00:00:00Z"});
+    save(root, LEDGER, &json!({"schema":1,"events":{"evt-b":entry}}));
+    let report = held(root, "a", "names its calendar by the key");
+    assert_eq!(report["synced"], json!(["b"]), "{report}");
+    assert_eq!(call_count(root), 2);
+}
+
+// The fixture still takes a key for the call and its settlement in one drain.
+#[test]
+fn the_fixture_settles_its_own_call_for_a_calendar_named_by_its_key() {
+    let tmp = fixture(&json!({"notes":{(ONE):TIMED}}));
+    let root = tmp.path();
+    let mut record = insert_record(true, "a", ONE);
+    record["calendarId"] = json!("team");
+    save(root, &record_path("a"), &record);
+    assert_eq!(viewed_drain(root, &[])["synced"], json!(["a"]));
+    converged(root, 1, 1);
+}
+
 // From the status, which needs no ledger and no note.
 fn name_of(root: &Path, id: &str) -> String {
     let status = ok(root, STATUS);
@@ -7735,6 +7814,15 @@ mod gws_recovery {
                     r["calendarId"] = json!("team");
                 },
             ),
+            (
+                "calendar patch",
+                "calendar ID is the key of another one now",
+                false,
+                |root, _| {
+                    let settings = fs::read_to_string(root.join("workspace.config.yaml")).unwrap();
+                    put(root, "workspace.config.yaml", &renamed(&settings));
+                },
+            ),
             ("calendar insert", "as it is", true, |_, _| {}),
             ("calendar insert", "note missing", false, |root, _| {
                 fs::remove_file(root.join(ONE)).unwrap();
@@ -9521,6 +9609,95 @@ mod gws_recovery {
             let name = approved(root, &id, &[]);
             sends_once(root, &id, &name);
         }
+    }
+
+    // A receipt does not say which calendar its call went to. Only the ID that the
+    // record holds does, as long as it is the one of the default calendar.
+    #[test]
+    fn a_receipt_waits_while_its_record_names_its_calendar_by_a_key() {
+        const SETTINGS: &str = "workspace.config.yaml";
+        let stub = Stub::new();
+        for op in ["calendar insert", "calendar patch", "calendar delete"] {
+            for by_settings in [true, false] {
+                let (tmp, id) = pending(op, &stub);
+                let root = tmp.path();
+                let before = fs::read_to_string(root.join(SETTINGS)).unwrap();
+                if by_settings {
+                    put(root, SETTINGS, &renamed(&before));
+                } else {
+                    let mut record = get(root, &record_path(&id));
+                    record["calendarId"] = json!("team");
+                    save(root, &record_path(&id), &record);
+                }
+                let event = if op.ends_with("insert") { FOUND } else { ODD };
+                leave_receipt(root, &id, event);
+                let (calls, ledger) = (call_count(root), root.join(LEDGER));
+                let ledger = || fs::read(&ledger).ok();
+                let saved = ledger();
+                // The view, the drain and the preview say the same.
+                held(root, &id, KEYED);
+                let settle = viewed(root, SETTLE_ONLY, &[&name_of(root, &id)]);
+                assert!(settle["held"][&id].as_str().unwrap().contains(KEYED));
+                assert_eq!(ledger(), saved, "{op}");
+                end_refused(root, &id, true, "receipt");
+
+                let (_outer, claimed) = copy(root);
+                let note = fs::read_to_string(claimed.join(ONE)).unwrap();
+                let note = note.replacen("---\n", "---\ntaskId: t1\n", 1);
+                put(&claimed, ONE, &note);
+                let claim = json!({"taskId":"t1","taskPath":ONE,"lifecycle":"active"});
+                save(&claimed, ".maru/task-execution/t1.json", &claim);
+                held(&claimed, &id, "execution claim");
+
+                put(root, SETTINGS, &before);
+                if by_settings {
+                    let settle = viewed(root, SETTLE_ONLY, &[&name_of(root, &id)]);
+                    assert_eq!(settle["synced"], json!([id]), "{op}");
+                } else {
+                    held(root, &id, KEYED);
+                }
+                assert_eq!(call_count(root), calls);
+            }
+        }
+    }
+
+    // The way out that the refusal and the guide name.
+    #[test]
+    fn a_change_is_confirmed_after_its_settings_are_restored() {
+        const SETTINGS: &str = "workspace.config.yaml";
+        let stub = Stub::new();
+        for op in ["calendar insert", "calendar patch", "calendar delete"] {
+            let (tmp, id) = pending(op, &stub);
+            let root = tmp.path();
+            let mut record = get(root, &record_path(&id));
+            record["status"] = json!("authBlocked");
+            record["attempts"] = json!(1);
+            record["lastError"] = json!(MARKERS[0]);
+            save(root, &record_path(&id), &record);
+            let before = fs::read_to_string(root.join(SETTINGS)).unwrap();
+            let remote = if op.ends_with("insert") { FOUND } else { ODD };
+            put(root, SETTINGS, &renamed(&before));
+            unconfirmed(root, &id, remote, KEYED);
+            put(root, SETTINGS, &before);
+            settles(root, &id, remote).unwrap();
+        }
+    }
+
+    #[test]
+    fn a_receipt_of_another_note_settles_beside_one_that_names_a_key() {
+        let stub = Stub::new();
+        let tmp = live(&json!({"notes":{(ONE):TIMED,(TWO):TIMED}}), &stub);
+        let root = tmp.path();
+        for (id, note, calendar) in [("a", ONE, "team"), ("b", TWO, DEFAULT)] {
+            let mut record = insert_record(true, id, note);
+            record["calendarId"] = json!(calendar);
+            save(root, &record_path(id), &record);
+            leave_receipt(root, id, &format!("evt-{id}"));
+        }
+        let report = ok(root, DRAIN);
+        assert_eq!(report["synced"], json!(["b"]), "{report}");
+        assert!(report["held"]["a"].as_str().unwrap().contains(KEYED));
+        assert_eq!(call_count(root), 0);
     }
 
     // Google knows no key of the settings, and `primary` is another calendar
