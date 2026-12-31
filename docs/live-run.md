@@ -94,7 +94,7 @@ This is a decision of its own that the person makes, and no other approval inclu
 
 - `google status` shows every record as `synced`.
 - `held` is empty in a new `calendar sync --dry-run`. It can name an event although no record waits, for example when the note of a synced event is now all-day. Do what each reason says first. If a reason leaves nothing to do before issue #59 is done, the app and the syncs stay stopped until then.
-- The person has read the `actions` of that preview and accepts each one. atask carries none of them out with `provider: gws`, but the app and the syncs can send calendar changes without an approval. A `delete` can stand there while `held` is empty ("Deleting an event" below). What the app and the syncs send can differ from this list.
+- The person has read the `actions` of that preview and accepts each one. atask carries none of them out with `provider: gws`, but the app and the syncs can send calendar changes without an approval. A `delete` can stand there while `held` is empty ("Deleting an event" below). What the app and the syncs send can differ from this list. One case is known: for every ledger entry on another calendar than the default one, the sync of the desktop revision pinned in [desktop-adoption.md](desktop-adoption.md) can delete the event on that calendar, also when a note links it. atask lists no `delete` for it. Look for such entries in `.maru/today/calendar-sync.json` before you decide.
 
 Until then the app and every scheduled sync, `maru calendar-sync` included, stay stopped, also when a run ends early. These checks are necessary, but they do not show that starting is safe: atask cannot see everything that the app and the syncs do. The person reads the risks under "Records of web actions" in `docs/outbox-recovery.md` before deciding.
 
@@ -206,7 +206,7 @@ It is refused, and changes nothing, unless the call of the record may have been 
 
 - **Another record has a receipt that is not settled.** This is another calendar record, or a task record whose receipt atask cannot read or match. Settle that one first, by its own reason in the view, then run the same command again. If nothing settles it, this record stays held or is ended.
 - **The note is not at the `taskPath`** of a `calendarUpsert`, also if another note links the event now. If the note was moved and you are sure which one it is, put it back until the record shows `synced`, unless a desktop execution claim exists for it. If another note is at that path, or you cannot tell, end the record or keep it held. An insert is linked to whatever unlinked note is at its path.
-- **The note or the ledger names another event for the path**, on whatever calendar. Leave both as they are and end the record. No command settles a note with two events yet (issue #59).
+- **The note or the ledger names another event for the path**, on whatever calendar. Leave both as they are and end the record. No command settles a note with two events: see "A note with two events" below.
 - **An active note still links the event of a delete.** The message names the note. Leave its link as it is and end the record or keep it held: the note may ask for an event again, and no command settles that yet (issue #59).
 - **The event already has a ledger entry for another note.** The record did not create that event. Check the ID that you set as `REMOTE_ID`. If no other event fits, the insert left nothing that you can confirm: keep the record held or end it.
 - **The ledger has no entry for the event on its calendar, the record names its calendar by a key of `workspace.config.yaml`, or its event ID cannot be a Google ID**, such as a quoted one. The record cannot be confirmed. End it, and do not write the entry or the ID by hand.
@@ -292,11 +292,33 @@ Never move an ended file back into the outbox. The desktop app could send it, an
 
 With `provider: gws` atask deletes no event yet (issue #59). No approval or option changes that, whether the event still exists or not. Deleting a task and the offline fixture are not affected.
 
-- **What the plan shows**: `calendar sync --dry-run` lists an event that no note asks for any more as a `delete` in `actions`, and nothing carries it out. It is under `held` as `calendarDelete:EVENT_ID` instead if the plan cannot tell whether a note still uses the event. If the reason there names a note that `.maruignore` or `.anchorignore` leaves out of the plan and that still uses the event, or a note that cannot be read, look at that note before you decide anything about the event.
+- **What the plan shows**: `calendar sync --dry-run` lists an event that no note asks for any more as a `delete` in `actions`, and nothing carries it out. It is under `held` as `calendarDelete:EVENT_ID` instead if the plan cannot tell whether a note still uses the event. If the reason there names a note that `.maruignore` or `.anchorignore` leaves out of the plan and that still uses the event, or a note that cannot be read, look at that note before you decide anything about the event. If the note at the `relPath` of a `delete` links another event, the ledger gives it two: see "A note with two events" below.
 - **A `calendarDelete` that is already queued** is held, and `google approve` refuses it. Leave one with a `webActionId` as it is. One that has a receipt settles as in "Choosing what a live drain settles". If its call may have been applied, or Google did not find the event, find out with "Recovering an uncertain live call" whether the event is gone. If it is, confirm the record there: that removes the ledger entry of the event without a call. Otherwise it is given up as in "Ending a record".
-- **The note, its `calendarEventId` link and `.maru/today/calendar-sync.json`** stay as they are because of such a delete until it is settled, whether the event should stay or go. No step here repairs them yet (issue #59): the note may link another event by now, and the plan does not say so. If the event has to go before that, the person deletes it by hand in Google, after the check under "Checking the Google account". atask does not notice that, so the plan goes on listing the delete.
+- **The note, its `calendarEventId` link and `.maru/today/calendar-sync.json`** stay as they are because of such a delete until it is settled, whether the event should stay or go. The note may link another event by now, and the plan does not say so. The only step that repairs one of them by hand is "A note with two events" below, and it changes only the ledger. If the event has to go before that, the person deletes it by hand in Google, after the check under "Checking the Google account". atask does not notice that, so the plan goes on listing the delete.
 
 Such an entry, in `actions` or under `held`, can keep the desktop app and every scheduled sync stopped ("Starting the desktop app and the syncs again"). Weigh that before you cancel or remove the note of an event, or take its time or link out.
+
+### A note with two events
+
+`.maru/today/calendar-sync.json` can give one note to two or more events, for example after `default_calendar` was changed. No command settles that (issue #59). `calendar sync --dry-run` shows such an event with the path of the note in `relPath`, although the note links another one: as `delete`, or as `skipForeign` if it is on another calendar. If the note links no event, it is under `held` as `calendarInsert:PATH`.
+
+The person can repair this by hand in one case: **the event that the note links is the right one, and only the entries of the others go.** The link of the note stays as it is. An error in this file can delete an event or create a second one, so do it only if every condition holds. If one does not, or you cannot tell, change nothing. The preview then goes on showing the events, and the app and the syncs stay stopped.
+
+1. Follow step 1 of "Recovering an uncertain live call" above: the app quit, every scheduled sync paused, no process of a call left and the check under "Checking for unfinished web actions" passed. Nothing else may run until you are done.
+2. `google status` shows every record as `synced`. Settle or end the others first.
+3. Run `calendar sync --dry-run` and keep the output. Nothing under `held` names the note or one of its events, and the event that the note links is not in `actions` as `adopt`, `delete`, `skipAllDay` or `skipForeign`.
+4. In `.maru/today/calendar-sync.json`, find every entry under `events` whose `relPath` is the path of the note. The event that the note links has to be one of them, and the `calendarId` of its entry has to be the `id` of the `default_calendar` in `workspace.config.yaml`.
+5. Look for each of these event IDs in the notes, with `grep -rlF -- EVENT_ID tasks calendar`. No file but this note has one of them, also none that is ignored or cancelled.
+6. In `workspace.config.yaml`, no key under `calendars` or `read_only` is also the `id` of a calendar there or the `calendarId` of one of these entries.
+7. The note has no desktop execution claim: `.maru/task-execution/<taskId>.json` does not exist for its `taskId`.
+8. Do the check under "Checking the Google account", then look at each event on the `calendarId` of its entry. Go on only if the one that the note links is the one that belongs to it.
+9. **Approval: this change of the ledger.** The person approves the event IDs whose entries go.
+10. Copy `.maru/today/calendar-sync.json` to a folder outside the workspace. Then remove these entries from the file, each with its ID, and change nothing else in it.
+11. Run `calendar sync --dry-run` again and compare `actions` and `held` with the output of step 3. Only the rows of the events whose entries you removed may be gone. If anything else differs, or the command reports an error, put the copy back and stop.
+
+An event whose entry went stays in Google, and atask no longer knows it. If nobody needs it, the person deletes it there by hand, on the calendar that its entry named. After that, or if it stays, "Starting the desktop app and the syncs again" says when the app and the syncs can start.
+
+There is no step for a note that links none of its events or the wrong one, for one that moved or is gone, and for one whose right event is on another calendar, such as an earlier `default_calendar`. Leave its link and the ledger as they are.
 
 ### Records left by atask 0.2.0
 

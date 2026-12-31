@@ -10267,6 +10267,40 @@ mod gws_recovery {
         assert!(texts()[0].contains(NOT_YET), "{:?}", texts());
     }
 
+    // "A note with two events" in docs/live-run.md: only the entry of the other
+    // event goes, and only its row leaves the preview.
+    #[test]
+    fn the_guide_repairs_a_note_with_two_events() {
+        for (calendar, shown) in [(DEFAULT, "delete"), ("earlier@example.com", "skipForeign")] {
+            for title in ["title: Same", "title: Changed"] {
+                let stub = Stub::new();
+                let tmp = live(&parse(TRACKED), &stub);
+                let root = tmp.path();
+                let note = fs::read_to_string(root.join(NOTE_A)).unwrap();
+                put(root, NOTE_A, &note.replace("title: Same", title));
+                let mut ledger = get(root, LEDGER);
+                let mut rival = ledger["events"]["evt-a"].clone();
+                rival["calendarId"] = json!(calendar);
+                ledger["events"]["evt-rival"] = rival;
+                save(root, LEDGER, &ledger);
+                let mut before = shipped(root, PREVIEW);
+                let actions = before["actions"].as_array_mut().unwrap();
+                let gone = |action: &Value| action["eventId"] == "evt-rival";
+                let row = json!({"relPath":NOTE_A,"action":shown,"eventId":"evt-rival"});
+                assert!(actions.contains(&row), "{actions:?}");
+                actions.retain(|action| !gone(action));
+
+                let events = ledger["events"].as_object_mut().unwrap();
+                events.shift_remove("evt-rival");
+                save(root, LEDGER, &ledger);
+                let after = shipped(root, PREVIEW);
+                for field in ["actions", "held"] {
+                    assert_eq!(after[field], before[field], "{calendar} {title}");
+                }
+            }
+        }
+    }
+
     const WEB_ERROR: &str =
         "an error is recorded for this web action. Its text is in the record file";
 
