@@ -173,8 +173,11 @@ syncs again" in [live-run.md](live-run.md) before that sync runs again.
 A desktop that adopts this ledger keeps the field when it rewrites an entry. The
 pinned revision does not know it. If the field is lost, the event counts as one
 of the note again. That is the state before the decision, and the person settles
-it again. As long as the entry is on the default calendar, a new insert for the
-note is held. If `default_calendar` was changed since, the entry holds no planned
+it again. As long as the entry is on the default calendar, is spelled with the
+path of the note and no other note links its event, a new insert for the note is
+held. Another note that links the event gets the entry in the same plan, which
+can then list an `insert` for this one ("A note with two events" in
+[live-run.md](live-run.md)). If `default_calendar` was changed since, the entry holds no planned
 insert, with or without the field, and the next plan can list an `insert` for a
 timed note without a link. Review the plan for that before it is published:
 `google confirm` still refuses an insert for the path of such an entry.

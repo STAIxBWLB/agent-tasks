@@ -80,6 +80,16 @@ impl NoteEvents {
         }
         let mut events = Vec::new();
         let mut held = Vec::new();
+        // The calendar of the note decides which event can stay, and only the note
+        // says where an event without an entry is. So its name needs one meaning,
+        // whatever the entries say. A note that is gone names none.
+        let two_meanings = |name: &str| sim.calendar_id(name, true) != here;
+        if doc.is_some() && (sim.names_another(&here) || named.as_deref().is_some_and(two_meanings))
+        {
+            held.push(format!(
+                "the note at {path:?} leads to calendar {here:?}, and workspace.config.yaml uses that ID, or the name in the note, as the key of another calendar, so nothing here can tell the two apart. Leave the note and the ledger as they are"
+            ));
+        }
         let unlisted = link.iter().filter(|id| !ledger.owns(id));
         let entries = ledger.0["events"].as_object().unwrap().iter();
         for (id, entry) in entries.chain(unlisted.map(|id| (id, &Value::Null))) {
@@ -94,11 +104,9 @@ impl NoteEvents {
                     "event {id:?} is also linked by {others:?}, and nothing here decides which note it belongs to. Leave the links and the ledger as they are"
                 ));
             }
-            // Without an entry only the note says where the event is.
-            let at = on.unwrap_or(&here);
-            if sim.names_another(at) {
+            if let Some(on) = on.filter(|on| sim.names_another(on)) {
                 held.push(format!(
-                    "event {id:?} is on calendar {at:?}, and workspace.config.yaml uses that name as the key of another calendar, so nothing here can tell the two apart. Leave the note and the ledger as they are"
+                    "event {id:?} is on calendar {on:?}, and workspace.config.yaml uses that name as the key of another calendar, so nothing here can tell the two apart. Leave the note and the ledger as they are"
                 ));
             }
             // The ledger has one entry for an ID, and a statement names only IDs.
@@ -188,24 +196,28 @@ impl NoteEvents {
         Ok(seen)
     }
 
-    /// `apply`, refused unless the next plan does what the statement says. The
-    /// last value says whether that plan asks for a new event for the note.
-    fn outcome(
-        &self,
+    /// The next plan after what `apply` gave.
+    fn trial(
         ws: &Workspace,
         sim: &Simulation,
         records: &[Record],
-        keep: Option<&str>,
-        delete: &[String],
-        forget: &[String],
-    ) -> Result<(Option<NoteEdit>, Ledger, bool)> {
-        let (edit, next) = self.apply(keep, delete, forget)?;
+        (edit, next): &(Option<NoteEdit>, Ledger),
+    ) -> Result<CalendarPlan> {
         let mut view = ws.replay(true);
         if let Some((path, raw, text)) = edit.clone() {
             view.write_note(path, &raw, text, "")?;
         }
         let (_, dest) = sim.destination(None)?;
-        let plan = plan_sync(&view, sim, &mut next.clone(), records, dest)?;
+        plan_sync(&view, sim, &mut next.clone(), records, dest)
+    }
+
+    /// Refuse a statement that its `trial` does not carry out.
+    fn carried_out(
+        &self,
+        plan: &CalendarPlan,
+        keep: Option<&str>,
+        delete: &[String],
+    ) -> Result<()> {
         let path = &self.path;
         let lists = |id: &str| {
             let mut actions = plan.actions.iter();
@@ -232,12 +244,11 @@ impl NoteEvents {
             !plan.held.contains_key(&format!("calendarInsert:{path}")),
             "the next plan would still hold a new event for the note at {path:?}, because an event at its path does not leave it. calendar sync --dry-run shows why"
         );
-        let asks = (plan.actions.iter()).any(|a| a.rel_path == *path && a.action == "insert");
-        Ok((edit, next, asks))
+        Ok(())
     }
 
-    /// `outcome` with the checks that need the whole statement. Nothing else says
-    /// what can be stated, so the view does not.
+    /// `apply`, refused unless the next plan does what the statement says. Nothing
+    /// else says what can be stated, so the view does not.
     fn statement(
         &self,
         ws: &Workspace,
@@ -247,23 +258,30 @@ impl NoteEvents {
         delete: &[String],
         forget: &[String],
     ) -> Result<(Option<NoteEdit>, Ledger)> {
-        let (edit, next, asks) = self.outcome(ws, sim, records, keep, delete, forget)?;
-        // Whether the next plan leaves this event with the note if it stays.
-        let fits = |e: &Event| {
-            let rest: Vec<_> = (self.events.iter())
-                .filter(|other| other.id != e.id)
-                .map(|other| other.id.clone())
-                .collect();
-            e.no_keep.is_none()
-                && self
-                    .outcome(ws, sim, records, Some(&e.id), &[], &rest)
-                    .is_ok()
-        };
-        ensure!(
-            keep.is_some() || !asks || !self.events.iter().any(fits),
-            "this takes every event from the note at {:?}, and the next plan would ask for a new one although one of these fits the note",
-            self.path
-        );
+        let stated = self.apply(keep, delete, forget)?;
+        let plan = Self::trial(ws, sim, records, &stated)?;
+        self.carried_out(&plan, keep, delete)?;
+        let asks = (plan.actions.iter()).any(|a| a.rel_path == self.path && a.action == "insert");
+        if keep.is_none() && asks {
+            for e in self.events.iter().filter(|e| e.no_keep.is_none()) {
+                let rest: Vec<_> = (self.events.iter())
+                    .filter(|other| other.id != e.id)
+                    .map(|other| other.id.clone())
+                    .collect();
+                // An event that the note cannot link does not fit it. A plan that
+                // cannot be made says nothing about that, so its error counts.
+                let Ok(kept) = self.apply(Some(&e.id), &[], &rest) else {
+                    continue;
+                };
+                let plan = Self::trial(ws, sim, records, &kept)?;
+                ensure!(
+                    self.carried_out(&plan, Some(&e.id), &[]).is_err(),
+                    "this takes every event from the note at {:?}, and the next plan would ask for a new one although one of these fits the note",
+                    self.path
+                );
+            }
+        }
+        let (edit, next) = stated;
         ensure!(
             edit.is_some() || next.0 != self.ledger.0,
             "the note and the ledger already say this, so there is nothing to change. calendar sync --dry-run shows what the next plan does"
@@ -352,7 +370,7 @@ impl NoteEvents {
         Ok(((raw != text).then(|| (self.path.clone(), raw, text)), next))
     }
 
-    /// Write what `outcome` checked. A program without the lock of the workspace
+    /// Write what `statement` checked. A program without the lock of the workspace
     /// can still change a file between a comparison and the write after it.
     fn write(&self, ws: &Workspace, edit: Option<NoteEdit>, next: &Ledger) -> Result<()> {
         // A file can be replaced although its write reports an error, so no text

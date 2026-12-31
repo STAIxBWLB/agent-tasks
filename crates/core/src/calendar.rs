@@ -440,7 +440,9 @@ impl Ledger {
         }
         let mut next = self.clone();
         if deleting {
-            next.0["events"].as_object_mut().unwrap().remove(id);
+            // In its place, because the state of other notes covers the order.
+            let events = next.0["events"].as_object_mut().unwrap();
+            events.shift_remove(id);
         } else {
             let [owner] = paths else {
                 anyhow::bail!(

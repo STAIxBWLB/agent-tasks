@@ -14024,6 +14024,8 @@ mod note_events {
         if out.status.success() {
             return Ok(serde_json::from_slice(&out.stdout).unwrap());
         }
+        assert_eq!(out.status.code(), Some(1));
+        assert!(out.stdout.is_empty());
         let error = String::from_utf8(out.stderr).unwrap();
         assert!(error.contains("nothing was changed"), "{error}");
         for option in ["--keep", "--delete", "--forget"] {
@@ -14417,21 +14419,42 @@ mod note_events {
     // A statement about one note leaves the reviewed state of another one.
     #[test]
     fn a_forgotten_event_does_not_move_the_others() {
+        let add_other = |root: &Path| {
+            put(root, TWO, &note(root).replace("evt-a", "evt-y"));
+            let mut ledger = get(root, LEDGER);
+            for id in ["evt-y", "evt-z"] {
+                ledger["events"][id] = ledger["events"]["evt-rival"].clone();
+                ledger["events"][id]["relPath"] = json!(TWO);
+            }
+            save(root, LEDGER, &ledger);
+        };
+        let other = |root: &Path| shipped(root, &["calendar", "settle", TWO, "--dry-run"]);
         let tmp = two(DEFAULT);
         let root = tmp.path();
-        put(root, TWO, TIMED);
-        let mut ledger = get(root, LEDGER);
-        ledger["events"]["evt-y"] = ledger["events"]["evt-rival"].clone();
-        ledger["events"]["evt-z"] = ledger["events"]["evt-rival"].clone();
-        for id in ["evt-y", "evt-z"] {
-            ledger["events"][id]["relPath"] = json!(TWO);
-        }
-        save(root, LEDGER, &ledger);
-        let other = || shipped(root, &["calendar", "settle", TWO, "--dry-run"]);
-        let seen = other();
+        add_other(root);
+        let seen = other(root);
         assert!(seen["state"].is_string(), "{seen}");
         settle(root, &["--keep", "evt-rival", "--forget", "evt-a"]);
-        assert_eq!(other(), seen);
+        assert_eq!(other(root), seen);
+
+        // Neither does the delete that a statement leads to, once it is carried out.
+        // The other changes of the fixture go first, because two deletes could move
+        // the entries there and back.
+        let tmp = fixture(&parse(TRACKED));
+        let root = tmp.path();
+        ok(root, PUBLISH);
+        viewed_drain(root, &[]);
+        add_rival(root, DEFAULT);
+        settle(root, &["--keep", "evt-rival", "--delete", "evt-a"]);
+        ok(root, PUBLISH);
+        add_other(root);
+        put(root, TWO, &note(root).replace("evt-rival", "evt-y"));
+        let seen = other(root);
+        assert!(seen["state"].is_string(), "{seen}");
+        let drained = viewed_drain(root, &[]);
+        assert_eq!(drained["synced"].as_array().unwrap().len(), 1, "{drained}");
+        assert!(get(root, LEDGER)["events"]["evt-a"].is_null());
+        assert_eq!(other(root), seen);
     }
 
     // A failure before anything is read is a refusal like any other.
@@ -14448,6 +14471,9 @@ mod note_events {
         refused_with(root, &choice, &seen, "gws_binary");
         put(root, "workspace.config.yaml", "task_management: [");
         refused_with(root, &choice, &seen, "workspace.config.yaml");
+        put(root, "workspace.config.yaml", &config);
+        fs::rename(root.join(".maru"), root.join("away")).unwrap();
+        refused_with(root, &choice, &seen, ".maru");
     }
 
     // A note with no link gets one, and one whose linked event the ledger does
@@ -14767,6 +14793,56 @@ mod note_events {
             let choice = ["--keep", "evt-x", "--forget", "evt-rival"];
             refused_with(root, &choice, &seen, "the key of another calendar");
             waits(root, "the key of another calendar");
+        }
+    }
+
+    // It also decides which event can stay, so it needs one meaning if every event
+    // has an entry on a calendar with one meaning, or the note links none.
+    #[test]
+    fn a_note_on_a_calendar_with_two_meanings_waits() {
+        const OTHER: &str = "other@calendar.example.invalid";
+        let two_meanings = "the key of another calendar";
+        let by_id = format!("calendarId: {DEFAULT}\n");
+        let other = format!("calendarId: {OTHER}\n");
+        for name in [
+            &by_id,
+            "calendarId: team\n",
+            "",
+            "calendarId: other\n",
+            &other,
+        ] {
+            let tmp = two(EARLIER);
+            let root = tmp.path();
+            let mut ledger = get(root, LEDGER);
+            ledger["events"]["evt-a"]["calendarId"] = json!(EARLIER);
+            save(root, LEDGER, &ledger);
+            let old = note(root).replace("calendarEventId: evt-a\n", "");
+            assert!(old.contains(&by_id) && !old.contains("evt-a"), "{old}");
+            put(root, A, &old.replace(&by_id, name));
+            let config = fs::read_to_string(root.join("workspace.config.yaml")).unwrap();
+            let seen = state(root);
+            collide(root);
+            let choice = ["--forget", "evt-a", "--forget", "evt-rival"];
+            refused_with(root, &choice, &seen, two_meanings);
+            waits(root, two_meanings);
+            put(root, "workspace.config.yaml", &config);
+            settle(root, &choice);
+        }
+
+        // A note that is gone names no calendar, so only the entries count.
+        for (calendar, held) in [(EARLIER, false), (DEFAULT, true)] {
+            let tmp = two(EARLIER);
+            let root = tmp.path();
+            let mut ledger = get(root, LEDGER);
+            ledger["events"]["evt-a"]["calendarId"] = json!(calendar);
+            save(root, LEDGER, &ledger);
+            fs::remove_file(root.join(A)).unwrap();
+            collide(root);
+            if held {
+                waits(root, two_meanings);
+            } else {
+                settle(root, &["--forget", "evt-a", "--forget", "evt-rival"]);
+            }
         }
     }
 
