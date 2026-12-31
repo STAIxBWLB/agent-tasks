@@ -4663,6 +4663,7 @@ case "$mode" in
   garbled) printf 'not json {SECRET}\n' ;;
   say) cat "$here/say" ;;
   meanwhile) cp "$here/note" "$(cat "$here/path")"; cat "$here/say" ;;
+  locked) cp "$here/note" "$(cat "$here/path")"; chmod 000 "$(cat "$here/path")"; cat "$here/say" ;;
   tell) cat "$here/say"; cat "$here/tell" >&2 ;;
   flood) cat "$here/say"; head -c 3000000 /dev/zero | tr '\0' ' ' ;;
   behind) sleep 30 >/dev/null & printf '{{"id":"evt-behind"}}\n' ;;
@@ -5891,6 +5892,19 @@ mod gws_recovery {
     const STATES: [&str; 4] = ["ready", "syncing", "retryNeeded", "authBlocked"];
     /// An event ID as a receipt gives it.
     const PLAIN: &str = "evt-odd";
+    /// One that a call can name, and that still looks like an option.
+    const SENT: &str = "-evt_sent";
+
+    // An update without a ledger entry whose event ID a call can name.
+    fn unbound(stub: &Stub) -> (TempDir, String) {
+        let (tmp, id) = pending("calendar unbound", stub);
+        let files = snapshot(&tmp.path().join(OUTBOX)).into_keys();
+        for file in files.chain([ONE, RECEIPTS].map(|f| tmp.path().join(f))) {
+            let text = fs::read_to_string(&file).unwrap();
+            fs::write(&file, text.replace(ODD, SENT)).unwrap();
+        }
+        (tmp, id)
+    }
 
     // A workspace with one pending record for `op`, and that record's ID.
     fn pending(op: &str, stub: &Stub) -> (TempDir, String) {
@@ -11367,7 +11381,7 @@ mod gws_recovery {
     #[test]
     fn an_approved_update_without_a_ledger_entry_is_sent_once() {
         let stub = Stub::new();
-        let (template, id) = pending("calendar unbound", &stub);
+        let (template, id) = unbound(&stub);
         for (status, attempts, error) in [
             ("ready", 0, Value::Null),
             ("retryNeeded", 1, Value::Null),
@@ -11409,12 +11423,12 @@ mod gws_recovery {
                 let call = stub.calls().pop().unwrap();
                 let calendar = format!("\"calendarId\":\"{DEFAULT}\"");
                 assert!(call.contains(&calendar), "{at}: {call}");
-                assert!(call.contains(&json!(ODD).to_string()), "{at}: {call}");
-                let entry = &get(root, LEDGER)["events"][ODD];
+                assert!(call.contains(&json!(SENT).to_string()), "{at}: {call}");
+                let entry = &get(root, LEDGER)["events"][SENT];
                 assert_eq!(entry["calendarId"], DEFAULT, "{at}");
                 assert_eq!(entry["relPath"], ONE, "{at}");
                 assert_eq!(entry["payload"], record["calendar"], "{at}");
-                assert_eq!(get(root, RECEIPTS)["receipts"][&id]["result"], ODD, "{at}");
+                assert_eq!(get(root, RECEIPTS)["receipts"][&id]["result"], SENT, "{at}");
                 assert_eq!(fs::read(root.join(ONE)).unwrap(), note, "{at}");
             }
         }
@@ -11425,7 +11439,7 @@ mod gws_recovery {
     #[test]
     fn an_update_whose_note_has_no_link_yet_is_sent_after_the_person_added_it() {
         let stub = Stub::new();
-        let (template, id) = pending("calendar unbound", &stub);
+        let (template, id) = unbound(&stub);
         let template = template.path();
         let note = fs::read_to_string(template.join(ONE)).unwrap();
         let bare: String = (note.split_inclusive('\n'))
@@ -11480,7 +11494,7 @@ mod gws_recovery {
             }
             let name = approved(root, &id, &[]);
             sends_once(root, &id, &name);
-            assert_eq!(get(root, LEDGER)["events"][ODD]["relPath"], ONE);
+            assert_eq!(get(root, LEDGER)["events"][SENT]["relPath"], ONE);
             assert_eq!(fs::read_to_string(root.join(ONE)).unwrap(), note);
         }
     }
@@ -11490,7 +11504,7 @@ mod gws_recovery {
     #[test]
     fn a_claim_comes_before_what_an_update_without_a_ledger_entry_needs() {
         let stub = Stub::new();
-        let (template, id) = pending("calendar unbound", &stub);
+        let (template, id) = unbound(&stub);
         let template = template.path();
         let before = get(template, &record_path(&id));
         let name = approved(template, &id, &[]);
@@ -11557,7 +11571,7 @@ mod gws_recovery {
     #[test]
     fn a_plan_points_to_the_view_for_an_update_without_a_ledger_entry() {
         let stub = Stub::new();
-        let (template, id) = pending("calendar unbound", &stub);
+        let (template, id) = unbound(&stub);
         let template = template.path();
         let name = name_of(template, &id);
         let view = |root: &Path| {
@@ -11596,19 +11610,19 @@ mod gws_recovery {
     #[test]
     fn a_receipt_of_an_update_without_a_ledger_entry_settles_it() {
         let stub = Stub::new();
-        let (tmp, id) = pending("calendar unbound", &stub);
+        let (tmp, id) = unbound(&stub);
         let root = tmp.path();
         let mut record = get(root, &record_path(&id));
         record["status"] = json!("syncing");
         record["attempts"] = json!(1);
         save(root, &record_path(&id), &record);
-        leave_receipt(root, &id, ODD);
+        leave_receipt(root, &id, SENT);
         let calls = call_count(root);
         let named = name_of(root, &id);
         let settle = [SETTLE_ONLY, &["--", &named]].concat();
         assert_eq!(shipped(root, &settle)["synced"], json!([id]));
         assert_eq!(call_count(root), calls);
-        assert_eq!(get(root, LEDGER)["events"][ODD]["relPath"], ONE);
+        assert_eq!(get(root, LEDGER)["events"][SENT]["relPath"], ONE);
     }
 
     // The same conditions before the approval and, with the ledger and the notes
@@ -11617,7 +11631,7 @@ mod gws_recovery {
     fn an_update_without_a_ledger_entry_is_checked_again_before_its_call() {
         const EARLIER: &str = "earlier@calendar.example.invalid";
         let stub = Stub::new();
-        let (tmp, id) = pending("calendar unbound", &stub);
+        let (tmp, id) = unbound(&stub);
         let template = tmp.path();
         let before = get(template, &record_path(&id));
         let name = approved(template, &id, &[]);
@@ -11638,9 +11652,9 @@ mod gws_recovery {
             .collect();
         assert_ne!(foreign, note);
         let bound = "the ledger has its event";
-        let table: [(&str, &str, Option<String>, &str); 13] = [
-            ("an entry", LEDGER, Some(entry(ODD, DEFAULT)), bound),
-            ("a foreign entry", LEDGER, Some(entry(ODD, EARLIER)), bound),
+        let table: [(&str, &str, Option<String>, &str); 14] = [
+            ("an entry", LEDGER, Some(entry(SENT, DEFAULT)), bound),
+            ("a foreign entry", LEDGER, Some(entry(SENT, EARLIER)), bound),
             (
                 "another event",
                 LEDGER,
@@ -11677,8 +11691,14 @@ mod gws_recovery {
             (
                 "another calendar",
                 ONE,
+                Some(foreign.clone()),
+                "the note names \"other\", and the change is for \"team@calendar.example.invalid\"",
+            ),
+            (
+                "a second note on another calendar",
+                TWO,
                 Some(foreign),
-                "targets another calendar",
+                "the note names \"other\", and the change is for \"team@calendar.example.invalid\"",
             ),
             (
                 "an unreadable note",
@@ -11722,10 +11742,16 @@ mod gws_recovery {
                 ends(root, &id, true);
             }
         }
+        // An older file can hold an ID that no call can name.
+        let (odd, held) = pending("calendar unbound", &stub);
+        let why = "cannot be a Google ID";
+        not_approved(odd.path(), &held, &[], why);
+        put_approval(odd.path(), &held);
+        stays(odd.path(), &held, why);
         // Both calendars, so that the person sees which one is meant.
         let (_outer, root) = copy(template);
         save(&root, &record_path(&id), &before);
-        put(&root, LEDGER, &entry(ODD, EARLIER));
+        put(&root, LEDGER, &entry(SENT, EARLIER));
         let why =
             format!("on calendar \"{EARLIER}\", and the record is for calendar \"{DEFAULT}\"");
         not_approved(&root, &id, &[], &why);
@@ -11765,7 +11791,7 @@ mod gws_recovery {
     fn what_another_program_writes_during_the_call_is_kept() {
         for file in [LEDGER, ONE] {
             let stub = Stub::new();
-            let (tmp, id) = pending("calendar unbound", &stub);
+            let (tmp, id) = unbound(&stub);
             let root = tmp.path();
             let name = approved(root, &id, &[]);
             let payload = &get(root, &record_path(&id))["calendar"];
@@ -11777,7 +11803,7 @@ mod gws_recovery {
                 format!("{note}written by another program\n")
             };
             for (name, text) in [
-                ("say", json!({"id":ODD}).to_string()),
+                ("say", json!({"id":SENT}).to_string()),
                 ("note", newer.clone()),
                 ("path", root.join(file).to_str().unwrap().to_owned()),
             ] {
@@ -11794,14 +11820,85 @@ mod gws_recovery {
             if file != LEDGER {
                 assert_eq!(fs::read_to_string(root.join(LEDGER)).unwrap(), ledger);
             }
-            assert_eq!(get(root, RECEIPTS)["receipts"][&id]["result"], ODD);
+            assert_eq!(get(root, RECEIPTS)["receipts"][&id]["result"], SENT);
             let settle = [SETTLE_ONLY, &["--", &name]].concat();
             assert_eq!(shipped(root, &settle)["synced"], json!([id]), "{file}");
             assert_eq!(call_count(root), calls + 1, "{file}");
             let events = &get(root, LEDGER)["events"];
-            assert_eq!(events[ODD]["relPath"], ONE, "{file}");
+            assert_eq!(events[SENT]["relPath"], ONE, "{file}");
             assert_eq!(events["evt-two"].is_object(), file == LEDGER);
         }
+    }
+
+    // A second event of the note, on whatever calendar, holds the receipt too.
+    // The person decides which one is right, and the ledger stays as it is.
+    #[test]
+    fn a_receipt_is_no_reason_to_give_a_note_a_second_event() {
+        let stub = Stub::new();
+        let (tmp, id) = unbound(&stub);
+        let root = tmp.path();
+        let name = approved(root, &id, &[]);
+        let payload = &get(root, &record_path(&id))["calendar"];
+        let elsewhere = "earlier@calendar.example.invalid";
+        let entry = json!({"calendarId":elsewhere,"relPath":ONE,"payload":payload});
+        let newer = json!({"schema":1,"events":{"evt-rival":entry}}).to_string();
+        for (name, text) in [
+            ("say", json!({"id":SENT}).to_string()),
+            ("note", newer.clone()),
+            ("path", root.join(LEDGER).to_str().unwrap().to_owned()),
+        ] {
+            fs::write(stub.dir.path().join(name), text).unwrap();
+        }
+        stub.mode("meanwhile");
+        shipped(root, &[DRAIN, &["--", &name]].concat());
+        assert_eq!(get(root, RECEIPTS)["receipts"][&id]["result"], SENT);
+        for file in [ONE, TWO] {
+            if file == TWO {
+                // The note moved after its call, and the event with it.
+                fs::rename(root.join(ONE), root.join(TWO)).unwrap();
+                put(root, LEDGER, &newer.replace(ONE, TWO));
+            }
+            let ledger = fs::read(root.join(LEDGER)).unwrap();
+            let report = viewed_drain(root, &[&name]);
+            let why = report["held"][&id].as_str().unwrap();
+            for part in ["\"evt-rival\"", elsewhere, "until the person has decided"] {
+                assert!(why.contains(part), "{file}, {part}: {why}");
+            }
+            assert_eq!(fs::read(root.join(LEDGER)).unwrap(), ledger, "{file}");
+        }
+        put(root, LEDGER, r#"{"schema":1,"events":{}}"#);
+        assert_eq!(viewed_drain(root, &[&name])["synced"], json!([id]));
+        assert_eq!(get(root, LEDGER)["events"][SENT]["relPath"], TWO);
+    }
+
+    // A ledger that cannot be read is not one that is missing.
+    #[test]
+    fn a_ledger_that_cannot_be_read_after_the_call_is_not_taken_for_a_missing_one() {
+        let stub = Stub::new();
+        let (tmp, id) = unbound(&stub);
+        let root = tmp.path();
+        fs::remove_file(root.join(LEDGER)).unwrap();
+        let name = approved(root, &id, &[]);
+        let payload = &get(root, &record_path(&id))["calendar"];
+        let entry = json!({"calendarId":DEFAULT,"relPath":TWO,"payload":payload});
+        let newer = json!({"schema":1,"events":{"evt-two":entry}}).to_string();
+        for (name, text) in [
+            ("say", json!({"id":SENT}).to_string()),
+            ("note", newer.clone()),
+            ("path", root.join(LEDGER).to_str().unwrap().to_owned()),
+        ] {
+            fs::write(stub.dir.path().join(name), text).unwrap();
+        }
+        // Root can read it all the same, and then it is a changed one.
+        stub.mode("locked");
+        let report = shipped(root, &[DRAIN, &["--", &name]].concat());
+        assert_eq!(report["synced"], json!([]), "{report}");
+        assert_eq!(get(root, RECEIPTS)["receipts"][&id]["result"], SENT);
+        let readable = std::os::unix::fs::PermissionsExt::from_mode(0o600);
+        fs::set_permissions(root.join(LEDGER), readable).unwrap();
+        assert_eq!(fs::read_to_string(root.join(LEDGER)).unwrap(), newer);
+        assert_eq!(viewed_drain(root, &[&name])["synced"], json!([id]));
+        assert!(get(root, LEDGER)["events"]["evt-two"].is_object());
     }
 
     // Neither a refusal nor an unknown outcome leaves an approval, an entry or a
@@ -11819,7 +11916,7 @@ mod gws_recovery {
             ("other", true),
         ] {
             let stub = Stub::new();
-            let (tmp, id) = pending("calendar unbound", &stub);
+            let (tmp, id) = unbound(&stub);
             let root = tmp.path();
             let ledger = fs::read(root.join(LEDGER)).unwrap();
             let name = approved(root, &id, &[]);
@@ -11845,7 +11942,7 @@ mod gws_recovery {
                 unknown,
                 "{mode}: {reason}"
             );
-            confirm(root, &id, ODD).unwrap_err();
+            confirm(root, &id, SENT).unwrap_err();
             let (_outer, other) = copy(root);
             ends(&other, &id, true);
             let name = approved(root, &id, &[]);
@@ -11857,7 +11954,7 @@ mod gws_recovery {
     #[test]
     fn an_update_without_a_ledger_entry_waits_for_the_delete_of_the_other_event() {
         let stub = Stub::new();
-        let (tmp, id) = pending("calendar unbound", &stub);
+        let (tmp, id) = unbound(&stub);
         let root = tmp.path();
         rival(root);
         let mut delete = insert_record(true, "b", ONE);

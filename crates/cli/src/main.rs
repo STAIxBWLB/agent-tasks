@@ -45,8 +45,9 @@ enum Command {
     /// Inspect or replay the Google outbox.
     ///
     /// With the default offline fixture this never connects to Google. With
-    /// `provider: gws` in workspace.config.yaml, drain sends only a task
-    /// change with a current approval, and --settle-only sends nothing.
+    /// `provider: gws` in workspace.config.yaml, drain sends only what has a
+    /// current approval: a task change, or an update of an event that the
+    /// ledger does not have. --settle-only sends nothing.
     #[command(verbatim_doc_comment)]
     Google {
         #[command(subcommand)]

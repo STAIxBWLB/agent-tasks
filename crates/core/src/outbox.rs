@@ -2827,11 +2827,15 @@ impl Workspace {
         }
     }
 
-    /// The ledger and the note of this record as they are on disk.
-    fn call_files(&self, record: &Record) -> [Option<Vec<u8>>; 2] {
+    /// The ledger and the note of this record as they are on disk. A file that
+    /// cannot be read is an error, never the same as one that is not there.
+    fn call_files(&self, record: &Record) -> Result<[Option<Vec<u8>>; 2]> {
+        let read = |path: &str| match fs::read(self.checked(path)?) {
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            read => (read.map(Some)).with_context(|| format!("cannot read {path:?}")),
+        };
         let note = record.data["taskPath"].as_str().unwrap();
-        [crate::calendar::LEDGER, note]
-            .map(|path| self.checked(path).ok().and_then(|p| fs::read(p).ok()))
+        Ok([read(crate::calendar::LEDGER)?, read(note)?])
     }
 
     /// Check a calendar change once more, last before its call and with the
@@ -2842,7 +2846,7 @@ impl Workspace {
         sim: &Simulation,
         record: &Record,
     ) -> Result<(Ledger, [Option<Vec<u8>>; 2])> {
-        let files = self.call_files(record);
+        let files = self.call_files(record)?;
         let ledger = Ledger::load(self)?;
         let next = self.preflight(sim, &ledger, record)?;
         ensure!(
@@ -3241,7 +3245,9 @@ impl Workspace {
                 };
                 if let Some(remote_id) = result {
                     let settled = if record.calendar() {
-                        if looked_at.is_some_and(|files| files != self.call_files(record)) {
+                        if looked_at
+                            .is_some_and(|files| self.call_files(record).ok() != Some(files))
+                        {
                             Err(anyhow::anyhow!(
                                 "the ledger or the note at {:?} changed while the call ran, so neither was written",
                                 record.data["taskPath"].as_str().unwrap()

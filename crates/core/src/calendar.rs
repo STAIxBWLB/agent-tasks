@@ -204,7 +204,7 @@ impl Ledger {
         });
         if let Some((event, entry)) = other {
             bail!(
-                "calendar note {note:?} already has event {event:?} on calendar {} in the ledger, and a note has one event at most. This record is for event {id:?}",
+                "calendar note {note:?} already has event {event:?} on calendar {} in the ledger, and a note has one event at most. This record is for event {id:?}. Leave the link of the note and the ledger as they are, until the person has decided which event belongs to the note",
                 entry["calendarId"]
             );
         }
@@ -244,7 +244,7 @@ impl Ledger {
         let id = r["googleTaskId"].as_str().unwrap();
         let path = r["taskPath"].as_str().unwrap();
         ensure!(
-            crate::outbox::plausible(id),
+            crate::provider::google_id(id),
             "the record holds {id:?} as its event, which cannot be a Google ID"
         );
         // First, so that no text asks for a link on a note with another event.
@@ -252,7 +252,7 @@ impl Ledger {
         let owner = live_owner(ws, sim, id, dest, false)?;
         ensure!(
             owner == path,
-            "event {id:?} is linked by the note at {owner:?}, and the record is for {path:?}. If that is the original note, put it back at {path:?}"
+            "event {id:?} is linked by the note at {owner:?}, and the record is for {path:?}. If that is the original note and no other note is at {path:?}, put it back there"
         );
         Ok(())
     }
@@ -343,6 +343,11 @@ impl Ledger {
                 "receipt event {id} has a conflicting ledger owner. Reconcile its destination and note path before replay"
             );
             self.check_insert_path(&target, dest, Some(id))?;
+            // The call was checked against every calendar, and the ledger can
+            // have another event for the note since then.
+            if sim.live() && self.unbound(r) {
+                self.check_only_event(ws, &target, id)?;
+            }
             if target != path {
                 return Ok(vec![target]);
             }
@@ -838,13 +843,15 @@ fn live_owner(
         if backref(&doc).as_deref() != Some(id) {
             continue;
         }
+        // First, so that the order of the notes does not hide it.
+        if let Some(named) = calendar(&doc).filter(|c| !sim.matches_calendar(c, dest)) {
+            bail!(
+                "event {id} at {path:?} targets another calendar: the note names {named:?}, and the change is for {dest:?}. Check the destination before replay"
+            );
+        }
         ensure!(
             owner.is_none(),
             "duplicate backref for {id} at {path:?}. Reconcile both event links before replay"
-        );
-        ensure!(
-            calendar(&doc).is_none_or(|c| sim.matches_calendar(&c, dest)),
-            "event {id} at {path:?} targets another calendar. Check the destination before replay"
         );
         // A receipt still settles on it, because that sends no time.
         ensure!(
