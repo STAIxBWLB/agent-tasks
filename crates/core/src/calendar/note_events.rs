@@ -17,7 +17,6 @@ struct Event {
     no_keep: Option<String>,
     /// Why no plan can show its delete, even after the ledger has released it.
     no_delete: Option<String>,
-    on_default: bool,
 }
 
 impl Event {
@@ -72,6 +71,16 @@ impl NoteEvents {
         };
         let link = doc.as_ref().and_then(backref);
         let named = doc.as_ref().and_then(calendar);
+        // No statement changes the calendar of the note, so an event stays only
+        // if both are on the default one.
+        let here = sim.calendar_id(named.as_deref().unwrap_or(dest), false);
+        let no_event = match &doc {
+            None => Some(format!("there is no note at {path:?}")),
+            Some(_) if here != sim.calendar_id(dest, true) => Some(format!(
+                "the note names calendar {here:?}, and only an event of the default calendar {dest:?} is kept"
+            )),
+            Some(_) => None,
+        };
 
         // The entries of a note that moved are at the path of its linked event.
         let mut files = vec![file];
@@ -92,10 +101,6 @@ impl NoteEvents {
                 continue;
             }
             let on = entry["calendarId"].as_str();
-            let here = match on {
-                Some(on) => sim.calendar_id(on, true),
-                None => sim.calendar_id(named.as_deref().unwrap_or(dest), false),
-            };
             if let Some(others) = links.get(id) {
                 held.push(format!(
                     "event {id:?} is also linked by {others:?}, and nothing here decides which note it belongs to. Leave the links and the ledger as they are"
@@ -118,31 +123,25 @@ impl NoteEvents {
                     sim.calendar_id(on, true)
                 ));
             }
-            let at_dest = on_destination(entry, dest);
-            let no_keep = (doc.is_none()).then(|| format!("there is no note at {path:?}"));
-            let no_delete = if entry.is_null() {
-                Some("the ledger has no entry for it, so nothing shows that atask made it".into())
-            } else {
-                (!at_dest).then(|| {
-                    format!(
-                        "the ledger has it on calendar {}, and only an event of the default calendar {dest:?} is deleted",
-                        entry["calendarId"]
-                    )
-                })
-            };
+            let elsewhere = (on.is_some() && !on_destination(entry, dest)).then(|| {
+                format!(
+                    "the ledger has it on calendar {}, and only an event of the default calendar {dest:?} is kept or deleted",
+                    entry["calendarId"]
+                )
+            });
+            let no_entry = "the ledger has no entry for it, so nothing shows that atask made it";
             events.push(Event {
                 id: id.clone(),
                 entry: entry.clone(),
-                on_default: at_dest || entry.is_null() && here == sim.calendar_id(dest, true),
-                calendar: here,
+                calendar: on.map_or_else(|| here.clone(), |on| sim.calendar_id(on, true)),
                 linked,
-                no_keep,
-                no_delete,
+                no_keep: no_event.clone().or_else(|| elsewhere.clone()),
+                no_delete: elsewhere.or_else(|| on.is_none().then(|| no_entry.into())),
             });
         }
         if events.is_empty() {
             held.push(format!(
-                "the ledger has no event for {path:?}, and the note links none"
+                "the ledger has no event for {path:?}, and the note links none. Check the path of the note"
             ));
         }
         if let Some(Err(claim)) = doc.as_ref().map(|doc| ws.ensure_unclaimed(doc)) {
@@ -156,7 +155,7 @@ impl NoteEvents {
         }
         if ignore.matches(&path) {
             held.push(format!(
-                "an ignore rule covers {path:?}, so no plan reads which event it has"
+                "an ignore rule covers {path:?}, so no plan reads which event it has. Check .maruignore and .anchorignore"
             ));
         }
         // A plan holds the event of an all-day note. Fields that cannot be read
@@ -206,41 +205,54 @@ impl NoteEvents {
         Ok(seen)
     }
 
-    /// Find out what can be offered for each event: only what the plan that
-    /// follows carries out and does not hold.
-    // ponytail: one plan for each choice, and each reads every note. Share the
-    // scan if notes ever have more than a few events.
+    /// Find out what can be offered for each event: what the next plan carries
+    /// out and does not hold in some statement. If no statement passes, that
+    /// holds the note.
+    // ponytail: a plan for each pair of events at most, and each reads every
+    // note. Share the scan if notes ever have more than a few events.
     fn offer(&mut self, ws: &Workspace, sim: &Simulation) -> Result<()> {
         let records = ws.records()?;
         let all: Vec<_> = self.events.iter().map(|e| e.id.clone()).collect();
-        // Every other choice does more than to forget all events, so what stops
-        // this one stops them all.
-        let next = self.outcome(ws, sim, &records, None, &[], &all);
-        let asks = match next {
-            Ok((.., asks)) => asks,
-            Err(error) => {
-                if self.held.is_empty() {
-                    self.held.push(format!("{error:#}"));
-                }
-                false
-            }
+        let mut asks = false;
+        let mut choice = |seen: &Self, keep: Option<&str>, delete: &[String]| {
+            let said = |id: &String| keep == Some(id.as_str()) || delete.contains(id);
+            let rest: Vec<_> = all.iter().filter(|id| !said(id)).cloned().collect();
+            let next = seen.outcome(ws, sim, &records, keep, delete, &rest);
+            next.map(|(.., new)| asks |= keep.is_none() && new)
         };
-        for i in 0..all.len() {
-            let mut rest = all.clone();
-            let id = rest.remove(i);
+        let none = choice(self, None, &[]).err();
+        for (i, id) in all.iter().enumerate() {
             if self.events[i].no_keep.is_none() {
-                let kept = self.outcome(ws, sim, &records, Some(&id), &[], &rest);
+                let kept = choice(self, Some(id), &[]);
                 self.events[i].no_keep = kept.err().map(|error| format!("{error:#}"));
             }
+        }
+        let stay = |e: &&Event| e.no_keep.is_none();
+        let stay: Vec<_> = (self.events.iter().filter(stay))
+            .map(|e| e.id.clone())
+            .collect();
+        for (i, id) in all.iter().enumerate() {
             if self.events[i].no_delete.is_none() {
-                let deleted = self.outcome(ws, sim, &records, None, &[id], &rest);
-                self.events[i].no_delete = deleted.err().map(|error| format!("{error:#}"));
+                let gone = std::slice::from_ref(id);
+                // A link that cannot be removed stops only a statement without
+                // --keep, so try the delete beside each event that can stay too.
+                let beside = stay.iter().filter(|other| *other != id);
+                self.events[i].no_delete = choice(self, None, gone).err().and_then(|error| {
+                    let mut beside = beside.map(|other| choice(self, Some(other), gone));
+                    (!beside.any(|next| next.is_ok())).then(|| format!("{error:#}"))
+                });
             }
         }
-        let can_stay = |e: &&mut Event| e.no_keep.is_none();
-        self.must_keep = asks && (self.events.iter_mut().filter(can_stay)).any(|e| e.on_default);
-        let mut stay = self.events.iter_mut().filter(can_stay);
-        if let (true, Some(only), None) = (self.must_keep, stay.next(), stay.next()) {
+        self.must_keep = asks && !stay.is_empty();
+        if let Some(error) = none
+            && self.held.is_empty()
+            && (self.events.iter()).all(|e| e.no_keep.is_some() && e.no_delete.is_some())
+        {
+            self.held.push(format!("{error:#}"));
+        }
+        if let ([only], true) = (&stay[..], self.must_keep) {
+            let mut events = self.events.iter_mut();
+            let only = events.find(|e| e.id == *only).unwrap();
             only.no_delete = Some("it is the only one that can stay, and one has to stay".into());
         }
         Ok(())
@@ -257,7 +269,7 @@ impl NoteEvents {
         delete: &[String],
         forget: &[String],
     ) -> Result<(Option<NoteEdit>, Ledger, bool)> {
-        let (edit, next) = self.apply(sim, keep, delete, forget)?;
+        let (edit, next) = self.apply(keep, delete, forget)?;
         let mut view = ws.replay(true);
         if let Some((path, raw, text)) = edit.clone() {
             view.write_note(path, &raw, text, "")?;
@@ -310,7 +322,7 @@ impl NoteEvents {
         );
         ensure!(
             keep.is_some() || !self.must_keep,
-            "the note at {:?} has an event on the default calendar that can stay, so one event has to stay. Name it with --keep",
+            "the note at {:?} has an event that can stay, and the next plan would ask for a new one, so one event has to stay. Name it with --keep",
             self.path
         );
         for e in &self.events {
@@ -351,7 +363,6 @@ impl NoteEvents {
     /// The note and the ledger as the statement wants them.
     fn apply(
         &self,
-        sim: &Simulation,
         keep: Option<&str>,
         delete: &[String],
         forget: &[String],
@@ -378,12 +389,6 @@ impl NoteEvents {
             doc.patch("calendar_event_id", None)?;
             doc.patch("calendarEventId", keep)?;
         }
-        if let Some(on) = keep.and_then(|id| next.0["events"][id]["calendarId"].as_str())
-            && !sim.same_calendar(calendar(&doc).as_deref(), on)
-        {
-            doc.patch("calendar_id", None)?;
-            doc.patch("calendarId", Some(on.trim()))?;
-        }
         ensure!(
             backref(&doc).as_deref() == keep,
             "the link of the note at {:?} cannot be changed",
@@ -391,6 +396,50 @@ impl NoteEvents {
         );
         let text = doc.raw().to_owned();
         Ok(((raw != text).then(|| (self.path.clone(), raw, text)), next))
+    }
+
+    /// Write what `outcome` checked. A program without the lock of the workspace
+    /// can still change a file between a comparison and the write after it.
+    fn write(&self, ws: &Workspace, edit: Option<NoteEdit>, next: &Ledger) -> Result<()> {
+        // A file can be replaced although its write reports an error, so no text
+        // says that nothing was changed from the first write on.
+        const PARTLY: &str = "the statement may have been carried out in part. Publish no plan before you have run calendar settle with --dry-run again and stated what is still missing";
+        let unchanged = |ledger: &Ledger| -> Result<()> {
+            ensure!(
+                Ledger::load(ws)?.0 == ledger.0,
+                "the ledger changed while the note was settled. Run calendar settle with --dry-run again"
+            );
+            Ok(())
+        };
+        let before = || {
+            unchanged(&self.ledger)?;
+            let file = ws.fixture_note(&self.path)?;
+            let text = file
+                .try_exists()?
+                .then(|| fs::read_to_string(file))
+                .transpose()?;
+            ensure!(
+                text.as_deref() == self.doc.as_ref().map(Document::raw),
+                "the note changed while it was settled. Run calendar settle with --dry-run again"
+            );
+            Ok(())
+        };
+        before().context("nothing was changed")?;
+        // The note comes before the decision in the ledger. Until that follows,
+        // every event still has its entry at the path of the note, so no plan
+        // inserts one beside the event that stays. If none stays, a plan can
+        // already ask for the new event that the decision leads to.
+        if let Some((path, raw, text)) = edit {
+            let gathered = self.gathered();
+            if gathered.0 != self.ledger.0 {
+                gathered.save(ws).context(PARTLY)?;
+            }
+            (ws.replay(false))
+                .write_note(path, &raw, text, "the note changed while it was settled")
+                .context(PARTLY)?;
+            unchanged(&gathered).context(PARTLY)?;
+        }
+        next.save(ws).context(PARTLY)
     }
 }
 
@@ -421,15 +470,17 @@ impl Workspace {
         forget: &[String],
         state: &str,
     ) -> Result<Value> {
-        let sim = Simulation::open(self, true)?;
         let refused = |error| {
             Claims::read(self)
                 .refusal(error)
                 .context("nothing was changed")
         };
+        let sim = Simulation::open(self, true).map_err(refused)?;
         let seen = NoteEvents::read(self, &sim, note).map_err(refused)?;
         if let Some(reason) = seen.held.first() {
-            return Err(refused(anyhow::anyhow!("{reason}")));
+            return Err(refused(anyhow::anyhow!(
+                "{reason}. Run calendar settle with --dry-run to see everything that holds the note"
+            )));
         }
         ensure!(
             seen.state == state,
@@ -446,25 +497,88 @@ impl Workspace {
             Ok((edit, next))
         };
         let (edit, next) = plan().map_err(refused)?;
-        // A file can be replaced although its write reports an error, so no text
-        // says that nothing was changed from here on.
-        const PARTLY: &str = "the statement may have been carried out in part. Publish no plan before you have run calendar settle with --dry-run again and stated what is still missing";
-        // The note comes before the decision in the ledger. Until that follows,
-        // every event still has its entry at the path of the note, so no plan
-        // inserts one beside the event that stays. If none stays, a plan can
-        // already ask for the new event that the decision leads to.
-        if let Some((path, raw, text)) = edit {
-            let gathered = seen.gathered();
-            if gathered.0 != seen.ledger.0 {
-                gathered.save(self).context(PARTLY)?;
-            }
-            (self.replay(false))
-                .write_note(path, &raw, text, "the note changed while it was settled")
-                .context(PARTLY)?;
-        }
-        next.save(self).context(PARTLY)?;
+        seen.write(self, edit, &next)?;
         Ok(json!({
             "settled": seen.path, "kept": keep, "toDelete": delete, "forgotten": forget
         }))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const NOTE: &str = "tasks/a.md";
+
+    /// What `read` saw, and the statement that a test writes after a change.
+    fn reviewed(ws: &Workspace, text: Option<&str>) -> NoteEvents {
+        NoteEvents {
+            path: NOTE.into(),
+            doc: text.map(|text| Document::parse(text).unwrap()),
+            ledger: Ledger::load(ws).unwrap(),
+            events: Vec::new(),
+            shown: Value::Null,
+            state: String::new(),
+            held: Vec::new(),
+            must_keep: false,
+        }
+    }
+
+    // Another program does not have to take the lock of the workspace, so a file
+    // can change between the check of a statement and its first write.
+    #[test]
+    fn a_change_after_the_check_is_not_overwritten() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        for dir in ["tasks", ".maru/today"] {
+            fs::create_dir_all(root.join(dir)).unwrap();
+        }
+        fs::write(root.join("atask-fixture.json"), "{}").unwrap();
+        let ws = Workspace::open_fixture(root).unwrap();
+        let old = "---\ncalendarEventId: evt-a\n---\n";
+        let new = "---\ncalendarEventId: evt-b\n---\n";
+        let edit = || Some((NOTE.to_owned(), old.to_owned(), new.to_owned()));
+        let entry = |title: &str| {
+            json!({"schema": 1, "events": {"evt-a": {
+                "calendarId": "team", "relPath": NOTE, "payload": {"summary": title}
+            }}})
+        };
+        let next = Ledger(entry("next"));
+        let (note, ledger) = (root.join(NOTE), root.join(LEDGER));
+        let start = |text: Option<&str>| {
+            fs::write(&ledger, entry("old").to_string()).unwrap();
+            fs::write(&note, text.unwrap_or_default()).unwrap();
+            if text.is_none() {
+                fs::remove_file(&note).unwrap();
+            }
+            reviewed(&ws, text)
+        };
+        let refused = |seen: &NoteEvents, edit: Option<NoteEdit>, what: &str| {
+            let read = || (fs::read(&note).ok(), fs::read(&ledger).unwrap());
+            let before = read();
+            let error = format!("{:#}", seen.write(&ws, edit, &next).unwrap_err());
+            assert!(error.starts_with("nothing was changed: "), "{error}");
+            assert!(error.contains(what), "{error}");
+            assert_eq!(read(), before);
+        };
+
+        for edit in [edit(), None] {
+            let seen = start(Some(old));
+            fs::write(&note, format!("{old}more\n")).unwrap();
+            refused(&seen, edit.clone(), "the note changed");
+            let seen = start(Some(old));
+            fs::remove_file(&note).unwrap();
+            refused(&seen, edit.clone(), "the note changed");
+            let seen = start(Some(old));
+            fs::write(&ledger, entry("other").to_string()).unwrap();
+            refused(&seen, edit, "the ledger changed");
+        }
+        let seen = start(None);
+        fs::write(&note, old).unwrap();
+        refused(&seen, None, "the note changed");
+
+        start(Some(old)).write(&ws, edit(), &next).unwrap();
+        assert_eq!(fs::read_to_string(&note).unwrap(), new);
+        assert_eq!(Ledger::load(&ws).unwrap().0, next.0);
     }
 }

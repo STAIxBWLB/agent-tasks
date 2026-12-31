@@ -164,14 +164,17 @@ That holds for atask only. The calendar sync of the pinned revision
 (`calendar_sync_run` in `src-tauri/src/calendar_sync.rs`) deletes the event of
 every ledger entry that no timed note on its destination calendar claims, unless
 a change is queued for it. It uses the calendar of the entry and does not look at
-`releasedAt`. So it can delete an event on another calendar that a note links
-and that `atask calendar settle` kept. Read "Starting the desktop app and the
+`releasedAt`. So it can delete an event on an earlier default calendar that a
+note still links, which atask leaves alone. Read "Starting the desktop app and the
 syncs again" in [live-run.md](live-run.md) before that sync runs again.
 
 A desktop that adopts this ledger keeps the field when it rewrites an entry. The
 pinned revision does not know it. If the field is lost, the event counts as one
-of the note again and a new insert for the note is held. That is the state
-before the decision: nothing is inserted twice, and the person settles it again.
+of the note again. That is the state before the decision, and the person settles
+it again. As long as the entry is on the default calendar, a new insert for the
+note is held. If `default_calendar` was changed since, the entry holds nothing,
+with or without the field, and the next plan can list an `insert` for a timed
+note without a link. Review the plan for that before it is published.
 
 ### Draining with atask
 
