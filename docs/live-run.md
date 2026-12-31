@@ -300,7 +300,7 @@ Such an entry, in `actions` or under `held`, can keep the desktop app and every 
 
 ### A note with two events
 
-A note is one event. It has two when the ledger (`.maru/today/calendar-sync.json`) has more than one entry for its path, or when it links another event than its entry. No plan inserts an event for such a note as long as it links one of them or one has an entry on the default calendar without a `releasedAt` mark (`--delete` below sets it). If the note has a time, links nothing and has entries on other calendars only, for example after `default_calendar` was changed, the next plan can list an `insert` beside them, so settle it before you publish a plan. `google confirm` refuses a change that would give it one more, and nothing chooses by itself: only the person knows which event belongs to the note. `calendar settle` records that decision. It changes the link of the note and the ledger, and makes no call.
+A note is one event. It has two when the ledger (`.maru/today/calendar-sync.json`) has more than one entry for its path, or when it links another event than its entry. No plan inserts an event for such a note as long as it links one of them or one has an entry on the default calendar without a `releasedAt` mark (`--delete` below sets it). If the note has a time, links nothing and has entries on other calendars only, for example after `default_calendar` was changed, the next plan can list an `insert` beside them, so settle it before you publish a plan. `google confirm` refuses a change that would give it one more, and nothing chooses by itself: only the person knows which event belongs to the note. `calendar settle` records that decision, only for a note in a simple state (step 2 says which are held, and those stay as they are). It changes the link of the note and the ledger, and makes no call.
 
 1. Follow step 1 of "Recovering an uncertain live call" above: the app quit, every scheduled sync paused, no process of a call left and the check under "Checking for unfinished web actions" passed. If it does not pass, change nothing here.
 2. Set `NOTE` to the path of the note in the workspace and look at its events:
@@ -314,7 +314,7 @@ atask --workspace "$WS" calendar settle --dry-run -- "$NOTE"
      - **The queue:** a change that is not settled and names the note or the ID of one of its events, on whatever calendar, a receipt that is not settled, or an insert that holds every new one. Do what the reason says. A change that was only prepared is dropped by the drain without a call, but only if its note edit never landed and `google drain --dry-run` shows it as `discard`. Any other prepared change stays held with `provider: gws`, and a record with a `webActionId` is never dropped.
      - **Another note** that links the ID of one of the events, whatever calendar it names, also a note that is cancelled, has no time or is under an ignore rule. Leave the links and the ledger as they are.
      - **The calendar of an event:** the note names another one than the entry, or the settings use the name in the entry as the key of another calendar. Leave the note and the ledger as they are.
-     - **The note:** it has only a date, it is under an ignore rule, or both the note and its folder are gone.
+     - **The note:** it is not cancelled and has only a date, it is under an ignore rule, or both the note and its folder are gone.
      - A desktop execution claim, or anything else that stops the next plan.
 
      If a queued record stays held, or the reason leaves nothing to do, the note stays as it is.

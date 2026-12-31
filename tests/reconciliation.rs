@@ -6305,7 +6305,8 @@ mod gws_recovery {
     }
 
     // The view settles a waiting receipt on copies. The confirmation reads the
-    // note on disk, so the view offers it only once the link is there.
+    // note on disk, so the view offers it only once the link is there. A drain
+    // of both writes the link first, so its text for "b" is the later one.
     #[test]
     fn a_link_that_only_the_view_has_written_confirms_nothing() {
         let stub = Stub::new();
@@ -6323,8 +6324,9 @@ mod gws_recovery {
         };
         assert!(confirm(root, "b", "x").is_err());
         assert!(!offered(root), "{}", shipped(root, VIEW));
-        ok(root, &[SETTLE_ONLY, &["--", &name_of(root, "a")]].concat());
+        viewed(root, SETTLE_ONLY, &[&name_of(root, "a")]);
         assert!(offered(root), "{}", shipped(root, VIEW));
+        viewed_drain(root, &[]);
         confirm(root, "b", "x").unwrap();
         assert!(stub.calls().is_empty());
     }
@@ -14852,6 +14854,13 @@ mod note_events {
         let claim = json!({"taskId":"t1","taskPath":A,"lifecycle":"active"});
         save(root, ".maru/task-execution/t1.json", &claim);
         waits(root, "execution claim");
+
+        // No step that changes the note is named beside the claim.
+        let day = note(root).replace("2026-07-21T10:00:00+09:00", "2026-07-21");
+        assert_ne!(day, note(root));
+        put(root, A, &day);
+        waits(root, "execution claim");
+        assert!(!view(root)["held"].to_string().contains("Give it a time"));
 
         // Nor one that only a reason names: the claim stands there instead.
         let tmp = two(DEFAULT);
