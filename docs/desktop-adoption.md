@@ -149,11 +149,13 @@ does not restate it.
 ### Events that a person gave up
 
 After v0.2.0, `atask calendar settle` marks a ledger entry in
-`.maru/today/calendar-sync.json` with `releasedAt`, a time in RFC 3339, when the
-person gives that event of a note up. The entry keeps its `relPath`, or gets the
-new path if the note has moved, and the mark says that the event no longer
-counts as an event of that note: atask can insert or bind another one there. The
-next plan lists the delete of the event.
+`.maru/today/calendar-sync.json` with `releasedAt` when the person gives that
+event of a note up. The mark is the time in UTC in exactly the form
+`2026-07-21T10:00:00Z`. Any other text there is no mark, also another form of a
+valid time. The entry keeps its `relPath`, or gets the new path if the note has
+moved, and the mark says that the event no longer counts as an event of that
+note: atask can insert or bind another one there. The next plan lists the delete
+of the event.
 atask removes the mark when `calendar settle` keeps the event, or when a
 published plan accepts the link of a timed note to it, and the entry when the
 delete is settled. The mark counts only on the default calendar: after
@@ -172,9 +174,10 @@ A desktop that adopts this ledger keeps the field when it rewrites an entry. The
 pinned revision does not know it. If the field is lost, the event counts as one
 of the note again. That is the state before the decision, and the person settles
 it again. As long as the entry is on the default calendar, a new insert for the
-note is held. If `default_calendar` was changed since, the entry holds nothing,
-with or without the field, and the next plan can list an `insert` for a timed
-note without a link. Review the plan for that before it is published.
+note is held. If `default_calendar` was changed since, the entry holds no planned
+insert, with or without the field, and the next plan can list an `insert` for a
+timed note without a link. Review the plan for that before it is published:
+`google confirm` still refuses an insert for the path of such an entry.
 
 ### Draining with atask
 

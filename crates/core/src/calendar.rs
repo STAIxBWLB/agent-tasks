@@ -8,7 +8,9 @@ use crate::{
 };
 use anyhow::{Context, Result, bail, ensure};
 use atask_frontmatter::Document;
-use chrono::{DateTime, Duration, NaiveDate, NaiveDateTime, TimeZone, Timelike, Utc};
+use chrono::{
+    DateTime, Duration, NaiveDate, NaiveDateTime, SecondsFormat, TimeZone, Timelike, Utc,
+};
 use chrono_tz::Tz;
 use serde::Serialize;
 use serde_json::{Value, json};
@@ -31,12 +33,17 @@ fn on_destination(entry: &Value, dest: &str) -> bool {
     entry["calendarId"] == dest
 }
 
-/// Whether the entry has the mark of a decision. Damaged text is none, and chrono
-/// reads a second 60, which atask never writes, as a longer second 59.
+/// The one form of the mark that atask writes and takes.
+fn mark(at: DateTime<Utc>) -> String {
+    at.to_rfc3339_opts(SecondsFormat::Secs, true)
+}
+
+/// Whether the entry has the mark of a decision. Any other text is damaged, also
+/// another form of a time and the second 60, which chrono writes as it read it.
 fn marked(entry: &Value) -> bool {
-    let mark = entry[RELEASED].as_str();
-    mark.and_then(|at| DateTime::parse_from_rfc3339(at).ok())
-        .is_some_and(|at| at.nanosecond() < 1_000_000_000)
+    let text = entry[RELEASED].as_str().unwrap_or_default();
+    DateTime::parse_from_rfc3339(text)
+        .is_ok_and(|at| at.nanosecond() == 0 && mark(at.to_utc()) == text)
 }
 
 /// Counts only while a plan would show the delete, so an event is held again
@@ -48,7 +55,7 @@ fn released(entry: &Value, dest: &str) -> bool {
 /// The event belongs to the note at this path from now on.
 fn move_entry(entry: &mut Value, path: &str) {
     entry["relPath"] = json!(path);
-    entry.as_object_mut().unwrap().remove(RELEASED);
+    entry.as_object_mut().unwrap().shift_remove(RELEASED);
 }
 
 fn require_parent(ws: &Workspace, path: &str) -> Result<()> {
