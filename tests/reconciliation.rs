@@ -11697,7 +11697,7 @@ mod gws_recovery {
             (
                 "a second note on another calendar",
                 TWO,
-                Some(foreign),
+                Some(foreign.clone()),
                 "the note names \"other\", and the change is for \"team@calendar.example.invalid\"",
             ),
             (
@@ -11741,6 +11741,20 @@ mod gws_recovery {
                 assert!(!reason.contains("link it on"), "{what}: {reason}");
                 ends(root, &id, true);
             }
+        }
+        // No other reason of a note that comes first hides the calendar of the
+        // second one.
+        for first in [
+            note.replace(time, "'2026-07-21'"),
+            with("status: cancelled"),
+        ] {
+            let (_outer, root) = copy(template);
+            put(&root, ONE, &first);
+            put(&root, TWO, &foreign);
+            let why = "the note names \"other\", and the change is for";
+            stays(&root, &id, why);
+            save(&root, &record_path(&id), &before);
+            not_approved(&root, &id, &[], why);
         }
         // An older file can hold an ID that no call can name.
         let (odd, held) = pending("calendar unbound", &stub);
@@ -11866,9 +11880,79 @@ mod gws_recovery {
             }
             assert_eq!(fs::read(root.join(LEDGER)).unwrap(), ledger, "{file}");
         }
+        // The same if another program gave the event its entry meanwhile.
+        let mut both = get(root, LEDGER);
+        both["events"][SENT] = json!({"calendarId":DEFAULT,"relPath":ONE,"payload":payload});
+        save(root, LEDGER, &both);
+        let report = viewed_drain(root, &[&name]);
+        let why = report["held"][&id].as_str().unwrap();
+        assert!(why.contains(elsewhere), "{why}");
+        assert_eq!(get(root, LEDGER), both);
         put(root, LEDGER, r#"{"schema":1,"events":{}}"#);
         assert_eq!(viewed_drain(root, &[&name])["synced"], json!([id]));
         assert_eq!(get(root, LEDGER)["events"][SENT]["relPath"], TWO);
+    }
+
+    // The files of the record are as they were, but the event has two notes now.
+    #[test]
+    fn a_link_that_another_note_gets_during_the_call_holds_the_result() {
+        let stub = Stub::new();
+        let (tmp, id) = unbound(&stub);
+        let root = tmp.path();
+        let name = approved(root, &id, &[]);
+        for (name, text) in [
+            ("say", json!({"id":SENT}).to_string()),
+            ("note", fs::read_to_string(root.join(ONE)).unwrap()),
+            ("path", root.join(TWO).to_str().unwrap().to_owned()),
+        ] {
+            fs::write(stub.dir.path().join(name), text).unwrap();
+        }
+        let ledger = fs::read(root.join(LEDGER)).unwrap();
+        let calls = call_count(root);
+        stub.mode("meanwhile");
+        let report = shipped(root, &[DRAIN, &["--", &name]].concat());
+        assert_eq!(report["synced"], json!([]), "{report}");
+        assert_eq!(get(root, RECEIPTS)["receipts"][&id]["result"], SENT);
+        let report = viewed_drain(root, &[&name]);
+        let why = report["held"][&id].as_str().unwrap();
+        assert!(why.contains(TWO), "{why}");
+        assert_eq!(fs::read(root.join(LEDGER)).unwrap(), ledger);
+        fs::remove_file(root.join(TWO)).unwrap();
+        assert_eq!(viewed_drain(root, &[&name])["synced"], json!([id]));
+        assert_eq!(call_count(root), calls + 1);
+    }
+
+    // The last look reads the ledger as an earlier call of the drain left it.
+    #[test]
+    fn an_entry_that_appears_during_an_earlier_call_stops_the_update() {
+        let stub = Stub::new();
+        let (tmp, id) = unbound(&stub);
+        let root = tmp.path();
+        put(root, TWO, "---\ntitle: Other\nstatus: active\n---\n");
+        // A drain goes by the ID, and no other ID comes before this one.
+        let task = "0-first";
+        save(root, &record_path(task), &insert_record(false, task, TWO));
+        let first = approved(root, task, &[]);
+        let update = approved(root, &id, &[]);
+        let approval = get(root, &record_path(&id))["sendApproval"].clone();
+        let payload = &get(root, &record_path(&id))["calendar"];
+        let entry = json!({"calendarId":DEFAULT,"relPath":ONE,"payload":payload});
+        let newer = json!({"schema":1,"events":{(SENT):entry}}).to_string();
+        for (name, text) in [
+            ("say", json!({"id":"task-new"}).to_string()),
+            ("note", newer.clone()),
+            ("path", root.join(LEDGER).to_str().unwrap().to_owned()),
+        ] {
+            fs::write(stub.dir.path().join(name), text).unwrap();
+        }
+        stub.mode("meanwhile");
+        let calls = call_count(root);
+        let report = shipped(root, &[DRAIN, &["--", &first, &update]].concat());
+        assert_eq!(report["synced"], json!([task]), "{report}");
+        assert_eq!(call_count(root), calls + 1, "{report}");
+        assert!(report["held"][&id].is_string(), "{report}");
+        assert_eq!(get(root, &record_path(&id))["sendApproval"], approval);
+        assert_eq!(fs::read_to_string(root.join(LEDGER)).unwrap(), newer);
     }
 
     // A ledger that cannot be read is not one that is missing.

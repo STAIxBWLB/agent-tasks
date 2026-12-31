@@ -343,9 +343,11 @@ impl Ledger {
                 "receipt event {id} has a conflicting ledger owner. Reconcile its destination and note path before replay"
             );
             self.check_insert_path(&target, dest, Some(id))?;
-            // The call was checked against every calendar, and the ledger can
-            // have another event for the note since then.
-            if sim.live() && self.unbound(r) {
+            // A receipt gives no note a second event, also not on another
+            // calendar. An event that the ledger has there already adds none.
+            let there = (entry["relPath"].as_str())
+                .is_some_and(|path| ws.identity(path) == ws.identity(&target));
+            if sim.live() && !there {
                 self.check_only_event(ws, &target, id)?;
             }
             if target != path {
@@ -837,18 +839,23 @@ fn live_owner(
     dest: &str,
     settling: bool,
 ) -> Result<String> {
-    let mut owner = None;
+    let mut linked = Vec::new();
     for path in all_note_paths(ws)? {
         let doc = read_replay_note(ws, &path)?;
-        if backref(&doc).as_deref() != Some(id) {
-            continue;
+        if backref(&doc).as_deref() == Some(id) {
+            linked.push((path, doc));
         }
-        // First, so that the order of the notes does not hide it.
-        if let Some(named) = calendar(&doc).filter(|c| !sim.matches_calendar(c, dest)) {
+    }
+    // Of every note first, so that no other reason hides it.
+    for (path, doc) in &linked {
+        if let Some(named) = calendar(doc).filter(|c| !sim.matches_calendar(c, dest)) {
             bail!(
                 "event {id} at {path:?} targets another calendar: the note names {named:?}, and the change is for {dest:?}. Check the destination before replay"
             );
         }
+    }
+    let mut owner = None;
+    for (path, doc) in linked {
         ensure!(
             owner.is_none(),
             "duplicate backref for {id} at {path:?}. Reconcile both event links before replay"

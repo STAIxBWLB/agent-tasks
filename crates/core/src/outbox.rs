@@ -3245,6 +3245,7 @@ impl Workspace {
                 };
                 if let Some(remote_id) = result {
                     let settled = if record.calendar() {
+                        let called = looked_at.is_some();
                         if looked_at
                             .is_some_and(|files| self.call_files(record).ok() != Some(files))
                         {
@@ -3253,7 +3254,22 @@ impl Workspace {
                                 record.data["taskPath"].as_str().unwrap()
                             ))
                         } else {
-                            sim.destination(None).and_then(|(_, dest)| {
+                            // Other notes can have changed too, so the result
+                            // passes the checks of a receipt that waited.
+                            let checked = if called {
+                                let receipt = Some(remote_id.clone());
+                                self.check_apply(&sim, &ledger, record, receipt, true)
+                            } else {
+                                Ok(Replay::Apply {
+                                    receipt: None,
+                                    targets,
+                                })
+                            };
+                            checked.and_then(|replay| {
+                                let Replay::Apply { targets, .. } = replay else {
+                                    bail!("record {} changed while the call ran", record.id());
+                                };
+                                let (_, dest) = sim.destination(None)?;
                                 ledger.settle(self, &record.data, &remote_id, dest, &targets)
                             })
                         }
