@@ -95,8 +95,18 @@ This is a decision of its own that the person makes, and no other approval inclu
 - `google status` shows every record as `synced`.
 - `held` is empty in a new `calendar sync --dry-run`. It can name an event although no record waits, for example when the note of a synced event is now all-day. Do what each reason says first. If a reason leaves nothing to do before issue #59 is done, the app and the syncs stay stopped until then.
 - The person has read the `actions` of that preview and accepts each one. atask carries none of them out with `provider: gws`, but the app and the syncs can send calendar changes without an approval. A `delete` can stand there while `held` is empty ("Deleting an event" below). What the app and the syncs send can differ from this list.
+- The person has read the preview of the desktop's own sync, as described next, and accepts each row.
 
-Until then the app and every scheduled sync, `maru calendar-sync` included, stay stopped, also when a run ends early. These checks are necessary, but they do not show that starting is safe: atask cannot see everything that the app and the syncs do. The person reads the risks under "Records of web actions" in `docs/outbox-recovery.md` before deciding.
+atask reads the notes, the ledger and the settings in another way than the desktop does, so the desktop's sync can delete or change an event although atask's preview is empty. Ask the desktop itself, as the last check, with the app quit and the syncs paused:
+
+1. In the workspace, run `maru calendar-sync --dry-run --json` with the `maru` program of the app or of the scheduled command. Never leave out `--dry-run`: without it the command sends at once. This preview is the only `maru calendar-sync` that may run before the decision.
+2. Run it for every destination in use: without `--destination` for `default_calendar`, and with `--destination KEY_OR_ID` for each other calendar that `calendarDestination` in the settings of the app or a scheduled command names.
+3. Each output has to have `"dryRun": true`. Read every row of `changes`. An `insert` or a `patch` goes to the calendar under `destination` in the output, and a `patch` whose event is not there can create a new one. A `delete` goes to the `calendarId` that the event has in `.maru/today/calendar-sync.json`. An `adopt` changes only that file, and a `skipForeign` changes nothing.
+4. Do not accept a `patch` or an `adopt` of an event that belongs on another calendar than this `destination`, or a `delete` of an event that should stay. With more than one destination in use, accept only `skipForeign` rows, because one sync changes what the next one does.
+
+If the command fails or is unknown, or the person does not accept a row, the app and every sync stay stopped. After a change of a note, of the settings or of that file, run it again.
+
+Until then the app and every scheduled sync, `maru calendar-sync` without `--dry-run` included, stay stopped, also when a run ends early. These checks are necessary, but they do not show that starting is safe: atask cannot see everything that the app and the syncs do, and the desktop's preview shows only its calendar sync, not what else the app sends. The person reads the risks under "Records of web actions" in `docs/outbox-recovery.md` before deciding.
 
 ## The first live run
 
@@ -302,7 +312,7 @@ Such an entry, in `actions` or under `held`, can keep the desktop app and every 
 
 `.maru/today/calendar-sync.json` can give one note to two or more events, for example after `default_calendar` was changed. No command settles that (issue #59). `calendar sync --dry-run` usually shows such an event with the path of the note in `relPath`, although the note links another one: as `delete`, or as `skipForeign` if it is on another calendar. It can also show nothing, so only the ledger tells whether a note has two events. A note that links no event can be under `held` as `calendarInsert:PATH`, but not in every case. Leave such a note alone also if nothing holds it.
 
-The person can repair this by hand in one case: **the event that the note links is the right one, and only the entries of the others go.** The link of the note stays as it is. An error in this file can delete an event or create a second one, so do it only if every condition holds. If one does not, or you cannot tell, change nothing. The preview then goes on showing the events, and the app and the syncs stay stopped.
+The person can repair this by hand in one case: **the event that the note links is the right one, and only the entries of the others go.** The link of the note stays as it is. An error in this file can delete an event or create a second one, so do it only if every condition holds. If one does not, or you cannot tell, change nothing. The ledger then stays as it is, and so do the stopped app and syncs.
 
 1. Follow step 1 of "Recovering an uncertain live call" above: the app quit, every scheduled sync paused, no process of a call left and the check under "Checking for unfinished web actions" passed. Nothing else may run until you are done.
 2. `google status` shows every record as `synced`. Settle or end the others first.
