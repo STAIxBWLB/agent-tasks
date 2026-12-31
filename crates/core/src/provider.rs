@@ -1031,8 +1031,8 @@ pub(crate) fn args(r: &Value, cal: &str) -> Vec<String> {
 mod tests {
     use super::*;
 
-    // Nothing else covers these arguments while no calendar change is sent with
-    // the real client (issue #59).
+    // Nothing else covers these arguments for an insert or a delete while neither
+    // is sent with the real client (issue #59).
     #[test]
     fn a_calendar_change_names_its_calendar_and_event() {
         let times = json!({"summary":"A","startIso":"2026-07-21T10:00:00+09:00",

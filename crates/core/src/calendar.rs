@@ -1,7 +1,7 @@
 //! Plan from a complete synthetic note scan. Only simulation enqueues work.
 use crate::{
     Workspace,
-    outbox::{Claims, Holds, NOT_YET, Record, Replay, Unsettled, settlement_failed},
+    outbox::{Claims, Holds, Record, Replay, Unsettled, settlement_failed},
     simulation::Simulation,
     storage::atomic,
     text,
@@ -18,7 +18,7 @@ use std::{
 };
 use walkdir::WalkDir;
 
-const LEDGER: &str = ".maru/today/calendar-sync.json";
+pub(crate) const LEDGER: &str = ".maru/today/calendar-sync.json";
 
 fn require_parent(ws: &Workspace, path: &str) -> Result<()> {
     let file = ws.checked(path)?;
@@ -95,6 +95,12 @@ impl Ledger {
         self.0["events"].get(id).is_some()
     }
 
+    /// The calendar on which the ledger has the event of this record.
+    pub fn calendar_of(&self, r: &Value) -> Option<&Value> {
+        let entry = self.0["events"].get(r["googleTaskId"].as_str()?)?;
+        Some(&entry["calendarId"])
+    }
+
     // Another event the ledger already has for this note.
     fn other_event(&self, path: &str, dest: &str, receipt: Option<&str>) -> Option<&str> {
         let mut events = self.0["events"].as_object().unwrap().iter();
@@ -147,14 +153,14 @@ impl Ledger {
         Ok(dest)
     }
 
-    /// The calendar that an earlier call of this record went to. An older version
-    /// passed a key on, which Google may take for another calendar. A saved ID
-    /// can also have become the key of another calendar since.
+    /// The calendar that the call of this record went to or goes to. An older
+    /// version passed a key on, which Google may take for another calendar. A
+    /// saved ID can also have become the key of another calendar since.
     fn called<'a>(sim: &'a Simulation, r: &Value) -> Result<&'a str> {
         let dest = Self::destination(sim, r)?;
         ensure!(
             r["calendarId"] == dest,
-            "the record names its calendar by the key {} of workspace.config.yaml, so its call may have changed another calendar than the one that key stands for now. If it was the ID of the calendar before these settings changed, restore them",
+            "the record names its calendar by the key {} of workspace.config.yaml, so it may be for another calendar than the one that key stands for now. If it was the ID of the calendar before these settings changed, restore them",
             r["calendarId"]
         );
         Ok(dest)
@@ -223,12 +229,32 @@ impl Ledger {
 
     // Resolve without writing. Only drain can adopt a pending event.
     pub fn confirmed_owner(&self, ws: &Workspace, sim: &Simulation, r: &Value) -> Result<String> {
-        let dest = Self::destination(sim, r)?;
+        let dest = Self::called(sim, r)?;
         let id = r["googleTaskId"].as_str().unwrap();
         let owner = live_owner(ws, sim, id, dest, false)?;
         self.check_insert_path(&owner, dest, Some(id))?;
         ws.ensure_unclaimed(&read_replay_note(ws, &owner)?)?;
         Ok(owner)
+    }
+
+    /// What an approved update of an event without a ledger entry needs before
+    /// its call. The ledger gets the entry only from the receipt of that call.
+    pub fn check_unbound(&self, ws: &Workspace, sim: &Simulation, r: &Value) -> Result<()> {
+        let dest = Self::called(sim, r)?;
+        let id = r["googleTaskId"].as_str().unwrap();
+        let path = r["taskPath"].as_str().unwrap();
+        ensure!(
+            crate::outbox::plausible(id),
+            "the record holds {id:?} as its event, which cannot be a Google ID"
+        );
+        // First, so that no text asks for a link on a note with another event.
+        self.check_only_event(ws, path, id)?;
+        let owner = live_owner(ws, sim, id, dest, false)?;
+        ensure!(
+            owner == path,
+            "event {id:?} is linked by the note at {owner:?}, and the record is for {path:?}. If that is the original note, put it back at {path:?}"
+        );
+        Ok(())
     }
 
     // The operator confirmed the existing insert by linking it. Preserve
@@ -740,7 +766,7 @@ fn calendar_note(ws: &Workspace, path: &str, next_step: &str) -> Result<Document
 
 const DRAIN_VIEW: &str = "Run google drain --dry-run and go by what it shows for that record";
 // Said with the links that a live preview holds.
-const LINKS_STAY: &str = "Leave the notes, their links and the ledger as they are until the person has decided what the event needs. atask changes no event with provider: gws yet (issue #59)";
+const LINKS_STAY: &str = "Leave the notes, their links and the ledger as they are until the person has decided what the event needs. atask publishes no calendar plan with provider: gws yet (issue #59)";
 const UNLINK: &str = "Reconcile its calendar link and run calendar sync --dry-run before deleting";
 
 fn check_inactive(
@@ -1416,7 +1442,7 @@ impl Workspace {
         let sim = Simulation::open(self, simulate)?;
         ensure!(
             !(simulate && sim.live()),
-            "nothing was queued or changed. {NOT_YET}. calendar sync --dry-run still shows the plan"
+            "nothing was queued or changed. atask publishes no calendar plan with provider: gws yet, and no approval or option lifts that (issue #59). calendar sync --dry-run still shows the plan"
         );
         let (_, dest) = sim.destination(requested)?;
         let mut ledger = Ledger::load(self)?;

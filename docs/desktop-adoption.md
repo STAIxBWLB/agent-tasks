@@ -153,7 +153,8 @@ On the offline fixture `atask google drain` sends every row in
 only the rows named on the command line and holds each one that needs a call
 and has no current `sendApproval`, which the app never writes. A person gives a
 task row of the app one with `atask google approve`, as "Sending one record" in
-`docs/live-run.md` describes. A calendar row gets none (issue #59). `atask google drain --dry-run` lists what each
+`docs/live-run.md` describes. A calendar row gets one only for an update of an event that the ledger does not
+have (issue #59). `atask google drain --dry-run` lists what each
 row would do.
 With `--settle-only` it sends nothing on the fixture either. The approval, the
 names, the view, `--settle-only` and the rule for web actions below came

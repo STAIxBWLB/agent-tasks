@@ -160,8 +160,9 @@ enum GoogleCommand {
         #[arg(long, value_name = "ITEM", num_args = 0..=1, default_missing_value = "")]
         remote_id: String,
     },
-    /// Allow one gws call for a task change, as a person's decision.
+    /// Allow one gws call for a queued change, as a person's decision.
     ///
+    /// Takes a task change, or an update of an event that the ledger does not have.
     /// Makes no call itself: a drain that names the record within an hour does.
     /// That drain does not wait for the time of an automatic retry.
     /// "Sending one record" in docs/live-run.md says what to check first.

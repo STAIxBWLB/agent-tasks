@@ -87,13 +87,18 @@ const LIVE_SEND: &str = "ATASK_TEST_LIVE_SEND";
 const APPROVE: &str = " google approve --intent ";
 // What stands there while something else has to be repaired first.
 const SHOW_NEXT: &str = "Then run google drain --dry-run again, which shows the next step.";
-// Said with every hold of a change whose saved event has no ledger entry.
+// Said with every hold of a calendar change without a receipt.
 #[cfg(unix)]
-const UNSENT: &str = "atask changes no event with provider: gws yet, and no approval or option lifts that (issue #59)";
+const UNSENT: &str = "(issue #59)";
+// Said of every calendar change that no approval lets through either.
 #[cfg(unix)]
-const NOT_YET: &str = "atask changes no event with provider: gws yet";
+const NOT_YET: &str = "no approval or option lifts that (issue #59)";
+// Said of an update of a saved event, which an approval may let through.
+#[cfg(unix)]
+const ONLY_UNBOUND: &str = "atask sends this change only while the ledger has no entry for its event (issue #59), and only after google approve, as \"Sending one record\" in docs/live-run.md says. google approve checks that first, and says why if it does not take the record";
 /// The one reason of a calendar change without a receipt, with provider: gws.
-/// It offers the confirmation, and leaves to the command whether it takes that.
+/// It offers the confirmation and the approval, and leaves to the commands
+/// whether they take the record.
 #[cfg(unix)]
 fn calendar_hold(root: &Path, id: &str, unknown: bool) -> String {
     let record = get(root, &record_path(id));
@@ -101,6 +106,18 @@ fn calendar_hold(root: &Path, id: &str, unknown: bool) -> String {
         && record["status"] != "prepared"
         && (record["lastError"].as_str())
             .is_some_and(|e| e.starts_with("provider_rejected_not_found: Google"));
+    let sends = if record["op"] == "calendarUpsert"
+        && record["googleTaskId"]
+            .as_str()
+            .is_some_and(|id| !id.is_empty())
+        && record["status"] != "prepared"
+    {
+        ONLY_UNBOUND.to_owned()
+    } else {
+        format!(
+            "atask does not send this kind of calendar change with provider: gws yet, and {NOT_YET}"
+        )
+    };
     let give_up = "To give this change up instead, follow \"Ending a record\" in docs/live-run.md";
     let (call, check, item) = match (unknown, gone) {
         (true, _) => (
@@ -113,7 +130,7 @@ fn calendar_hold(root: &Path, id: &str, unknown: bool) -> String {
             "Check the calendarId and the googleTaskId in google status, and that the gws login can open that calendar. If all of that is right and only the event is gone",
             "that googleTaskId",
         ),
-        (false, false) => return format!("record {id} is held. {UNSENT}. {give_up}"),
+        (false, false) => return format!("record {id} is held. {sends}. {give_up}"),
     };
     let name = name_of(root, id);
     let place = root.canonicalize().unwrap().display().to_string();
@@ -123,7 +140,7 @@ fn calendar_hold(root: &Path, id: &str, unknown: bool) -> String {
         name.split_once('=').unwrap().1
     );
     format!(
-        "record {id} is held. {call}. {UNSENT}. {check}, set REMOTE_ID to {item} and run `{command}`, then google drain --dry-run --settle-only and google drain --settle-only with the name it shows for {id}. google confirm checks the record, the notes and the ledger first, and says why if it does not take the record. {give_up}"
+        "record {id} is held. {call}. {sends}. {check}, set REMOTE_ID to {item} and run `{command}`, then google drain --dry-run --settle-only and google drain --settle-only with the name it shows for {id}. google confirm checks the record, the notes and the ledger first, and says why if it does not take the record. {give_up}"
     )
 }
 const NO_APPROVAL: &str = "As it is now, it cannot be approved, because ";
@@ -307,8 +324,10 @@ fn shipped_drain(root: &Path, drain: &[&str], named: &[&str], view: &Value) {
             assert_eq!(row["outcome"], "hold", "{row}");
             // An earlier receipt that the view settles first is still there.
             let reason = reason.as_str().unwrap();
+            // A calendar change has one reason, which leaves it to the command.
+            let calendar = reason.contains("atask sends this change only while");
             assert!(
-                reason.contains(APPROVE) || reason.contains(NO_APPROVAL),
+                calendar || reason.contains(APPROVE) || reason.contains(NO_APPROVAL),
                 "{row}"
             );
         } else {
@@ -5397,8 +5416,8 @@ fn gws_holds_an_earlier_wording_like_the_present_one() {
     assert_eq!(
         shown,
         format!(
-            "provider_permission_denied: the signed-in account may not change this event or calendar. Nothing was applied. {}",
-            UNSENT
+            "provider_permission_denied: the signed-in account may not change this event or calendar. Nothing was applied. atask does not send this kind of calendar change with provider: gws yet, and {}",
+            NOT_YET
         )
     );
 }
@@ -6037,6 +6056,8 @@ mod gws_recovery {
         );
         assert!(error.starts_with(&start), "{error}");
     }
+    // Said of the links that a live preview holds.
+    const STAY: &str = "Leave the notes, their links and the ledger as they are until the person has decided what the event needs";
     const UNTRACKED: &str = "the ledger has no entry for its event";
     const KEYED: &str = "the record names its calendar by the key";
 
@@ -6482,7 +6503,7 @@ mod gws_recovery {
             assert_eq!(snapshot(root), before, "{op}");
             for text in [report["held"][&id].as_str().unwrap(), &text] {
                 let way = if op.starts_with("calendar") {
-                    "may or may not have been applied. atask changes no event"
+                    "may or may not have been applied. atask "
                 } else {
                     "google confirm --intent"
                 };
@@ -9310,7 +9331,7 @@ mod gws_recovery {
         assert_eq!(snapshot(root), before);
     }
     const RECOVER: &str = "\"Recovering an uncertain live call\" in docs/live-run.md";
-    // "calendar delete" and "calendar unbound" are not sent before issue #59.
+    // "calendar delete" is not sent before issue #59.
     const KINDS: [&str; 5] = [
         "task insert",
         "task patch",
@@ -9701,7 +9722,7 @@ mod gws_recovery {
     }
 
     // Google knows no key of the settings, and `primary` is another calendar
-    // there. A call would go to the configured ID, but none is made (issue #59).
+    // there. A call would go to the configured ID, so none is made.
     #[test]
     fn a_calendar_named_by_its_key_gets_no_call() {
         for key in ["team", "primary"] {
@@ -9724,7 +9745,12 @@ mod gws_recovery {
                 save(root, &record_path(&id), &record);
                 let calls = call_count(root);
                 stays(root, &id, UNSENT);
-                not_approved(root, &id, &[], NOT_YET);
+                let why = if op == "calendar insert" {
+                    NOT_YET
+                } else {
+                    "the ledger has its event"
+                };
+                not_approved(root, &id, &[], why);
                 // Also one that has an approval, such as that of its plan.
                 put_approval(root, &id);
                 stays(root, &id, UNSENT);
@@ -10336,7 +10362,13 @@ mod gws_recovery {
                 refused(root, PREVIEW, "calendar");
                 let hold = calendar_hold(root, &id, earlier == MARKERS[0]);
                 for options in [&[][..], &["--not-applied"], &["--new-item"]] {
-                    not_approved(root, &id, options, &format!("Cause: {hold}"));
+                    // Whether the event has an entry is in that ledger.
+                    let cause = format!("Cause: {hold}");
+                    let why = match op {
+                        "calendar patch" => "cannot inspect",
+                        _ => &cause,
+                    };
+                    not_approved(root, &id, options, why);
                 }
                 let intent = name_of(root, &id);
                 let intent = intent.split_once('=').unwrap().1;
@@ -10425,7 +10457,7 @@ mod gws_recovery {
             assert_eq!(texts.len(), 1, "{plan}");
             texts
         };
-        assert!(texts()[0].contains(NOT_YET), "{:?}", texts());
+        assert!(texts()[0].contains(STAY), "{:?}", texts());
         let mut ledger = get(root, LEDGER);
         ledger["events"]["evt-rival"] = ledger["events"]["evt-a"].clone();
         save(root, LEDGER, &ledger);
@@ -10437,11 +10469,11 @@ mod gws_recovery {
         save(root, RECEIPTS, &receipts);
         for why in texts() {
             assert!(!why.contains("take "), "{why}");
-            assert!(why.contains(NOT_YET), "{why}");
+            assert!(why.contains(STAY), "{why}");
         }
         let settle = [SETTLE_ONLY, &["--", &name]].concat();
         assert_eq!(shipped(root, &settle)["synced"], json!(["rival"]));
-        assert!(texts()[0].contains(NOT_YET), "{:?}", texts());
+        assert!(texts()[0].contains(STAY), "{:?}", texts());
     }
 
     // "A note with two events" in docs/live-run.md: only the entry of the other
@@ -10518,7 +10550,11 @@ mod gws_recovery {
                     said.starts_with(error.split_once(". ").unwrap().0),
                     "{said}"
                 );
-                assert!(said.contains(NOT_YET), "{op}: {said}");
+                let sends = match op {
+                    "calendarUpsert" => ONLY_UNBOUND,
+                    _ => NOT_YET,
+                };
+                assert!(said.contains(sends), "{op}: {said}");
                 assert!(!said.contains("send it again"), "{op}: {said}");
                 assert_eq!(said.matches("Nothing was applied").count(), 1, "{said}");
             }
@@ -10697,19 +10733,27 @@ mod gws_recovery {
             rows.iter().find(|row| row["id"] == *id).unwrap().clone()
         };
         // One reason in the whole view, the view of the record and every refusal.
-        let one_reason = |at: &str| {
+        // An event without an entry gets to the later checks of an approval.
+        let one_reason = |at: &str, unbound: bool| {
             let whole = shipped(root, VIEW);
             assert_eq!(row(&whole, &delete)["outcome"], "settle", "{at}: {whole}");
             let alone = shipped(root, &[VIEW, &["--", &name_of(root, &id)]].concat());
             assert_eq!(row(&whole, &id), row(&alone, &id), "{at}");
             let hold = row(&whole, &id)["reason"].as_str().unwrap().to_owned();
             for options in [&[][..], &["--not-applied"], &["--new-item"]] {
-                not_approved(root, &id, options, &format!("Cause: {hold}"));
+                if unbound {
+                    let new_item = options == ["--new-item"];
+                    let odd = "which cannot be a Google ID";
+                    let why = if new_item { "Only an upsert" } else { odd };
+                    not_approved(root, &id, options, why);
+                    continue;
+                }
+                not_approved(root, &id, options, &hold);
                 // Another intent would not help, so none is asked for.
                 let mut args = approve_args(root, &id, options);
                 args[3] = "0".repeat(64);
                 let args: Vec<_> = args.iter().map(String::as_str).collect();
-                shipped_refused(root, &args, &format!("Cause: {hold}"));
+                shipped_refused(root, &args, &hold);
             }
             shipped_refused(root, &["google", "retry", "--", &id], &hold);
             hold
@@ -10730,7 +10774,7 @@ mod gws_recovery {
             record["lastError"] = error;
             save(root, &record_path(&id), &record);
             let hold = calendar_hold(root, &id, false);
-            assert_eq!(one_reason(&at), hold, "{at}");
+            assert_eq!(one_reason(&at, false), hold, "{at}");
         }
         // Nor do these say more: the record names its calendar by a key, or its
         // event by what is no ID.
@@ -10779,7 +10823,7 @@ mod gws_recovery {
             record["lastError"] = error.clone();
             record[field] = json!(value);
             save(root, &record_path(&id), &record);
-            let hold = one_reason(&at);
+            let hold = one_reason(&at, op == "calendarUpsert" && value != "team");
             assert_eq!(hold, calendar_hold(root, &id, error != json!(GONE)), "{at}");
             let old = "0".repeat(64);
             let item = format!("--remote-id={ODD}");
@@ -11139,8 +11183,9 @@ mod gws_recovery {
         }
     }
 
-    // No state, approval, ledger entry or note lets a call for an event out before
-    // issue #59. Every command gives one reason, and the record can be ended.
+    // No state, ledger entry or note lets a call for an event out before issue
+    // #59, nor does an approval, but for an update without a ledger entry. Every
+    // command gives one reason, and the record can be ended.
     fn never_sent(op: &str) {
         type Break = (&'static str, fn(&Path));
         const BY_KEY: &str = "a calendar named by its key";
@@ -11198,7 +11243,11 @@ mod gws_recovery {
                 }
                 save(&root, &record_path(&id), &record);
                 damage(&root);
-                for approval in [false, true] {
+                let unbound = op == "calendar unbound" || what == "no ledger entry";
+                let sent = unbound && op != "calendar delete" && op != "calendar insert";
+                let sent = sent && status != "prepared";
+                let approvals: &[bool] = if sent { &[false] } else { &[false, true] };
+                for &approval in approvals {
                     if approval {
                         put_approval(&root, &id);
                     }
@@ -11239,10 +11288,16 @@ mod gws_recovery {
                     stays(&root, &id, &why);
                     let plan = shipped(&root, PREVIEW);
                     assert_eq!(plan["held"][&id], pointer(&id), "{at}: {plan}");
-                    for text in [&why, &plan["held"].to_string()] {
+                    let but_the_condition = why.replace(ONLY_UNBOUND, "");
+                    for text in [&but_the_condition, &plan["held"].to_string()] {
                         for step in ["google approve", "--simulate", "Sending one record"] {
                             assert!(!text.contains(step), "{at}: {text}");
                         }
+                    }
+                    if sent {
+                        let why = "Only an upsert of a saved task can become a new one";
+                        not_approved(&root, &id, &["--new-item"], why);
+                        continue;
                     }
                     for options in [&[][..], &["--not-applied"], &["--new-item"]] {
                         not_approved(&root, &id, options, &why);
@@ -11268,7 +11323,7 @@ mod gws_recovery {
 
     #[test]
     #[cfg_attr(not(debug_assertions), ignore = "needs the test switch")]
-    fn an_update_of_an_unbound_event_is_never_sent_and_can_be_ended() {
+    fn an_update_of_an_unbound_event_is_not_sent_unapproved_and_can_be_ended() {
         never_sent("calendar unbound");
     }
 
@@ -11276,6 +11331,345 @@ mod gws_recovery {
     #[cfg_attr(not(debug_assertions), ignore = "needs the test switch")]
     fn a_delete_of_an_event_is_never_sent_and_can_be_ended() {
         never_sent("calendar delete");
+    }
+
+    // Issue #59: the one calendar change that is sent. The ledger has its event
+    // only from the receipt of the call.
+    #[test]
+    fn an_approved_update_without_a_ledger_entry_is_sent_once() {
+        let stub = Stub::new();
+        let (template, id) = pending("calendar unbound", &stub);
+        for (status, attempts, error) in [
+            ("ready", 0, Value::Null),
+            ("retryNeeded", 1, Value::Null),
+            ("retryNeeded", 1, json!(MARKERS[2])),
+            ("authBlocked", 1, json!(GONE)),
+            ("authBlocked", 1, json!(MARKERS[0])),
+            ("authBlocked", 1, json!(UNRECOGNIZED)),
+            ("syncing", 1, Value::Null),
+        ] {
+            for by_key in [false, true] {
+                let at = format!("{status}, {error}, {by_key}");
+                let (_outer, root) = copy(template.path());
+                let root = root.as_path();
+                if by_key {
+                    // The saved ID is a key of another calendar by now.
+                    let config = fs::read_to_string(root.join("workspace.config.yaml")).unwrap();
+                    put(root, "workspace.config.yaml", &renamed(&config));
+                }
+                let mut record = get(root, &record_path(&id));
+                record["status"] = json!(status);
+                record["attempts"] = json!(attempts);
+                record["lastError"] = error.clone();
+                save(root, &record_path(&id), &record);
+                stays(root, &id, ONLY_UNBOUND);
+                if by_key {
+                    for options in [&[][..], &["--not-applied"]] {
+                        not_approved(root, &id, options, "names its calendar by the key");
+                    }
+                    continue;
+                }
+                let note = fs::read(root.join(ONE)).unwrap();
+                let ledger = fs::read(root.join(LEDGER)).unwrap();
+
+                let name = approved(root, &id, &[]);
+                assert_eq!(fs::read(root.join(LEDGER)).unwrap(), ledger, "{at}");
+                let view = shipped(root, &[VIEW, &["--", &name]].concat());
+                assert_eq!(view["records"][0]["outcome"], "send", "{at}: {view}");
+                sends_once(root, &id, &name);
+                let call = stub.calls().pop().unwrap();
+                let calendar = format!("\"calendarId\":\"{DEFAULT}\"");
+                assert!(call.contains(&calendar), "{at}: {call}");
+                assert!(call.contains(&json!(ODD).to_string()), "{at}: {call}");
+                let entry = &get(root, LEDGER)["events"][ODD];
+                assert_eq!(entry["calendarId"], DEFAULT, "{at}");
+                assert_eq!(entry["relPath"], ONE, "{at}");
+                assert_eq!(entry["payload"], record["calendar"], "{at}");
+                assert_eq!(get(root, RECEIPTS)["receipts"][&id]["result"], ODD, "{at}");
+                assert_eq!(fs::read(root.join(ONE)).unwrap(), note, "{at}");
+            }
+        }
+    }
+
+    // The call was made and nothing after it was written.
+    #[test]
+    fn a_receipt_of_an_update_without_a_ledger_entry_settles_it() {
+        let stub = Stub::new();
+        let (tmp, id) = pending("calendar unbound", &stub);
+        let root = tmp.path();
+        let mut record = get(root, &record_path(&id));
+        record["status"] = json!("syncing");
+        record["attempts"] = json!(1);
+        save(root, &record_path(&id), &record);
+        leave_receipt(root, &id, ODD);
+        let calls = call_count(root);
+        let named = name_of(root, &id);
+        let settle = [SETTLE_ONLY, &["--", &named]].concat();
+        assert_eq!(shipped(root, &settle)["synced"], json!([id]));
+        assert_eq!(call_count(root), calls);
+        assert_eq!(get(root, LEDGER)["events"][ODD]["relPath"], ONE);
+    }
+
+    // The same conditions before the approval and, with the ledger and the notes
+    // as they are then, before the call.
+    #[test]
+    fn an_update_without_a_ledger_entry_is_checked_again_before_its_call() {
+        const EARLIER: &str = "earlier@calendar.example.invalid";
+        let stub = Stub::new();
+        let (tmp, id) = pending("calendar unbound", &stub);
+        let template = tmp.path();
+        let before = get(template, &record_path(&id));
+        let name = approved(template, &id, &[]);
+        let queued = before["calendar"].clone();
+        let entry = |event: &str, calendar: &str| {
+            let entry = json!({"calendarId":calendar,"relPath":ONE,"payload":queued});
+            json!({"schema":1,"events":{(event):entry}}).to_string()
+        };
+        let note = fs::read_to_string(template.join(ONE)).unwrap();
+        let time = "'2026-07-21T10:00:00Z'";
+        assert!(note.contains(time), "{note}");
+        let with = |line: &str| note.replacen("---\n", &format!("---\n{line}\n"), 1);
+        let foreign: String = (note.split_inclusive('\n'))
+            .map(|line| match line.starts_with("calendarId:") {
+                true => "calendarId: other\n",
+                false => line,
+            })
+            .collect();
+        assert_ne!(foreign, note);
+        let bound = "the ledger has its event";
+        let table: [(&str, &str, Option<String>, &str); 13] = [
+            ("an entry", LEDGER, Some(entry(ODD, DEFAULT)), bound),
+            ("a foreign entry", LEDGER, Some(entry(ODD, EARLIER)), bound),
+            (
+                "another event",
+                LEDGER,
+                Some(entry("evt-rival", DEFAULT)),
+                "already has event \"evt-rival\"",
+            ),
+            (
+                "another event elsewhere",
+                LEDGER,
+                Some(entry("evt-rival", EARLIER)),
+                EARLIER,
+            ),
+            ("two notes", TWO, Some(note.clone()), "duplicate backref"),
+            ("no note", ONE, None, ""),
+            ("no link", ONE, Some(TIMED.into()), "no live backref"),
+            (
+                "the link of another event",
+                ONE,
+                Some(linked(TIMED, "evt-new")),
+                "no live backref",
+            ),
+            (
+                "all day",
+                ONE,
+                Some(note.replace(time, "'2026-07-21'")),
+                "all-day note",
+            ),
+            (
+                "cancelled",
+                ONE,
+                Some(with("status: cancelled")),
+                "is inactive",
+            ),
+            (
+                "another calendar",
+                ONE,
+                Some(foreign),
+                "targets another calendar",
+            ),
+            (
+                "an unreadable note",
+                TWO,
+                Some("---\ntitle: [\n---\n".into()),
+                TWO,
+            ),
+            (
+                "a moved note",
+                TWO,
+                Some(note.clone()),
+                "is linked by the note at",
+            ),
+        ];
+        for (what, file, text, why) in table {
+            for asked in [false, true] {
+                let (_outer, root) = copy(template);
+                let root = root.as_path();
+                if asked {
+                    save(root, &record_path(&id), &before);
+                }
+                match &text {
+                    Some(text) => put(root, file, text),
+                    None => fs::remove_file(root.join(file)).unwrap(),
+                }
+                if what == "a moved note" {
+                    fs::remove_file(root.join(ONE)).unwrap();
+                }
+                if asked {
+                    for options in [&[][..], &["--not-applied"]] {
+                        not_approved(root, &id, options, why);
+                    }
+                    continue;
+                }
+                let hold = if why == bound { ONLY_UNBOUND } else { why };
+                stays(root, &id, hold);
+                let view = shipped(root, &[VIEW, &["--", &name]].concat());
+                let reason = view["records"][0]["reason"].as_str().unwrap();
+                assert!(reason.contains("Ending a record"), "{what}: {reason}");
+                assert!(!reason.contains("link it on"), "{what}: {reason}");
+                ends(root, &id, true);
+            }
+        }
+        // Both calendars, so that the person sees which one is meant.
+        let (_outer, root) = copy(template);
+        save(&root, &record_path(&id), &before);
+        put(&root, LEDGER, &entry(ODD, EARLIER));
+        let why =
+            format!("on calendar \"{EARLIER}\", and the record is for calendar \"{DEFAULT}\"");
+        not_approved(&root, &id, &[], &why);
+        // An approval is for exactly this change, and for an hour.
+        for (field, value) in [
+            ("summary", json!("Another title")),
+            ("startIso", json!("2026-07-22T10:00:00Z")),
+        ] {
+            let (_outer, root) = copy(template);
+            let mut record = get(&root, &record_path(&id));
+            assert!(record["calendar"][field].is_string(), "{record}");
+            record["calendar"][field] = value;
+            save(&root, &record_path(&id), &record);
+            stays(&root, &id, ONLY_UNBOUND);
+        }
+        let (_outer, root) = copy(template);
+        let mut record = get(&root, &record_path(&id));
+        let old = chrono::Utc::now() - chrono::Duration::minutes(61);
+        record["sendApproval"]["approvedAt"] = json!(old.to_rfc3339());
+        save(&root, &record_path(&id), &record);
+        stays(&root, &id, ONLY_UNBOUND);
+        // The record of a web action belongs to the desktop.
+        let (_outer, root) = copy(template);
+        let mut record = get(&root, &record_path(&id));
+        record["webActionId"] = json!("web-1");
+        save(&root, &record_path(&id), &record);
+        put_approval(&root, &id);
+        stays(&root, &id, "");
+        not_approved(&root, &id, &[], "");
+        // Nothing of this changed the approval itself.
+        sends_once(template, &id, &name);
+    }
+
+    // Another program does not wait for atask. What it writes during the call
+    // stays, and the receipt settles once both can be written.
+    #[test]
+    fn what_another_program_writes_during_the_call_is_kept() {
+        for file in [LEDGER, ONE] {
+            let stub = Stub::new();
+            let (tmp, id) = pending("calendar unbound", &stub);
+            let root = tmp.path();
+            let name = approved(root, &id, &[]);
+            let payload = &get(root, &record_path(&id))["calendar"];
+            let newer = if file == LEDGER {
+                let entry = json!({"calendarId":DEFAULT,"relPath":TWO,"payload":payload});
+                json!({"schema":1,"events":{"evt-two":entry}}).to_string()
+            } else {
+                let note = fs::read_to_string(root.join(ONE)).unwrap();
+                format!("{note}written by another program\n")
+            };
+            for (name, text) in [
+                ("say", json!({"id":ODD}).to_string()),
+                ("note", newer.clone()),
+                ("path", root.join(file).to_str().unwrap().to_owned()),
+            ] {
+                fs::write(stub.dir.path().join(name), text).unwrap();
+            }
+            let ledger = fs::read_to_string(root.join(LEDGER)).unwrap();
+            stub.mode("meanwhile");
+            let calls = call_count(root);
+            let drain = [DRAIN, &["--", &name]].concat();
+            let report = shipped(root, &drain);
+            assert_eq!(call_count(root), calls + 1, "{file}: {report}");
+            assert_eq!(report["synced"], json!([]), "{file}: {report}");
+            assert_eq!(fs::read_to_string(root.join(file)).unwrap(), newer);
+            if file != LEDGER {
+                assert_eq!(fs::read_to_string(root.join(LEDGER)).unwrap(), ledger);
+            }
+            assert_eq!(get(root, RECEIPTS)["receipts"][&id]["result"], ODD);
+            let settle = [SETTLE_ONLY, &["--", &name]].concat();
+            assert_eq!(shipped(root, &settle)["synced"], json!([id]), "{file}");
+            assert_eq!(call_count(root), calls + 1, "{file}");
+            let events = &get(root, LEDGER)["events"];
+            assert_eq!(events[ODD]["relPath"], ONE, "{file}");
+            assert_eq!(events["evt-two"].is_object(), file == LEDGER);
+        }
+    }
+
+    // Neither a refusal nor an unknown outcome leaves an approval, an entry or a
+    // receipt. A confirmation needs the entry, so the ways on are a new approval
+    // after a new comparison, and giving the change up.
+    #[test]
+    fn a_call_without_a_result_leaves_an_update_to_the_person() {
+        for (mode, unknown) in [
+            ("bad", false),
+            ("rate", false),
+            ("gone", false),
+            ("server", true),
+            ("slow", true),
+            ("garbled", true),
+            ("other", true),
+        ] {
+            let stub = Stub::new();
+            let (tmp, id) = pending("calendar unbound", &stub);
+            let root = tmp.path();
+            let ledger = fs::read(root.join(LEDGER)).unwrap();
+            let name = approved(root, &id, &[]);
+            let calls = call_count(root);
+            stub.mode(mode);
+            let report = shipped(root, &[DRAIN, &["--", &name]].concat());
+            assert_eq!(report["synced"], json!([]), "{mode}: {report}");
+            assert_eq!(call_count(root), calls + 1, "{mode}");
+            assert_eq!(fs::read(root.join(LEDGER)).unwrap(), ledger, "{mode}");
+            let receipts = root.join(RECEIPTS).exists().then(|| get(root, RECEIPTS));
+            assert!(
+                receipts.is_none_or(|r| r["receipts"][&id].is_null()),
+                "{mode}"
+            );
+            let record = get(root, &record_path(&id));
+            assert!(record["sendApproval"].is_null(), "{mode}: {record}");
+            stub.mode("ok");
+            stays(root, &id, ONLY_UNBOUND);
+            let view = shipped(root, &[VIEW, &["--", &name]].concat());
+            let reason = view["records"][0]["reason"].as_str().unwrap();
+            assert_eq!(
+                reason.contains("may or may not"),
+                unknown,
+                "{mode}: {reason}"
+            );
+            confirm(root, &id, ODD).unwrap_err();
+            let (_outer, other) = copy(root);
+            ends(&other, &id, true);
+            let name = approved(root, &id, &[]);
+            sends_once(root, &id, &name);
+        }
+    }
+
+    // A receipt that settles first can take the other event out of the ledger.
+    #[test]
+    fn an_update_without_a_ledger_entry_waits_for_the_delete_of_the_other_event() {
+        let stub = Stub::new();
+        let (tmp, id) = pending("calendar unbound", &stub);
+        let root = tmp.path();
+        rival(root);
+        let mut delete = insert_record(true, "b", ONE);
+        delete["op"] = json!("calendarDelete");
+        delete["googleTaskId"] = json!("evt-rival");
+        save(root, &record_path("b"), &delete);
+        leave_receipt(root, "b", "evt-rival");
+        not_approved(root, &id, &[], "evt-rival");
+        let named = name_of(root, "b");
+        let settle = [SETTLE_ONLY, &["--", &named]].concat();
+        assert_eq!(shipped(root, &settle)["synced"], json!(["b"]));
+        let name = approved(root, &id, &[]);
+        sends_once(root, &id, &name);
     }
 
     // The same holds before a delete is queued: no hold of the plan asks for a
@@ -11312,7 +11706,7 @@ mod gws_recovery {
                     .1
                     .to_string()
             };
-            assert!(held().contains(NOT_YET), "{what}: {}", held());
+            assert!(held().contains(STAY), "{what}: {}", held());
             let mut ledger = get(root, LEDGER);
             ledger["events"]["evt-rival"] = ledger["events"]["evt-a"].clone();
             for calendar in [None, Some("earlier@example.com")] {
@@ -11320,7 +11714,7 @@ mod gws_recovery {
                     ledger["events"]["evt-rival"]["calendarId"] = json!(calendar);
                 }
                 save(root, LEDGER, &ledger);
-                assert!(held().contains(NOT_YET), "{what}: {}", held());
+                assert!(held().contains(STAY), "{what}: {}", held());
                 assert!(!held().contains("take "), "{what}: {}", held());
             }
         }
