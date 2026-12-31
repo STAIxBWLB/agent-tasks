@@ -10298,6 +10298,13 @@ mod gws_recovery {
                 for field in ["actions", "held"] {
                     assert_eq!(after[field], before[field], "{calendar} {title}");
                 }
+                // The guide stops at any other row of the kept event, or a hold.
+                let rows = after["actions"].as_array().unwrap().iter();
+                let kept = rows.filter(|row| row["eventId"] == "evt-a");
+                let kept: Vec<_> = kept.map(|row| &row["action"]).collect();
+                let changed = title == "title: Changed";
+                assert_eq!(kept, vec!["patch"; changed.into()], "{calendar} {title}");
+                assert_eq!(after["held"], json!({}), "{calendar} {title}");
                 assert_eq!(fs::read_to_string(root.join(NOTE_A)).unwrap(), note);
                 assert!(stub.calls().is_empty());
             }
