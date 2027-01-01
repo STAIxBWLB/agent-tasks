@@ -6704,11 +6704,13 @@ mod gws_recovery {
                     } else {
                         confirm(&root, &id, remote).unwrap_or_else(|e| panic!("{at}: {e}"));
                     }
-                    ok(&root, DRAIN);
+                    let report = ok(&root, DRAIN);
                     // A released change of an event is not sent either.
                     let sends = end == "release" && !op.starts_with("calendar");
-                    let settled = get(&root, &file)["status"] == "synced";
-                    assert_eq!(settled, end == "confirm" || sends, "{at}");
+                    let record = get(&root, &file);
+                    let settled = record["status"] == "synced";
+                    let synced = end == "confirm" || sends;
+                    assert_eq!(settled, synced, "{at}: {record}, {report}");
                     let calls = sent + usize::from(sends);
                     assert_eq!(stub.calls().len(), calls, "{at}");
                 }

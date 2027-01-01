@@ -3842,6 +3842,7 @@ fn no_call_starts_after_the_hour_however_late_the_hour_ends() {
     const NOTE: &str = "tasks/active/a.md";
     let linked = format!("{EVENT}calendarEventId: evt\n---\n");
     let planned = format!("{EVENT}---\n");
+    let cancelled = linked.replacen("---\n", "---\nstatus: cancelled\n", 1);
     let task = "---\ntitle: A\nstatus: active\ngoogleTaskId: evt\n---\n";
     let update = json!({"id":"a","op":"calendarUpsert","taskPath":NOTE,"googleTaskId":"evt",
         "calendarId":"team@example.com","status":"ready","attempts":0,
@@ -3868,6 +3869,7 @@ fn no_call_starts_after_the_hour_however_late_the_hour_ends() {
     // Another insert that waits for the first one, before or after it.
     for (note, record, other) in [
         (planned.as_str(), None, None),
+        (cancelled.as_str(), None, None),
         (linked.as_str(), Some(update), None),
         (task, Some(upsert.clone()), None),
         (task, Some(uncertain(upsert.clone())), None),
@@ -3891,6 +3893,12 @@ fn no_call_starts_after_the_hour_however_late_the_hour_ends() {
                     "calendars":{"team":{"id":"team@example.com"}}}}}});
             fs::write(root.join("workspace.config.yaml"), config.to_string()).unwrap();
             fs::write(root.join(NOTE), note).unwrap();
+            if note == cancelled {
+                let entry = json!({"calendarId":"team@example.com","relPath":NOTE,"payload":{}});
+                let ledger = json!({"schema":1,"events":{"evt":entry}});
+                let file = root.join(crate::calendar::LEDGER);
+                fs::write(file, ledger.to_string()).unwrap();
+            }
             let ws = Workspace::open_fixture(root).unwrap();
             if let Some(record) = &record {
                 let id = record["id"].as_str().unwrap();
