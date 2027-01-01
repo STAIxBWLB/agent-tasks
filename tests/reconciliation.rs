@@ -11661,7 +11661,15 @@ mod gws_recovery {
         let report = viewed_drain(root, &[&names[0], &names[1]]);
         assert_eq!(report["synced"], json!([gone]), "{report}");
         let why = report["held"][&other].as_str().unwrap();
-        assert!(why.contains("one event at most"), "{why}");
+        // Its first reason is no longer true, and nothing is left to repair.
+        assert!(why.contains("held when the drain began"), "{why}");
+        assert!(!why.contains("one event at most"), "{why}");
+        // The step that the reason names shows that the next drain sends it.
+        assert!(why.contains("google drain --dry-run"), "{why}");
+        let view = shipped(root, VIEW);
+        let mut rows = view["records"].as_array().unwrap().iter();
+        let row = rows.find(|r| r["id"] == other).unwrap();
+        assert_eq!(row["outcome"], "send", "{view}");
         assert_eq!(stub.calls().len(), calls);
         sends_once(root, &other, &name_of(root, &other));
         assert_eq!(get(root, LEDGER)["events"], json!({}));
