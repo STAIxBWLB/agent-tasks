@@ -28,9 +28,8 @@ against the original record, including its path, before considering a move.
     and cannot be superseded. Unrecognized errors cannot authorize a send.
     With `provider: gws` a calendar change is sent only with an approval:
     `google approve` gives it to an update of an event without a ledger entry,
-    a reviewed plan to the other inserts and updates it queues, and nothing to
-    a delete (issue #59). `google confirm` takes any change that was applied
-    but an update without a ledger entry.
+    a reviewed plan to the other changes it queues. `google confirm` takes any
+    change that was applied but an update without a ledger entry.
 - `Receipt` is absent (-), verified (yes), or present with a mismatched intent or result (bad).
   A verified insert may have the original empty-ID intent if the result matches
   the saved ID. A web action ID, an event in the fixture map and a matching title
@@ -422,8 +421,7 @@ retries, releases or sends a record, follow "Sending one record" in
 [live-run.md](live-run.md) instead: clear no field and run no `google retry`.
 An update of an event that the ledger does not have can be sent that way too. Any
 other calendar record is sent only while the plan that queued it approves it
-("Publishing a plan" there), and a delete never (issue #59). Otherwise it stays
-held, is settled from its receipt, is confirmed if its change was applied, or is
+("Publishing a plan" there). Otherwise it stays held, is settled from its receipt, is confirmed if its change was applied, or is
 ended.
 Any other `google drain` takes `--settle-only`, the name of the record and its
 own approval. See "Rules for every live drain" there.

@@ -46,8 +46,9 @@ enum Command {
     ///
     /// With the default offline fixture this never connects to Google. With
     /// `provider: gws` in workspace.config.yaml, drain sends only what has a
-    /// current approval: a task change, or an update of an event that the
-    /// ledger does not have. --settle-only sends nothing.
+    /// current approval: a task change, an update of an event that the ledger
+    /// does not have, or a change that a reviewed calendar plan queued.
+    /// --settle-only sends nothing.
     #[command(verbatim_doc_comment)]
     Google {
         #[command(subcommand)]
@@ -101,9 +102,9 @@ enum CalendarCommand {
     /// Preview (--dry-run) or enqueue (--simulate) calendar operations.
     ///
     /// With provider: gws, --simulate needs --plan with the fingerprint of a
-    /// preview that a person reviewed. That approves each queued insert and update
-    /// for one call within one hour. Deletes stay held (issue #59). Steps:
-    /// "Publishing a plan" in docs/live-run.md.
+    /// preview that a person reviewed. That approves each queued insert, update
+    /// and delete for one call within one hour. Steps: "Publishing a plan" in
+    /// docs/live-run.md.
     // The usage that clap makes repeats the options that were given, also those
     // that do not go together.
     #[command(verbatim_doc_comment, override_usage = "atask calendar sync [OPTIONS]")]
