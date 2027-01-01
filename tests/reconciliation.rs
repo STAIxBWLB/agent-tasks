@@ -12859,6 +12859,28 @@ mod gws_recovery {
         }
     }
 
+    // A receipt makes new work wait only while its own insert is unfinished.
+    #[test]
+    fn a_new_note_waits_only_for_the_receipt_of_an_unfinished_insert() {
+        for (op, action) in [
+            ("calendar insert", "pending"),
+            ("calendar unbound", "pending"),
+            ("calendar update", "insert"),
+            ("calendar delete", "insert"),
+        ] {
+            let stub = Stub::new();
+            let (tmp, id) = callable(op, &stub);
+            let root = tmp.path();
+            put(root, TWO, TIMED);
+            leave_receipt(root, &id, SENT);
+            let plan = ok(root, PREVIEW);
+            let mut rows = plan["actions"].as_array().unwrap().iter();
+            let row = rows.find(|a| a["relPath"] == TWO).unwrap();
+            assert_eq!(row["action"], action, "{op}: {plan}");
+            assert!(stub.calls().is_empty(), "{op}");
+        }
+    }
+
     // A later insert repeats why the receipt before it does not settle, also
     // where only the later one is named and the view has no row for the first.
     #[test]
