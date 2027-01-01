@@ -462,7 +462,12 @@ impl Record {
 
     // A saved ID without a binding remains unfinished in every unsynced
     // state. Only an empty-ID insert needs evidence of an attempted call.
-    pub fn unfinished_insert(&self, ws: &Workspace, sim: &Simulation, ledger: &Ledger) -> bool {
+    pub(crate) fn unfinished_insert(
+        &self,
+        ws: &Workspace,
+        sim: &Simulation,
+        ledger: &Ledger,
+    ) -> bool {
         let r = &self.data;
         if r["status"] == "synced" {
             return false;
