@@ -162,27 +162,56 @@ impl Ledger {
         dest: &str,
         event: Option<&str>,
     ) -> Result<()> {
-        let mut others = self.events_of(ws, sim, note);
-        others.retain(|(id, _)| Some(*id) != event);
-        if !others.iter().any(|(_, on)| sim.live() || *on == dest) {
+        self.check_only_event_at(ws, sim, &[note], dest, event)
+    }
+
+    /// [`Self::check_only_event`] for a note that moved, with the paths it had.
+    /// One reason names the events of them all. The fixture looks at the first
+    /// path only.
+    fn check_only_event_at(
+        &self,
+        ws: &Workspace,
+        sim: &Simulation,
+        notes: &[&str],
+        dest: &str,
+        event: Option<&str>,
+    ) -> Result<()> {
+        let mut paths = vec![notes[0]];
+        if sim.live() {
             let from = event.and_then(|id| self.0["events"][id]["relPath"].as_str());
-            return match from {
-                Some(from) if sim.live() && from != note => {
-                    self.check_only_event(ws, sim, from, dest, event)
+            for path in notes.iter().copied().chain(from) {
+                if !paths.contains(&path) {
+                    paths.push(path);
                 }
-                _ => Ok(()),
-            };
+            }
         }
-        let others: Vec<_> = (others.iter())
-            .map(|(id, on)| format!("event {id:?} on calendar {on:?}"))
-            .collect();
+        // Two spellings of a path can have the same events. Each is named once.
+        let mut seen: Vec<_> = event.into_iter().collect();
+        let mut found = vec![];
+        for note in &paths {
+            let mut others = self.events_of(ws, sim, note);
+            others.retain(|(id, _)| !seen.contains(id));
+            if others.iter().any(|(_, on)| sim.live() || *on == dest) {
+                seen.extend(others.iter().map(|(id, _)| id));
+                let others: Vec<_> = (others.iter())
+                    .map(|(id, on)| format!("event {id:?} on calendar {on:?}"))
+                    .collect();
+                found.push(format!(
+                    "calendar note {note:?} already has {}",
+                    others.join(" and ")
+                ));
+            }
+        }
+        if found.is_empty() {
+            return Ok(());
+        }
         let own = event.map_or(String::new(), |id| {
             format!(" This change is for event {id:?}.")
         });
         bail!(naming!(
-            [note],
-            "calendar note {note:?} already has {} in the ledger, and a note has one event at most.{own} Leave the link of the note and the ledger as they are and keep any record of this note held, until the person has decided which event belongs to the note",
-            others.join(" and ")
+            paths,
+            "{} in the ledger, and a note has one event at most.{own} Leave the link of the note and the ledger as they are and keep any record of this note held, until the person has decided which event belongs to the note",
+            found.join(", and ")
         ));
     }
 
@@ -528,11 +557,12 @@ impl Ledger {
             // A receipt gives no note a second event. One whose event the ledger
             // has for the note already adds none, whatever else is there. A path
             // that is gone is not the note, however alike it is spelled: the note
-            // moved from there, and the check looks at both paths.
+            // moved from there, and the check looks at both paths. The record
+            // tells that path also if the ledger has no entry for the event.
             let there = (entry["relPath"].as_str())
                 .is_some_and(|path| ws.identity(path) == ws.identity(&target));
             if !there {
-                self.check_only_event(ws, sim, &target, dest, Some(id))?;
+                self.check_only_event_at(ws, sim, &[&target, path], dest, Some(id))?;
             }
             if target != path {
                 return Ok(vec![target]);

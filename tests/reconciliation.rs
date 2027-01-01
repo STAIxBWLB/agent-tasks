@@ -12769,6 +12769,124 @@ mod gws_recovery {
         assert_eq!(get(root, LEDGER)["events"][SENT]["relPath"], TWO);
     }
 
+    // The note of a receipt moved. The events of both its paths count, also if
+    // the ledger has no entry that tells where the event was, and one reason
+    // names them all.
+    #[test]
+    fn a_receipt_of_a_moved_note_is_held_by_the_events_of_both_paths() {
+        const FILE: &str = ".maru/task-execution/t1.json";
+        let elsewhere = "earlier@calendar.example.invalid";
+        for (op, bound) in [
+            ("calendar unbound", false),
+            ("calendar insert", false),
+            ("calendar unbound", true),
+        ] {
+            for others in [&[ONE][..], &[TWO], &[ONE, TWO]] {
+                let case = format!("{op}, {bound}, {others:?}");
+                let stub = Stub::new();
+                let (tmp, id) = callable(op, &stub);
+                let root = tmp.path();
+                let name = name_of(root, &id);
+                leave_receipt(root, &id, SENT);
+                let payload = get(root, &record_path(&id))["calendar"].clone();
+                let entry = |on: &str, path: &str| json!({"calendarId":on,"relPath":path,"payload":payload});
+                let mut ledger = json!({"schema":1,"events":{}});
+                if bound {
+                    ledger["events"][SENT] = entry(DEFAULT, ONE);
+                }
+                let alone = ledger.clone();
+                let rival = |path: &str| match path {
+                    ONE => ("evt-one", elsewhere),
+                    _ => ("evt-two", DEFAULT),
+                };
+                for path in others {
+                    let (event, on) = rival(path);
+                    ledger["events"][event] = entry(on, path);
+                }
+                save(root, LEDGER, &ledger);
+                let mut note = fs::read_to_string(root.join(ONE)).unwrap();
+                if op == "calendar insert" {
+                    note = linked(&note, SENT);
+                }
+                put(root, TWO, &note.replacen("---\n", "---\ntaskId: t1\n", 1));
+                fs::remove_file(root.join(ONE)).unwrap();
+
+                let report = viewed(root, SETTLE_ONLY, &[&name]);
+                let why = report["held"][&id].as_str().unwrap_or_default();
+                assert!(why.contains("one event at most"), "{case}: {report}");
+                for path in [ONE, TWO] {
+                    let (event, on) = rival(path);
+                    let named =
+                        format!("note {path:?} already has event {event:?} on calendar {on:?}");
+                    let times = usize::from(others.contains(&path));
+                    assert_eq!(why.matches(&named).count(), times, "{case}: {why}");
+                    assert_eq!(why.matches(event).count(), times, "{case}: {why}");
+                }
+                assert_eq!(ok(root, PREVIEW)["held"][&id], why, "{case}");
+                // The note is at its new path only, and so is a claim on it.
+                let claim = json!({"taskId":"t1","taskPath":TWO,"lifecycle":"active"});
+                save(root, FILE, &claim);
+                held(root, &id, "execution claim");
+                fs::remove_file(root.join(FILE)).unwrap();
+                assert_eq!(get(root, LEDGER), ledger, "{case}");
+
+                // Back at its earlier path only the receipt of an event that the
+                // ledger has there settles beside another one.
+                if others.contains(&ONE) {
+                    let (_outer, root) = copy(root);
+                    let root = root.as_path();
+                    fs::rename(root.join(TWO), root.join(ONE)).unwrap();
+                    let report = viewed(root, SETTLE_ONLY, &[&name]);
+                    if bound {
+                        assert_eq!(report["synced"], json!([id]), "{case}: {report}");
+                    } else {
+                        let why = report["held"][&id].as_str().unwrap_or_default();
+                        assert!(why.contains("\"evt-one\""), "{case}: {report}");
+                    }
+                }
+                save(root, LEDGER, &alone);
+                let report = viewed(root, SETTLE_ONLY, &[&name]);
+                assert_eq!(report["synced"], json!([id]), "{case}: {report}");
+                assert_eq!(get(root, LEDGER)["events"][SENT]["relPath"], TWO);
+                assert!(stub.calls().is_empty(), "{case}");
+            }
+        }
+    }
+
+    // Only the ID that the person gives tells where the note of an insert is now.
+    // The event is at the path it left, and the claim is on the note.
+    #[test]
+    fn a_refused_confirmation_finds_the_claim_on_a_moved_note() {
+        let stub = Stub::new();
+        let (tmp, id) = pending("calendar insert", &stub);
+        let root = tmp.path();
+        let mut record = get(root, &record_path(&id));
+        record["status"] = json!("authBlocked");
+        record["attempts"] = json!(1);
+        record["lastError"] = json!(MARKERS[0]);
+        save(root, &record_path(&id), &record);
+        let note = linked(TIMED, "evt-1").replacen("---\n", "---\ntaskId: t1\n", 1);
+        put(root, TWO, &note);
+        fs::remove_file(root.join(ONE)).unwrap();
+        let mut entry = parse(TRACKED)["ledger"]["events"]["evt-a"].clone();
+        entry["relPath"] = json!(ONE);
+        save(root, LEDGER, &json!({"schema":1,"events":{"evt-2":entry}}));
+        let refused = |why: &str| {
+            let before = snapshot(root);
+            let error = confirm(root, &id, "evt-1").unwrap_err();
+            assert!(error.contains(why), "{error}");
+            assert_eq!(snapshot(root), before);
+            error
+        };
+        let why = refused("one event at most");
+        assert!(why.contains(&format!("note {ONE:?} already has event \"evt-2\"")));
+        let claim = json!({"taskId":"t1","taskPath":TWO,"lifecycle":"active"});
+        save(root, ".maru/task-execution/t1.json", &claim);
+        let why = refused("execution claim");
+        assert!(!why.contains("one event at most"), "{why}");
+        assert!(stub.calls().is_empty());
+    }
+
     // The live plan queues no insert for a note whose event is on any calendar.
     #[test]
     fn a_live_plan_holds_an_insert_whose_note_has_an_event_elsewhere() {
@@ -15803,6 +15921,8 @@ fn gws_holds_the_receipt_of_a_renamed_note_beside_another_event() {
             for part in ["one event at most", "\"evt-b\"", DEFAULT] {
                 assert!(why.contains(part), "{other:?}, {part}: {report}");
             }
+            // Both paths of the note can find the same event.
+            assert_eq!(why.matches("\"evt-b\"").count(), 1, "{other:?}: {why}");
             assert_eq!(ok(root, PREVIEW)["held"][&id], why, "{other:?}");
             // A claim on the note is found under the name that it has now.
             let file = root.join(".maru/task-execution/t1.json");
