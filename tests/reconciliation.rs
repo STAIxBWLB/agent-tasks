@@ -90,9 +90,12 @@ const SHOW_NEXT: &str = "Then run google drain --dry-run again, which shows the 
 // Said with every hold of a calendar change without a receipt.
 #[cfg(unix)]
 const UNSENT: &str = "this kind of calendar change";
-// Said of every calendar change that no approval lets through either.
+// Said of a calendar change that was only prepared.
 #[cfg(unix)]
-const NOT_YET: &str = "no approval or option lifts that (issue #59)";
+const ONLY_PREPARED: &str = "atask does not send this kind of calendar change, one that was only prepared, with provider: gws, and no approval or option lifts that";
+// Said of a delete, which only the publication of its plan approves.
+#[cfg(unix)]
+const PLANNED_DELETE: &str = "atask sends this kind of calendar change, the delete of an event, only as part of a reviewed plan, once and in the hour after its publication, as \"Publishing a plan\" in docs/live-run.md says. google approve does not take it";
 // Said of an insert, which only the publication of its plan approves.
 #[cfg(unix)]
 const PLANNED: &str = "atask sends this kind of calendar change, a new event, only as part of a reviewed plan, once and in the hour after its publication, as \"Publishing a plan\" in docs/live-run.md says. google approve does not take it";
@@ -109,13 +112,11 @@ fn calendar_hold(root: &Path, id: &str, unknown: bool) -> String {
         && record["status"] != "prepared"
         && (record["lastError"].as_str())
             .is_some_and(|e| e.starts_with("provider_rejected_not_found: Google"));
-    let sends = if record["op"] == "calendarUpsert" && record["status"] != "prepared" {
-        let insert = record["googleTaskId"].as_str().unwrap().is_empty();
-        if insert { PLANNED } else { SAVED_EVENT }.to_owned()
-    } else {
-        format!(
-            "atask does not send this kind of calendar change with provider: gws yet, and {NOT_YET}"
-        )
+    let sends = match (record["op"].as_str(), record["googleTaskId"].as_str()) {
+        _ if record["status"] == "prepared" => ONLY_PREPARED,
+        (Some("calendarDelete"), _) => PLANNED_DELETE,
+        (_, Some("")) => PLANNED,
+        _ => SAVED_EVENT,
     };
     let give_up = "To give this change up instead, follow \"Ending a record\" in docs/live-run.md";
     let (call, check, item) = match (unknown, gone) {
@@ -1253,7 +1254,7 @@ fn pending_for(root: &Path, note: &str) -> Value {
 }
 
 /// Queues the delete that an earlier version or the desktop app left for a
-/// tracked event. With `provider: gws` no plan of atask queues one (issue #59).
+/// tracked event, so without the approval of a plan.
 #[cfg(unix)]
 fn leave_delete(root: &Path, event: &str) -> String {
     let entry = &get(root, LEDGER)["events"][event];
@@ -8644,7 +8645,7 @@ mod gws_recovery {
                     collide(tmp.path());
                 }
                 let report = shipped(tmp.path(), PREVIEW);
-                let why = held_reason(&report, "calendarDelete:evt-a").unwrap();
+                let why = held_reason(&report, "calendarDelete:evt-a").unwrap_or_default();
                 let says = why.contains(&format!("names calendar {calendar:?}"));
                 assert_eq!(says, foreign, "{calendar:?}, {collided}: {why}");
             }
@@ -9466,7 +9467,7 @@ mod gws_recovery {
         assert_eq!(snapshot(root), before);
     }
     const RECOVER: &str = "\"Recovering an uncertain live call\" in docs/live-run.md";
-    // "calendar delete" is not sent before issue #59.
+    // `google approve` takes no delete of an event.
     const KINDS: [&str; 5] = [
         "task insert",
         "task patch",
@@ -10670,7 +10671,7 @@ mod gws_recovery {
     const WEB_ERROR: &str =
         "an error is recorded for this web action. Its text is in the record file";
 
-    // No approval lets a delete of an event be sent, whatever stopped its call.
+    // No command approves an event change that a plan queued, whatever stopped it.
     #[test]
     fn the_status_of_an_event_change_offers_no_other_call() {
         let stub = Stub::new();
@@ -10699,7 +10700,7 @@ mod gws_recovery {
                 );
                 let sends = match op {
                     "calendarUpsert" => SAVED_EVENT,
-                    _ => NOT_YET,
+                    _ => PLANNED_DELETE,
                 };
                 assert!(said.contains(sends), "{op}: {said}");
                 assert!(!said.contains("send it again"), "{op}: {said}");
@@ -11220,7 +11221,7 @@ mod gws_recovery {
     #[test]
     fn a_delete_with_two_events_for_the_note_keeps_its_link() {
         let stub = Stub::new();
-        let (template, id) = pending("calendar delete", &stub);
+        let (template, id) = callable("calendar delete", &stub);
         for (what, status, time) in [
             ("cancelled", "status: cancelled\n", "T10:00:00Z"),
             ("timed", "", "T10:00:00Z"),
@@ -11240,7 +11241,7 @@ mod gws_recovery {
                     ledger["events"]["evt-rival"]["calendarId"] = json!(calendar);
                     save(&root, LEDGER, &ledger);
                 }
-                stays(&root, &id, NOT_YET);
+                stays(&root, &id, PLANNED_DELETE);
                 let plan = shipped(&root, PREVIEW);
                 let texts = plan["held"].as_object().unwrap().values();
                 for why in texts.clone().map(|why| why.as_str().unwrap()) {
@@ -11253,7 +11254,13 @@ mod gws_recovery {
                     }
                 }
                 assert_eq!(plan["held"][&id], pointer(&id));
-                not_approved(&root, &id, &[], NOT_YET);
+                not_approved(&root, &id, &[], PLANNED_DELETE);
+                // The approval of a plan does not let it out either.
+                put_plan_approval(&root, &id);
+                stays(&root, &id, "one event at most");
+                let mut record = get(&root, &record_path(&id));
+                record.as_object_mut().unwrap().remove("sendApproval");
+                save(&root, &record_path(&id), &record);
             }
         }
     }
@@ -11345,8 +11352,8 @@ mod gws_recovery {
     }
 
     // No state, ledger entry or note lets a call for an event out without the
-    // approval of its kind, and no approval lets a delete out (issue #59). Every
-    // command gives one reason, and the record can be ended.
+    // approval of its kind. Every command gives one reason, and the record can be
+    // ended.
     fn never_sent(op: &str) {
         type Break = (&'static str, fn(&Path));
         const BY_KEY: &str = "a calendar named by its key";
@@ -11449,7 +11456,9 @@ mod gws_recovery {
                     stays(&root, &id, &why);
                     let plan = shipped(&root, PREVIEW);
                     assert_eq!(plan["held"][&id], pointer(&id), "{at}: {plan}");
-                    let but_the_condition = why.replace(SAVED_EVENT, "").replace(PLANNED, "");
+                    let but_the_condition = [SAVED_EVENT, PLANNED, PLANNED_DELETE]
+                        .iter()
+                        .fold(why.clone(), |text, sends| text.replace(sends, ""));
                     for text in [&but_the_condition, &plan["held"].to_string()] {
                         for step in ["google approve", "--simulate", "Sending one record"] {
                             assert!(!text.contains(step), "{at}: {text}");
@@ -11490,13 +11499,17 @@ mod gws_recovery {
 
     #[test]
     #[cfg_attr(not(debug_assertions), ignore = "needs the test switch")]
-    fn a_delete_of_an_event_is_never_sent_and_can_be_ended() {
+    fn a_delete_of_an_event_is_not_sent_without_its_plan_and_can_be_ended() {
         never_sent("calendar delete");
     }
 
     #[test]
-    fn a_planned_insert_or_update_is_sent_once() {
-        for op in ["calendar insert", "calendar patch"] {
+    fn a_planned_change_of_an_event_is_sent_once() {
+        for (op, left) in [
+            ("calendar insert", 1),
+            ("calendar patch", 1),
+            ("calendar delete", 0),
+        ] {
             let stub = Stub::new();
             let (tmp, id) = callable(op, &stub);
             let root = tmp.path();
@@ -11508,8 +11521,211 @@ mod gws_recovery {
             not_approved(root, &id, &[], "the plan that queued it still approves it");
             sends_once(root, &id, &name);
             let events = get(root, LEDGER)["events"].clone();
-            assert_eq!(events.as_object().unwrap().len(), 1, "{op}: {events}");
+            assert_eq!(events.as_object().unwrap().len(), left, "{op}: {events}");
+            if op == "calendar delete" {
+                let calls = stub.calls();
+                let params = json!({"calendarId":DEFAULT,"eventId":SENT});
+                assert_eq!(calls.len(), 1, "{calls:?}");
+                assert!(calls[0].contains(" delete "), "{calls:?}");
+                let (_, sent) = calls[0].split_once("--params ").unwrap();
+                let mut sent = serde_json::Deserializer::from_str(sent).into_iter();
+                let sent: Value = sent.next().unwrap().unwrap();
+                assert_eq!(sent, params);
+                // The note keeps its link, and nothing plans the event again.
+                let plan = shipped(root, PREVIEW);
+                assert_eq!(plan["counts"]["deletes"], 0, "{plan}");
+                assert_eq!(plan["counts"]["inserts"], 0, "{plan}");
+            }
         }
+    }
+
+    // A plan queued the delete, and after that the notes and the ledger became what
+    // holds one. The approval of the plan does not let it out.
+    #[test]
+    fn the_last_look_holds_a_planned_delete_as_the_plan_does() {
+        for (what, notes, events, why) in deletes() {
+            let id = events.as_object().unwrap().keys().next().unwrap();
+            if what == "no Google ID" {
+                continue; // no plan queues it
+            }
+            let stub = Stub::new();
+            // The note is gone at first, whatever its path is.
+            let clean = json!({"schema":1,"events":{(id):events[id]}});
+            let filler = json!({"tasks/active/filler.md":"---\ntitle: Filler\n---\n"});
+            let tmp = live(&json!({"notes":filler,"ledger":clean}), &stub);
+            let root = tmp.path();
+            let folder = root.join("tasks/backlog");
+            fs::create_dir_all(&folder).unwrap();
+            let plan = shipped(root, PREVIEW);
+            assert_eq!(plan["counts"]["deletes"], 1, "{what}: {plan}");
+            shipped(root, &publish_reviewed(&plan));
+            let status = shipped(root, STATUS);
+            let record = status[0]["id"].as_str().unwrap().to_owned();
+            fs::remove_dir_all(&folder).unwrap();
+            if what.starts_with("ignored") {
+                put(root, ".maruignore", TWO);
+            }
+            for (path, note) in notes.as_object().unwrap() {
+                put(root, path, note.as_str().unwrap());
+            }
+            save(root, LEDGER, &json!({"schema":1,"events":events}));
+            if why.is_empty() {
+                // A claim on the note still holds it.
+                if let Some((path, note)) = (notes.as_object().unwrap().iter())
+                    .find(|(_, note)| note.as_str().unwrap().contains(id.as_str()))
+                {
+                    let note = note.as_str().unwrap();
+                    put(root, path, &note.replacen("---\n", "---\ntaskId: t1\n", 1));
+                    let claim = json!({"taskId":"t1","taskPath":path,"lifecycle":"active"});
+                    save(root, ".maru/task-execution/t1.json", &claim);
+                    stays(root, &record, "execution claim");
+                    fs::remove_file(root.join(".maru/task-execution/t1.json")).unwrap();
+                }
+                sends_once(root, &record, &name_of(root, &record));
+                assert!(get(root, LEDGER)["events"][id].is_null(), "{what}");
+                continue;
+            }
+            stays(root, &record, why);
+            assert_eq!(get(root, LEDGER)["events"], events, "{what}");
+            assert!(stub.calls().is_empty(), "{what}");
+            ends(root, &record, true);
+        }
+    }
+
+    // A cancelled note whose event a published plan deletes, the ID of the record
+    // and its name for the drain.
+    fn planned_delete(stub: &Stub) -> (TempDir, String, String) {
+        let ledger = parse(TRACKED)["ledger"]["events"]["evt-a"].clone();
+        let mut ledger = json!({"schema":1,"events":{(SENT):ledger}});
+        ledger["events"][SENT]["relPath"] = json!(ONE);
+        let note = TIMED.replacen("---\n", "---\nstatus: cancelled\n", 1);
+        let case = json!({"notes":{(ONE):linked(&note, SENT)},"ledger":ledger});
+        let tmp = live(&case, stub);
+        let (id, name) = publish_delete(tmp.path());
+        (tmp, id, name)
+    }
+    fn publish_delete(root: &Path) -> (String, String) {
+        let plan = shipped(root, PREVIEW);
+        assert_eq!(plan["counts"]["deletes"], 1, "{plan}");
+        assert_eq!(plan["held"], json!({}));
+        shipped(root, &publish_reviewed(&plan));
+        let id = shipped(root, STATUS)[0]["id"].as_str().unwrap().to_owned();
+        let name = name_of(root, &id);
+        (id, name)
+    }
+
+    // One call is all that a plan approves, whatever it did. Until the record is
+    // settled or ended nothing is published, and its entry stays.
+    #[test]
+    fn a_planned_delete_that_fails_is_not_sent_again() {
+        // (the answer, whether the event may be gone, so that it can be confirmed)
+        for (mode, gone) in [
+            ("gone", true),
+            ("server", true),
+            ("rate", false),
+            ("denied", false),
+        ] {
+            let stub = Stub::new();
+            let (tmp, id, name) = planned_delete(&stub);
+            let root = tmp.path();
+            let events = get(root, LEDGER)["events"].clone();
+            stub.mode(mode);
+            let report = shipped(root, &[DRAIN, &["--", &name]].concat());
+            assert_eq!(report["synced"], json!([]), "{mode}: {report}");
+            stub.mode("ok");
+            assert_eq!(stub.calls().len(), 1, "{mode}");
+            assert!(get(root, &record_path(&id))["sendApproval"].is_null());
+            assert_eq!(get(root, LEDGER)["events"], events, "{mode}");
+            stays(root, &id, PLANNED_DELETE);
+            not_approved(root, &id, &[], PLANNED_DELETE);
+            let plan = shipped(root, PREVIEW);
+            assert_eq!(plan["counts"]["deletes"], 0, "{mode}: {plan}");
+            shipped_refused(root, &publish_reviewed(&plan), WAITS);
+            shipped_refused(root, &["google", "retry", "--", &id], PLANNED_DELETE);
+            {
+                let (_outer, root) = copy(root);
+                assert_eq!(settles(&root, &id, SENT).is_ok(), gone, "{mode}");
+                if gone {
+                    confirm(&root, &id, SENT).unwrap();
+                    let report = viewed(&root, SETTLE_ONLY, &[&name_of(&root, &id)]);
+                    assert_eq!(report["synced"], json!([id]), "{report}");
+                    assert_eq!(get(&root, LEDGER)["events"], json!({}), "{mode}");
+                    let plan = shipped(&root, PREVIEW);
+                    for key in ["inserts", "deletes", "adopted"] {
+                        assert_eq!(plan["counts"][key], 0, "{mode}: {plan}");
+                    }
+                }
+            }
+            // The note asks for an event again. Its link names the one that is gone.
+            if gone {
+                let (_outer, root) = copy(root);
+                put(&root, ONE, &linked(TIMED, SENT));
+                let said = confirm(&root, &id, SENT).unwrap_err();
+                assert!(said.contains("has a live note at"), "{mode}: {said}");
+                assert!(said.contains("remove that link first"), "{mode}: {said}");
+                put(&root, ONE, TIMED);
+                confirm(&root, &id, SENT).unwrap();
+                let report = viewed(&root, SETTLE_ONLY, &[&name_of(&root, &id)]);
+                assert_eq!(report["synced"], json!([id]), "{report}");
+                let plan = shipped(&root, PREVIEW);
+                assert_eq!(plan["counts"]["inserts"], 1, "{mode}: {plan}");
+                assert_eq!(plan["held"], json!({}), "{mode}");
+            }
+            // Given up, it is planned again, and its next plan sends it.
+            ends(root, &id, true);
+            assert_eq!(get(root, LEDGER)["events"], events, "{mode}");
+            let (id, name) = publish_delete(root);
+            sends_once(root, &id, &name);
+            assert_eq!(get(root, LEDGER)["events"], json!({}), "{mode}");
+        }
+    }
+
+    // Nothing was sent, whatever is the reason. The record can be ended, and the
+    // next plan has the delete again.
+    #[test]
+    fn a_planned_delete_that_was_never_called_is_planned_again() {
+        for what in ["expired", "unrecognized"] {
+            let stub = Stub::new();
+            let (tmp, id, _) = planned_delete(&stub);
+            let root = tmp.path();
+            let mut record = get(root, &record_path(&id));
+            if what == "expired" {
+                let then = chrono::Utc::now() - chrono::Duration::minutes(61);
+                record["sendApproval"]["approvedAt"] = json!(then.to_rfc3339());
+            } else {
+                record["lastError"] = json!(UNRECOGNIZED);
+            }
+            save(root, &record_path(&id), &record);
+            stays(root, &id, PLANNED_DELETE);
+            ends(root, &id, true);
+            let (id, name) = publish_delete(root);
+            sends_once(root, &id, &name);
+            assert_eq!(stub.calls().len(), 1, "{what}");
+        }
+    }
+
+    // No plan queues such a delete, so an older record has no way but its end.
+    #[test]
+    fn a_delete_without_a_ledger_entry_can_only_be_ended() {
+        let stub = Stub::new();
+        let (tmp, id, _) = planned_delete(&stub);
+        let root = tmp.path();
+        save(root, LEDGER, &json!({"schema":1,"events":{}}));
+        stays(root, &id, "the ledger has no entry for event");
+        stays(root, &id, "\"Ending a record\" in docs/live-run.md");
+        ends(root, &id, true);
+        assert!(stub.calls().is_empty());
+        // The same for one that names its calendar by the key.
+        let (tmp, id, _) = planned_delete(&stub);
+        let root = tmp.path();
+        let mut record = get(root, &record_path(&id));
+        record["calendarId"] = json!("team");
+        record.as_object_mut().unwrap().remove("sendApproval");
+        save(root, &record_path(&id), &record);
+        put_plan_approval(root, &id);
+        stays(root, &id, "names its calendar by the key");
+        ends(root, &id, true);
+        assert!(stub.calls().is_empty());
     }
 
     // Two inserts of one plan, and the first may or may not have landed. No
@@ -11653,9 +11869,10 @@ mod gws_recovery {
         }
         const INSERT: &str = "calendar insert";
         const PATCH: &str = "calendar patch";
+        const DELETE: &str = "calendar delete";
         let breaks: [(&[&str], Break); 13] = [
             (
-                &[INSERT, PATCH],
+                &[INSERT, PATCH, DELETE],
                 ("no approval", |root, id| {
                     edit(root, id, |r| {
                         r.as_object_mut().unwrap().remove("sendApproval");
@@ -11663,7 +11880,7 @@ mod gws_recovery {
                 }),
             ),
             (
-                &[INSERT, PATCH],
+                &[INSERT, PATCH, DELETE],
                 ("an old approval", |root, id| {
                     let then = chrono::Utc::now() - chrono::Duration::minutes(61);
                     edit(root, id, |r| {
@@ -11672,7 +11889,7 @@ mod gws_recovery {
                 }),
             ),
             (
-                &[INSERT, PATCH],
+                &[INSERT, PATCH, DELETE],
                 ("another intent", |root, id| {
                     edit(root, id, |r| {
                         r["sendApproval"]["intent"] = json!("0".repeat(64))
@@ -11680,7 +11897,7 @@ mod gws_recovery {
                 }),
             ),
             (
-                &[INSERT, PATCH],
+                &[INSERT, PATCH, DELETE],
                 ("the approval of a person", |root, id| {
                     edit(root, id, |r| {
                         r["sendApproval"].as_object_mut().unwrap().remove("plan");
@@ -11688,13 +11905,13 @@ mod gws_recovery {
                 }),
             ),
             (
-                &[INSERT, PATCH],
+                &[INSERT, PATCH, DELETE],
                 ("an empty plan", |root, id| {
                     edit(root, id, |r| r["sendApproval"]["plan"] = json!(""));
                 }),
             ),
             (
-                &[INSERT, PATCH],
+                &[INSERT, PATCH, DELETE],
                 ("no fingerprint", |root, id| {
                     edit(root, id, |r| {
                         r["sendApproval"]["plan"] = json!("F".repeat(64))
@@ -11702,7 +11919,7 @@ mod gws_recovery {
                 }),
             ),
             (
-                &[INSERT, PATCH],
+                &[INSERT, PATCH, DELETE],
                 ("an interrupted call", |root, id| {
                     edit(root, id, |r| {
                         r["status"] = json!("syncing");
@@ -11711,7 +11928,7 @@ mod gws_recovery {
                 }),
             ),
             (
-                &[INSERT, PATCH],
+                &[INSERT, PATCH, DELETE],
                 ("an unknown outcome", |root, id| {
                     edit(root, id, |r| {
                         r["status"] = json!("syncing");
@@ -11721,7 +11938,7 @@ mod gws_recovery {
                 }),
             ),
             (
-                &[INSERT, PATCH],
+                &[INSERT, PATCH, DELETE],
                 ("a refused call", |root, id| {
                     edit(root, id, |r| {
                         r["status"] = json!("retryNeeded");
@@ -11745,19 +11962,16 @@ mod gws_recovery {
                     save(root, LEDGER, &json!({"schema":1,"events":{}}));
                 }),
             ),
-            // The plan that gave these an approval had no such change.
+            // The plan that gave this an approval had no such change.
+            (&["calendar unbound"], ("nothing", |_, _| {})),
             (
-                &["calendar unbound", "calendar delete"],
-                ("nothing", |_, _| {}),
-            ),
-            (
-                &[INSERT, PATCH, "calendar unbound", "calendar delete"],
+                &[INSERT, PATCH, "calendar unbound", DELETE],
                 ("the desktop app", |root, id| {
                     edit(root, id, |r| r["webActionId"] = json!(WEB));
                 }),
             ),
         ];
-        for op in [INSERT, PATCH, "calendar unbound", "calendar delete"] {
+        for op in [INSERT, PATCH, "calendar unbound", DELETE] {
             let stub = Stub::new();
             let (template, id) = callable(op, &stub);
             for (_, (what, damage)) in breaks.iter().filter(|(ops, _)| ops.contains(&op)) {
@@ -14679,10 +14893,10 @@ fn takes_only_the_reviewed_plan(workspace: impl Fn(&Value) -> TempDir) {
     for key in ["inserts", "patches", "adopted"] {
         assert_ne!(plan["counts"][key], 0, "{key}: {plan}");
     }
-    // With the real client the events of these notes are only held.
+    // One of the notes is not cancelled, which holds its delete with the real client.
     assert_eq!(
         plan["counts"]["deletes"],
-        if live { 0 } else { 3 },
+        if live { 2 } else { 3 },
         "{plan}"
     );
     assert_eq!(plan["moves"], Value::Null);
@@ -14983,10 +15197,8 @@ fn gws_first_live_run_sends_the_reviewed_plan_once() {
     shipped(root, &publish_reviewed(&plan));
     shipped_refused(root, &publish_reviewed(&plan), WAITS);
     let sum = ["inserts", "patches", "deletes"].map(|k| plan["counts"][k].as_u64().unwrap());
-    assert_eq!(sum, [1, 1, 0], "{plan}");
-    // The delete is only held, so the event stays.
-    let why = plan["held"]["calendarDelete:evt-delete"].as_str().unwrap();
-    assert!(why.contains(NOT_YET), "{plan}");
+    assert_eq!(sum, [1, 1, 1], "{plan}");
+    assert_eq!(plan["held"], json!({}));
     // The names to approve, or none unless the records that are not
     // done are, one to one, the inserts, patches and deletes of the plan.
     let compared = || -> Option<Vec<String>> {
@@ -15007,6 +15219,7 @@ fn gws_first_live_run_sends_the_reviewed_plan_once() {
             let at = actions.iter().position(|a| {
                 let op = match a["action"].as_str().unwrap() {
                     "insert" | "patch" => "calendarUpsert",
+                    "delete" => "calendarDelete",
                     _ => return false,
                 };
                 row["op"] == op
@@ -15032,7 +15245,7 @@ fn gws_first_live_run_sends_the_reviewed_plan_once() {
     shipped_refused(root, &drain, "Nothing was sent or changed");
     let left = shipped(root, VIEW);
     let left = left["records"].as_array().unwrap().iter();
-    assert_eq!(left.filter(|r| r["outcome"] == "send").count(), 1);
+    assert_eq!(left.filter(|r| r["outcome"] == "send").count(), 2);
     assert_eq!(compared(), None);
     // The same for a record that no longer has the values of the plan.
     let mut other: Value = serde_json::from_slice(&saved).unwrap();
@@ -15052,7 +15265,7 @@ fn gws_first_live_run_sends_the_reviewed_plan_once() {
         assert_eq!(given["plan"], plan["fingerprint"]);
     }
     let report = shipped(root, &drain);
-    assert_eq!(report["synced"].as_array().unwrap().len(), 2, "{report}");
+    assert_eq!(report["synced"].as_array().unwrap().len(), 3, "{report}");
     assert_eq!(report["held"], json!({}));
     assert!(names.iter().all(|name| approval(name).is_null()));
     shipped_refused(root, &drain, "Nothing was sent or changed");
@@ -15062,21 +15275,22 @@ fn gws_first_live_run_sends_the_reviewed_plan_once() {
     }
     assert_eq!(after["held"], plan["held"]);
     assert!(outcomes().iter().all(|o| *o == "none"));
-    assert_eq!(stub.calls().len(), 2);
+    assert_eq!(stub.calls().len(), 3);
 }
 
-// The plan names what holds the delete of an event apart from the block on all of
-// them, and no reason asks to change a link. The paths of gone notes are compared
-// by their text, so this is the same on every volume.
 #[cfg(unix)]
-#[test]
-fn gws_says_what_holds_a_delete_besides_the_block() {
-    use gws_stub::*;
+const TWO_EVENTS: &str = "one event at most";
+#[cfg(unix)]
+const OTHER_CALENDAR: &str = "a note has the same event ID and names calendar \"other\"";
+
+// The notes and the events of the ledger that the delete of the first event finds,
+// and what holds it. Nothing holds those without a reason. The paths of gone notes
+// are compared by their text, so this is the same on every volume.
+#[cfg(unix)]
+fn deletes() -> Vec<(&'static str, Value, Value, &'static str)> {
     const TEXT: &str = "tasks/active/Größe.md";
     const SPELLED: &str = "tasks/active/GRÖSSE.md";
-    const TWO_EVENTS: &str = "one event at most";
     const LOST: &str = "may still belong to that note";
-    const OTHER: &str = "a note has the same event ID and names calendar \"other\"";
     let entry = |path: &str| {
         let mut entry = parse(TRACKED)["ledger"]["events"]["evt-a"].clone();
         entry["relPath"] = json!(path);
@@ -15092,8 +15306,7 @@ fn gws_says_what_holds_a_delete_besides_the_block() {
     let mut foreign = entry(ONE);
     foreign["calendarId"] = json!("earlier@example.com");
     let good = json!({"evt-a": entry(ONE)});
-    let rows = [
-        // Nothing but the block holds these.
+    vec![
         ("cancelled", json!({(ONE): off(&own)}), good.clone(), ""),
         ("all day", json!({(ONE): off(&day)}), good.clone(), ""),
         (
@@ -15152,21 +15365,21 @@ fn gws_says_what_holds_a_delete_besides_the_block() {
             "another calendar",
             json!({(ONE): on(&off(&own), "other")}),
             good.clone(),
-            OTHER,
+            OTHER_CALENDAR,
         ),
         // The note on the other calendar has another event, so it is no second link.
         (
             "linked twice, once on another calendar",
             json!({(ONE): off(&own), (TWO): on(&off(&own), "other")}),
             good.clone(),
-            OTHER,
+            OTHER_CALENDAR,
         ),
         // The draft names the moved note, and the other one is at its old path.
         (
             "moved, and its ID on another calendar at the old path",
             json!({(ONE): on(&off(&own), "other"), (TWO): off(&own)}),
             good.clone(),
-            OTHER,
+            OTHER_CALENDAR,
         ),
         (
             "no folder",
@@ -15211,8 +15424,16 @@ fn gws_says_what_holds_a_delete_besides_the_block() {
             json!({"evt-a": entry(ONE), "evt-b": entry(TWO)}),
             TWO_EVENTS,
         ),
-    ];
-    for (what, notes, events, why) in rows {
+    ]
+}
+
+// The plan names what holds the delete of an event, and no reason asks to change
+// a link.
+#[cfg(unix)]
+#[test]
+fn gws_says_what_holds_a_delete() {
+    use gws_stub::*;
+    for (what, notes, events, why) in deletes() {
         let stub = Stub::new();
         let ledger = json!({"schema":1,"events":events});
         let tmp = live(&json!({"notes":notes,"ledger":ledger}), &stub);
@@ -15221,24 +15442,25 @@ fn gws_says_what_holds_a_delete_besides_the_block() {
             put(root, ".maruignore", TWO);
         }
         let plan = shipped(root, PREVIEW);
-        assert_eq!(plan["counts"]["deletes"], 0, "{what}: {plan}");
+        let sent = u64::from(why.is_empty());
+        assert_eq!(plan["counts"]["deletes"], sent, "{what}: {plan}");
         let id = events.as_object().unwrap().keys().next().unwrap();
         let held = plan["held"][format!("calendarDelete:{id}")].as_str();
-        let held = held.unwrap_or_else(|| panic!("{what}: {plan}"));
-        assert!(held.contains("its ledger entry stays"), "{what}: {held}");
-        let (_, more) = held.split_once(NOT_YET).unwrap();
-        assert_eq!(more.is_empty(), why.is_empty(), "{what}: {held}");
-        assert!(more.contains(why), "{what}: {held}");
-        for step in [
-            "take the calendar link",
-            "take its calendar link",
-            "Reconcile",
-        ] {
-            assert!(!more.contains(step), "{what}: {held}");
+        assert_eq!(held.is_none(), why.is_empty(), "{what}: {plan}");
+        if let Some(held) = held {
+            assert!(held.contains("its ledger entry stays"), "{what}: {held}");
+            assert!(held.contains(why), "{what}: {held}");
+            for step in [
+                "take the calendar link",
+                "take its calendar link",
+                "Reconcile",
+            ] {
+                assert!(!held.contains(step), "{what}: {held}");
+            }
+            shipped(root, &publish_reviewed(&plan));
+            assert_eq!(get(root, LEDGER)["events"], events, "{what}");
+            assert_eq!(shipped(root, STATUS), json!([]), "{what}");
         }
-        shipped(root, &publish_reviewed(&plan));
-        assert_eq!(get(root, LEDGER)["events"], events, "{what}");
-        assert_eq!(shipped(root, STATUS), json!([]), "{what}");
         assert!(stub.calls().is_empty());
         // A desktop claim on a note that has this event, or is at its path, comes
         // before every other reason. One on another note that has the same ID on
@@ -15260,9 +15482,45 @@ fn gws_says_what_holds_a_delete_besides_the_block() {
                 !foreign,
                 "{what}, {path}: {held}"
             );
-            assert_eq!(held.contains(OTHER), foreign, "{what}, {path}: {held}");
+            assert_eq!(
+                held.contains(OTHER_CALENDAR),
+                foreign,
+                "{what}, {path}: {held}"
+            );
             put(root, path, note);
         }
+    }
+}
+
+// A missing folder holds only the delete of its note. A note that cannot be read
+// holds every delete, because it may still need the event.
+#[cfg(unix)]
+#[test]
+fn gws_holds_only_the_delete_that_a_missing_folder_concerns() {
+    use gws_stub::*;
+    let mut entry = parse(TRACKED)["ledger"]["events"]["evt-a"].clone();
+    let other = entry.clone();
+    entry["relPath"] = json!("tasks/backlog/one.md");
+    let events = json!({"evt-a": entry, "evt-b": other});
+    let case = json!({"notes":{(TWO):TIMED},"ledger":{"schema":1,"events":events}});
+    let stub = Stub::new();
+    let tmp = live(&case, &stub);
+    let root = tmp.path();
+    let plan = shipped(root, PREVIEW);
+    assert_eq!(plan["counts"]["inserts"], 1, "{plan}");
+    assert_eq!(plan["counts"]["deletes"], 1, "{plan}");
+    let held = plan["held"].as_object().unwrap();
+    assert_eq!(held.len(), 1, "{plan}");
+    let why = held["calendarDelete:evt-a"].as_str().unwrap();
+    assert!(why.contains("tasks/backlog"), "{why}");
+    fs::write(root.join("tasks/active/unreadable.md"), [255]).unwrap();
+    put(root, ".maruignore", "tasks/active/unreadable.md");
+    let plan = shipped(root, PREVIEW);
+    assert_eq!(plan["counts"]["deletes"], 0, "{plan}");
+    for id in ["evt-a", "evt-b"] {
+        let why = plan["held"][format!("calendarDelete:{id}")].as_str();
+        let why = why.unwrap_or_else(|| panic!("{plan}"));
+        assert!(why.contains("unreadable.md"), "{why}");
     }
 }
 
@@ -15338,7 +15596,7 @@ fn counts_a_gone_note(text: &str, spelled: &str) {
             let claimed = || {
                 let plan = shipped(root, PREVIEW);
                 let why = plan["held"]["calendarDelete:evt-gone"].as_str();
-                why.unwrap().contains("execution claim")
+                why.is_some_and(|why| why.contains("execution claim"))
             };
             assert_eq!(claimed(), holds, "{own}, {other}");
             if !root.join(other).exists() {
@@ -15547,7 +15805,7 @@ fn gws_holds_in_the_plan_what_it_could_not_publish() {
     }
     let why = held("calendarDelete:evt-gone".into());
     assert!(
-        why.contains(NOT_YET) && why.contains("may still need it"),
+        why.contains("its ledger entry stays") && why.contains("may still need it"),
         "{plan}"
     );
     assert!(stub.calls().is_empty());
@@ -15573,7 +15831,7 @@ fn gws_holds_a_note_that_lost_its_link_without_naming_a_drain() {
     assert!(!why.contains("google drain"), "{plan}");
     let why = plan["held"]["calendarDelete:evt-a"].as_str().unwrap();
     assert!(
-        why.contains("its ledger entry stays") && why.contains(NOT_YET),
+        why.contains("its ledger entry stays") && why.contains("may still belong to that note"),
         "{plan}"
     );
     assert_eq!(plan["counts"]["deletes"], 0, "{plan}");
@@ -15612,11 +15870,11 @@ fn gws_holds_the_queued_delete_of_a_note_that_is_live_again() {
     assert_eq!(plan["actions"].as_array().unwrap().len(), 1, "{plan}");
     refused(root, &publish_reviewed(&plan), WAITS);
     // This also compares the reason with the one in the preview.
-    held(root, &id, NOT_YET);
+    held(root, &id, PLANNED_DELETE);
     assert_eq!(snapshot(root), before);
     // A second note with the link changes nothing about that.
     put(root, TWO, &live_note);
-    held(root, &id, NOT_YET);
+    held(root, &id, PLANNED_DELETE);
     let plan = ok(root, PREVIEW);
     let why = plan["held"]["calendarEvent:evt-a"].as_str().unwrap();
     assert!(why.contains("until the person has decided"), "{plan}");
@@ -15627,19 +15885,15 @@ fn gws_holds_the_queued_delete_of_a_note_that_is_live_again() {
     let plan = ok(root, PREVIEW);
     let why = plan["held"]["calendarEvent:evt-a"].as_str().unwrap();
     assert!(why.contains("until the person has decided"), "{plan}");
-    held(root, &id, NOT_YET);
+    held(root, &id, PLANNED_DELETE);
 
     // It does not go out either once the note no longer claims the event.
     put(root, ONE, &cancelled);
-    held(root, &id, NOT_YET);
-    // Ended, it is not queued again, and the plan still names the event.
+    held(root, &id, PLANNED_DELETE);
+    // Once it is ended the next plan has it again.
     ends(root, &id, true);
     let plan = ok(root, PREVIEW);
-    assert_eq!(plan["counts"]["deletes"], 0, "{plan}");
-    let why = plan["held"]["calendarDelete:evt-a"].as_str().unwrap();
-    assert!(why.contains(NOT_YET), "{plan}");
-    ok(root, &publish_reviewed(&plan));
-    assert_eq!(ok(root, STATUS), json!([]));
+    assert_eq!(plan["counts"]["deletes"], 1, "{plan}");
     assert!(stub.calls().is_empty());
 }
 

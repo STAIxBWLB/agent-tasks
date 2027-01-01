@@ -104,11 +104,14 @@ const SHOW_NEXT: &str = "Then run google drain --dry-run again, which shows the 
 pub(crate) const GIVE_UP: &str =
     "To give this change up instead, follow \"Ending a record\" in docs/live-run.md";
 
-/// Said of a calendar change that atask never sends with the real client.
-pub(crate) const NOT_YET: &str = "atask does not send this kind of calendar change with provider: gws yet, and no approval or option lifts that (issue #59)";
+/// Said of a change whose program did not finish its note.
+const ONLY_PREPARED: &str = "atask does not send this kind of calendar change, one that was only prepared, with provider: gws, and no approval or option lifts that";
 
 /// Said of an insert. Only the publication of a reviewed plan approves one.
 const PLANNED: &str = "atask sends this kind of calendar change, a new event, only as part of a reviewed plan, once and in the hour after its publication, as \"Publishing a plan\" in docs/live-run.md says. google approve does not take it";
+
+/// Said of a delete. Like the text of an update it says nothing about the ledger.
+const PLANNED_DELETE: &str = "atask sends this kind of calendar change, the delete of an event, only as part of a reviewed plan, once and in the hour after its publication, as \"Publishing a plan\" in docs/live-run.md says. google approve does not take it";
 
 /// Said of the update of an event with a saved ID. It names both conditions and
 /// not which one is met, because it is said without a look at the ledger.
@@ -385,14 +388,17 @@ impl Record {
         sim.live() && self.calendar() && !sim.has_receipt(self.id())
     }
 
-    /// A queued insert or update, with the real client: the only calendar changes
-    /// that take an approval. The program that prepared a record did not finish
-    /// its note, so that is none.
-    fn queued_upsert(&self, sim: &Simulation) -> bool {
+    /// A queued calendar change, with the real client: the only ones that take an
+    /// approval. The program that prepared a record did not finish its note, so
+    /// that is none.
+    fn queued(&self, sim: &Simulation) -> bool {
         self.decided_alone(sim)
-            && self.data["op"] == "calendarUpsert"
             && !self.web_action()
             && !matches!(self.data["status"].as_str(), Some("prepared" | "synced"))
+    }
+
+    fn queued_upsert(&self, sim: &Simulation) -> bool {
+        self.queued(sim) && self.data["op"] == "calendarUpsert"
     }
 
     /// The one of an event with a saved ID, whatever the ledger has.
@@ -640,7 +646,7 @@ impl Record {
         // As a preview prints it.
         let hex = |b: u8| matches!(b, b'0'..=b'9' | b'a'..=b'f');
         let plan = plan.as_str().unwrap_or_default();
-        plan.len() == 64 && plan.bytes().all(hex) && self.queued_upsert(sim) && self.never_sent(sim)
+        plan.len() == 64 && plan.bytes().all(hex) && self.queued(sim) && self.never_sent(sim)
     }
 
     /// Said instead of a hold, which a calendar change with a current approval
@@ -732,8 +738,10 @@ impl Record {
             SAVED_EVENT
         } else if self.queued_upsert(sim) {
             PLANNED
+        } else if self.queued(sim) {
+            PLANNED_DELETE
         } else {
-            NOT_YET
+            ONLY_PREPARED
         }
     }
 
@@ -3104,12 +3112,15 @@ impl Workspace {
                 bail!(give_up(&why));
             }
         } else if record.calendar() {
-            let checked = ledger.authorize(self, sim, data, receipt.as_deref());
+            let authorize = || ledger.authorize(self, sim, data, receipt.as_deref());
             if receipt.is_some() || !sim.live() {
-                checked?;
-            } else if let Err(why) =
-                checked.and_then(|()| crate::calendar::check_values(self, sim, data))
-            {
+                authorize()?;
+            } else if let Err(why) = if data["op"] == "calendarDelete" {
+                // First, because nothing takes back what this lets through.
+                (ledger.check_delete(self, sim, data, None)).and_then(|()| authorize())
+            } else {
+                authorize().and_then(|()| crate::calendar::check_values(self, sim, data))
+            } {
                 bail!(give_up(&why));
             }
         }
