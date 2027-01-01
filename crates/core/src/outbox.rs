@@ -781,7 +781,13 @@ impl Record {
     fn calendar_hold(&self, sim: &Simulation) -> String {
         let id = self.id();
         let sends = self.sends_when(sim);
+        let used = self.used_before(sim);
         let (call, check, found) = if self.may_have_been_applied(sim) {
+            if self.data["status"] == "prepared" {
+                return format!(
+                    "record {id} is held. Its gws call may or may not have been applied{used}, and google confirm takes no record that is only prepared. {sends}. First follow steps 1 to 3 of \"Recovering an uncertain live call\" in docs/live-run.md. {GIVE_UP}"
+                );
+            }
             (
                 "Its gws call may or may not have been applied",
                 "First follow steps 1 to 3 of \"Recovering an uncertain live call\" in docs/live-run.md. If the change was applied",
@@ -797,7 +803,6 @@ impl Record {
             return format!("record {id} is held. {sends}. {GIVE_UP}");
         };
         let (confirm, note) = self.confirm_command();
-        let used = self.used_before(sim);
         format!(
             "record {id} is held. {call}{used}. {sends}. {check}, set REMOTE_ID to {found} and run `{confirm}`, {SETTLE_AFTER} {id}. google confirm checks the record, the notes and the ledger first, and says why if it does not take the record. {GIVE_UP}{note}"
         )

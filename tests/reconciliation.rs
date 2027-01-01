@@ -13350,6 +13350,38 @@ mod gws_recovery {
         }
     }
 
+    // No drain settles the receipt of a prepared record, so it can only be ended.
+    #[test]
+    fn a_prepared_record_with_a_used_approval_can_be_ended() {
+        for op in [
+            "task insert",
+            "task patch",
+            "task complete",
+            "task delete",
+            "calendar insert",
+            "calendar patch",
+            "calendar delete",
+            "calendar unbound",
+        ] {
+            let stub = Stub::new();
+            let (tmp, id) = callable(op, &stub);
+            let root = tmp.path();
+            let mut record = get(root, &record_path(&id));
+            record["status"] = json!("prepared");
+            save(root, &record_path(&id), &record);
+            put_used_approval(root, &id);
+            stays(root, &id, "may or may not have been applied");
+            let view = shipped(root, &[VIEW, &["--", &name_of(root, &id)]].concat());
+            let reason = view["records"][0]["reason"].as_str().unwrap();
+            assert!(reason.contains("only prepared"), "{op}: {reason}");
+            assert!(reason.contains("Ending a record"), "{op}: {reason}");
+            assert!(!reason.contains("REMOTE_ID"), "{op}: {reason}");
+            unconfirmed(root, &id, SENT, &format!("record {id} is only prepared"));
+            end_refused(root, &id, false, NEEDS);
+            ends(root, &id, true);
+        }
+    }
+
     // Without the saved mark the approval could count twice, so no call is made.
     #[test]
     fn no_call_is_made_if_the_use_of_its_approval_cannot_be_saved() {
