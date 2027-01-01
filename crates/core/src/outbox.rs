@@ -481,24 +481,17 @@ impl Record {
         if self.data["op"] != "calendarUpsert" || ws.fixture_note(path).is_ok_and(|p| p.is_file()) {
             return None;
         }
-        // With the real client only a record that can still settle needs its
-        // note, or a preparation that a drain may drop.
-        if self.data["status"] != "prepared" && self.decided_alone(sim) {
+        // A receipt can settle at the new path of its note, and its own checks
+        // say why one does not. Without one the real client needs the note only
+        // for a preparation, which a drain may drop.
+        if sim.has_receipt(self.id())
+            || self.data["status"] != "prepared" && self.decided_alone(sim)
+        {
             return None;
         }
-        // A drain cannot finish a record that waits for a person, and could
-        // send others.
-        let next = if sim.has_receipt(self.id()) {
-            format!(
-                "Put the note back at that path. {}. Then move it again",
-                self.settle_step()
-            )
-        } else {
-            "Put the note back at that path, run google drain, then move it again".to_owned()
-        };
         Some(naming!(
             [path],
-            "{} calendar upsert {} has no accessible note at {path:?}. {next}",
+            "{} calendar upsert {} has no accessible note at {path:?}. Put the note back at that path, run google drain, then move it again",
             self.data["status"].as_str().unwrap(),
             self.id()
         ))
@@ -1923,11 +1916,11 @@ impl Holds {
                 } else {
                     match record.check_replay(ws, sim, ledger, false) {
                         Err(error) => Reason::of(&error).map(|_| error.to_string()),
-                        Ok(Some(_)) => naming!(
-                            [path],
-                            "Check the receipt and note at {path:?}, then run {} to finish binding",
-                            record.settle_command()
-                        ),
+                        // The view shows the same error for the receipt itself.
+                        Ok(Some(_)) => match ws.preflight(sim, ledger, record) {
+                            Err(error) => Reason::of(&error),
+                            Ok(_) => Reason::plain(record.settle_step()),
+                        },
                         Ok(None) => ws.next_step(sim, ledger, record).unwrap_or_else(|| naming!(
                             [path],
                             "Check the saved task link at {path:?} and rerun google drain after binding"

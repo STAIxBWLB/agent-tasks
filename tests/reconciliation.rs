@@ -12853,6 +12853,102 @@ mod gws_recovery {
         }
     }
 
+    // A later insert repeats why the receipt before it does not settle, also
+    // where only the later one is named and the view has no row for the first.
+    #[test]
+    fn an_insert_waits_with_the_reason_of_the_receipt_before_it() {
+        const FILE: &str = ".maru/task-execution/t1.json";
+        const THREE: &str = "tasks/active/three.md";
+        // What the later insert shows, with both records named and then alone.
+        fn waits(root: &Path, first: &str, case: &str) -> String {
+            let names = [name_of(root, first), name_of(root, "later")];
+            let both = viewed_drain(root, &[&names[0], &names[1]]);
+            let why = both["held"][first].as_str().unwrap_or_default();
+            let expected = format!("insert {first} remains unresolved. {why}");
+            assert_eq!(both["held"]["later"], expected, "{case}");
+            let alone = viewed_drain(root, &[&names[1]]);
+            assert_eq!(alone["held"]["later"], expected, "{case}, alone");
+            why.to_owned()
+        }
+        // An approval of a plan, so that only the first record holds the later one.
+        fn later(root: &Path, mut record: Value) {
+            save(root, &record_path("later"), &record);
+            let intent = name_of(root, "later").split_once('=').unwrap().1.to_owned();
+            record["sendApproval"] = json!({"intent":intent,
+                "approvedAt":chrono::Utc::now().to_rfc3339()});
+            if record["op"] == "calendarUpsert" {
+                record["sendApproval"]["plan"] = json!("f".repeat(64));
+            }
+            save(root, &record_path("later"), &record);
+        }
+
+        for op in ["calendar insert", "calendar unbound"] {
+            for (at, others) in [
+                (TWO, &[ONE][..]),
+                (TWO, &[TWO]),
+                (TWO, &[ONE, TWO]),
+                (ONE, &[ONE]),
+            ] {
+                let case = format!("{op}, {at}, {others:?}");
+                let stub = Stub::new();
+                let (tmp, id) = callable(op, &stub);
+                let root = tmp.path();
+                leave_receipt(root, &id, SENT);
+                let first = get(root, &record_path(&id));
+                let mut ledger = json!({"schema":1,"events":{}});
+                for path in others {
+                    ledger["events"][format!("evt at {path}")] = json!({
+                        "calendarId":DEFAULT,"relPath":path,"payload":first["calendar"]});
+                }
+                save(root, LEDGER, &ledger);
+                let mut note = fs::read_to_string(root.join(ONE)).unwrap();
+                if op == "calendar insert" {
+                    note = linked(&note, SENT);
+                }
+                fs::remove_file(root.join(ONE)).unwrap();
+                put(root, at, &note.replacen("---\n", "---\ntaskId: t1\n", 1));
+                put(root, THREE, TIMED);
+                let mut record = insert_record(true, "later", THREE);
+                record["calendarId"] = first["calendarId"].clone();
+                later(root, record);
+
+                let why = waits(root, &id, &case);
+                assert!(why.contains("one event at most"), "{case}: {why}");
+                assert!(!why.contains("Put the note back"), "{case}: {why}");
+                let claim = json!({"taskId":"t1","taskPath":at,"lifecycle":"active"});
+                save(root, FILE, &claim);
+                let why = waits(root, &id, &case);
+                assert!(why.contains("execution claim"), "{case}: {why}");
+                assert!(!why.contains("one event at most"), "{case}: {why}");
+                fs::remove_file(root.join(FILE)).unwrap();
+
+                // Without the other event nothing holds either of them.
+                save(root, LEDGER, &json!({"schema":1,"events":{}}));
+                let view = shipped(root, VIEW);
+                let outcome = |id: &str| {
+                    let mut rows = view["records"].as_array().unwrap().iter();
+                    rows.find(|r| r["id"] == id).unwrap()["outcome"].clone()
+                };
+                assert_eq!(outcome(&id), "settle", "{case}: {view}");
+                assert_eq!(outcome("later"), "send", "{case}: {view}");
+                assert!(stub.calls().is_empty(), "{case}");
+            }
+        }
+
+        // The same for a new task whose note got another ID.
+        let stub = Stub::new();
+        let plain = "---\ntitle: T\n---\n";
+        let tmp = live(&json!({"notes":{(ONE):plain,(TWO):plain}}), &stub);
+        let root = tmp.path();
+        save(root, &record_path("a"), &insert_record(false, "a", ONE));
+        leave_receipt(root, "a", "made");
+        put(root, ONE, "---\ntitle: T\ngoogleTaskId: other\n---\n");
+        later(root, insert_record(false, "later", TWO));
+        let why = waits(root, "a", "task");
+        assert!(why.contains("task relinked"), "{why}");
+        assert!(stub.calls().is_empty());
+    }
+
     // Only the ID that the person gives tells where the note of an insert is now.
     // The event is at the path it left, and the claim is on the note.
     #[test]
