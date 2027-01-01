@@ -3687,8 +3687,14 @@ impl Workspace {
         }
         let outdated = sim.live() && !self.preview && !report.called.is_empty();
         // An approval can also end without a call, after others were told to wait
-        // for its record.
+        // for its record, which is the first blocker of its kind.
+        let blockers = [&holds.calendar_insert, &holds.task_insert];
         let expired: Vec<_> = (records.iter())
+            .filter(|r| {
+                blockers
+                    .iter()
+                    .any(|b| b.as_ref().is_some_and(|(id, _)| id == r.id()))
+            })
             .filter(|r| r.data["status"] != "synced" && !report.called.contains_key(r.id()))
             .filter(|r| !not_started.iter().any(|id| id == r.id()) && !r.approved(&sim, &ledger))
             .map(|r| r.id().to_owned())
@@ -3885,6 +3891,10 @@ fn no_call_starts_after_the_hour_however_late_the_hour_ends() {
             }
             let record = ws.records().unwrap().remove(0);
             let before = fs::read(&record.path).unwrap();
+            let row = |view: &DrainView, id: &str| {
+                let found = view.records.iter().find(|r| r.id == id).unwrap();
+                (found.outcome, found.reason.clone().unwrap_or_default())
+            };
             let mut names = vec![record.name()];
             if let Some(id) = other {
                 let path = "tasks/active/b.md";
@@ -3894,6 +3904,17 @@ fn no_call_starts_after_the_hour_however_late_the_hour_ends() {
                 let all = ws.records().unwrap();
                 names.push(all.iter().find(|r| r.id() == id).unwrap().name());
             }
+            // The hour can end during the view too. For a task it makes at least as
+            // many readings before the call as the drain. For a calendar change
+            // the drain reads the files of the call once more.
+            let mut reads = 0;
+            clock::ON_READ.set(Some(Box::new(move || {
+                reads += 1;
+                clock::LATE.set(clock::LATE.get() || reads == at);
+            })));
+            let during = ws.drain_view(&names, false).unwrap();
+            clock::ON_READ.set(None);
+            clock::LATE.set(false);
             // Whether the approval was still there at the jump, if it came.
             let unused = Rc::new(Cell::new(None));
             let (jump, path, mut reads) = (unused.clone(), record.path.clone(), 0);
@@ -3917,17 +3938,26 @@ fn no_call_starts_after_the_hour_however_late_the_hour_ends() {
                     clock::LATE.set(late);
                     let view = ws.drain_view(&names, false).unwrap();
                     clock::LATE.set(false);
-                    let shown = |id: &str| {
-                        let found = view.records.iter().find(|r| r.id == id).unwrap();
-                        found.reason.clone().unwrap_or_default()
-                    };
-                    let why = report.held[record.id()].to_string();
-                    assert_eq!(why, shown(record.id()), "{what}");
+                    let first = record.id();
+                    let why = report.held[first].to_string();
                     assert!(!why.contains("cannot be approved"), "{what}: {why}");
+                    assert_eq!(row(&view, first), ("hold", why.clone()), "{what}");
+                    if !record.calendar() || row(&during, first).0 != "send" {
+                        assert_eq!(row(&during, first), ("hold", why.clone()), "{what}");
+                    }
                     if let Some(id) = other {
-                        let why = report.held[id].to_string();
-                        assert!(!why.contains("is approved"), "{what}, {id}: {why}");
-                        assert!(!shown(id).contains("is approved"), "{what}, {id}");
+                        // It names the first one, with its reason, or the view
+                        // when the approval ended after the holds were made.
+                        let waits = format!("insert {first} remains unresolved. {why}");
+                        assert_eq!(row(&view, id), ("hold", waits.clone()), "{what}");
+                        let ended = format!(
+                            "insert {first} came first, but its approval no longer counts, so it was not sent. Run google drain --dry-run, which shows the next step of record {id}"
+                        );
+                        let told = ("hold", report.held[id].to_string());
+                        for told in [told, row(&during, id)] {
+                            let known = [&waits, &ended].contains(&&told.1);
+                            assert!(told.0 == "hold" && known, "{what}, {id}: {told:?}");
+                        }
                     }
                     assert_eq!(fs::read(&record.path).unwrap(), before, "{what}");
                     held += 1;
