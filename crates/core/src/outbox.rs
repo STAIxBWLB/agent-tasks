@@ -35,6 +35,8 @@ pub(crate) mod clock {
     thread_local! {
         pub(crate) static LATE: Cell<bool> = const { Cell::new(false) };
         pub(crate) static ON_READ: RefCell<Option<Seen>> = const { RefCell::new(None) };
+        /// Whether a view has come to a call that it takes as made.
+        pub(crate) static ASSUMED: Cell<bool> = const { Cell::new(false) };
     }
 
     pub(crate) fn now() -> chrono::DateTime<chrono::Utc> {
@@ -1719,17 +1721,26 @@ impl Claims {
         record: &Record,
         reason: Reason,
     ) -> Reason {
-        let Some(claim) = self.over(ws, sim, record, &reason) else {
-            return reason;
-        };
+        self.instead(ws, sim, record, &reason).unwrap_or(reason)
+    }
+
+    /// What is said of a record instead of this reason, if a claim replaces it.
+    fn instead(
+        &self,
+        ws: &Workspace,
+        sim: &Simulation,
+        record: &Record,
+        reason: &Reason,
+    ) -> Option<Reason> {
+        let claim = self.over(ws, sim, record, reason)?;
         // What is known of the call stays, without a step.
-        Reason::plain(if record.awaits_confirmation(sim) {
+        Some(Reason::plain(if record.awaits_confirmation(sim) {
             format!("{claim}. The gws call of this record may or may not have been applied")
         } else if sim.has_receipt(record.id()) {
             format!("{claim}. The call of this record has a receipt")
         } else {
             claim
-        })
+        }))
     }
 
     /// For a refusal that belongs to no record.
@@ -3484,6 +3495,8 @@ impl Workspace {
                         record.save(self)?;
                     }
                     let called = if self.preview {
+                        #[cfg(test)]
+                        clock::ASSUMED.set(true);
                         Ok(Called::Done(sim.assume(&record.data)))
                     } else {
                         sim.call(&record.data, &calendar)
@@ -3685,53 +3698,54 @@ impl Workspace {
                 record.save_result(self)?;
             }
         }
-        let outdated = sim.live() && !self.preview && !report.called.is_empty();
-        // An approval can also end without a call, after others were told to wait
-        // for its record, which is the first blocker of its kind.
-        let blockers = [&holds.calendar_insert, &holds.task_insert];
-        let expired: Vec<_> = (records.iter())
-            .filter(|r| {
-                blockers
-                    .iter()
-                    .any(|b| b.as_ref().is_some_and(|(id, _)| id == r.id()))
-            })
-            .filter(|r| r.data["status"] != "synced" && !report.called.contains_key(r.id()))
-            .filter(|r| !not_started.iter().any(|id| id == r.id()) && !r.approved(&sim, &ledger))
-            .map(|r| r.id().to_owned())
-            .collect();
+        // A claim is looked for in the full text, which can name its note.
+        let mut claimed = BTreeMap::new();
         for record in &records {
-            let id = record.id();
-            if let Some(reason) = report.held.get_mut(id) {
-                // A claim is looked for in the full text, which can name its note.
-                let claimed = holds.claims.over(self, &sim, record, reason).is_some();
-                let unused = [
-                    (
-                        &not_started,
-                        "the client could not be started, so nothing was sent and its approval is used up",
-                    ),
-                    (
-                        &expired,
-                        "its approval no longer counts, so it was not sent",
-                    ),
-                ];
-                let ended = unused.iter().find_map(|(all, why)| {
-                    let first = all.iter().find(|first| {
-                        let waits = waits_for(first, Reason::plain(APPROVED));
-                        reason.as_str().contains(waits.as_str())
-                    })?;
-                    Some((first, why))
-                });
-                *reason = if let Some((first, why)) = ended.filter(|_| !claimed && !outdated) {
-                    Reason::plain(format!(
-                        "insert {first} came first, but {why}. Run google drain --dry-run, which shows the next step of record {id}"
-                    ))
-                } else if claimed || !outdated {
-                    (holds.claims).reason(self, &sim, record, reason.clone())
-                } else if let Some(known) = report.called.get(id) {
-                    Reason::plain(format!("{known}. {}", after_a_call(id)))
+            if let Some(reason) = report.held.get(record.id())
+                && let Some(claim) = holds.claims.instead(self, &sim, record, reason)
+            {
+                claimed.insert(record.id().to_owned(), claim);
+            }
+        }
+        // An approval can also end without a call, after others were told to wait
+        // for its record, which is the first blocker of its kind. The notes
+        // are read before this, because that takes time.
+        let ended: Vec<_> = [&holds.calendar_insert, &holds.task_insert]
+            .into_iter()
+            .flatten()
+            .filter_map(|(id, _)| {
+                let why = if not_started.contains(id) {
+                    "the client could not be started, so nothing was sent and its approval is used up"
                 } else {
-                    Reason::plain(after_a_call(id))
+                    let first = records.iter().find(|r| r.id() == id)?;
+                    if first.data["status"] == "synced"
+                        || report.called.contains_key(id)
+                        || first.approved(&sim, &ledger)
+                    {
+                        return None;
+                    }
+                    "its approval no longer counts, so it was not sent"
                 };
+                Some((id, waits_for(id, Reason::plain(APPROVED)), why))
+            })
+            .collect();
+        let outdated = sim.live() && !self.preview && !report.called.is_empty();
+        for (id, reason) in &mut report.held {
+            if let Some(claim) = claimed.remove(id) {
+                *reason = claim;
+            } else if outdated {
+                let after = after_a_call(id);
+                *reason = Reason::plain(match report.called.get(id) {
+                    Some(known) => format!("{known}. {after}"),
+                    None => after,
+                });
+            } else if let Some((first, _, why)) = ended
+                .iter()
+                .find(|(_, waits, _)| reason.as_str().contains(waits.as_str()))
+            {
+                *reason = Reason::plain(format!(
+                    "insert {first} came first, but {why}. Run google drain --dry-run, which shows the next step of record {id}"
+                ));
             }
         }
         Ok(report)
@@ -3901,20 +3915,78 @@ fn no_call_starts_after_the_hour_however_late_the_hour_ends() {
                 fs::write(root.join(path), new).unwrap();
                 let file = root.join(OUTBOX).join(format!("{id}.json"));
                 fs::write(file, insert(id, path).to_string()).unwrap();
+                // A claim on a note of no record, for which the end of a drain
+                // reads the notes of a held record again.
+                let claimed = "---\ntaskId: t9\ntitle: C\nstatus: active\n---\n";
+                fs::write(root.join("tasks/active/c.md"), claimed).unwrap();
+                fs::create_dir(root.join(".maru/task-execution")).unwrap();
+                fs::write(root.join(".maru/task-execution/t9.json"), "{}").unwrap();
                 let all = ws.records().unwrap();
                 names.push(all.iter().find(|r| r.id() == id).unwrap().name());
             }
-            // The hour can end during the view too. For a task it makes at least as
-            // many readings before the call as the drain. For a calendar change
-            // the drain reads the files of the call once more.
-            let mut reads = 0;
-            clock::ON_READ.set(Some(Box::new(move || {
-                reads += 1;
-                clock::LATE.set(clock::LATE.get() || reads == at);
-            })));
-            let during = ws.drain_view(&names, false).unwrap();
-            clock::ON_READ.set(None);
+            // What a view says after the hour. Another insert names the first one,
+            // with its reason, or the view when the approval ended after the
+            // holds were made.
+            clock::LATE.set(true);
+            let after = ws.drain_view(&names, false).unwrap();
             clock::LATE.set(false);
+            let first = record.id();
+            let what = format!("{} at reading {at}", record.data["op"]);
+            let (outcome, why) = row(&after, first);
+            assert_eq!(outcome, "hold", "{what}");
+            assert!(!why.contains("cannot be approved"), "{what}: {why}");
+            let waits = format!("insert {first} remains unresolved. {why}");
+            let ended = |id: &str| {
+                format!(
+                    "insert {first} came first, but its approval no longer counts, so it was not sent. Run google drain --dry-run, which shows the next step of record {id}"
+                )
+            };
+            if let Some(id) = other {
+                assert_eq!(row(&after, id), ("hold", waits.clone()), "{what}");
+            }
+            // The hour can end during the view too, before or after the call that
+            // it takes as made. Gives back which of them, if the jump came.
+            let view = |at: usize, settle_only: bool| {
+                let before_call = Rc::new(Cell::new(None));
+                let (jump, mut reads) = (before_call.clone(), 0);
+                clock::ASSUMED.set(false);
+                clock::ON_READ.set(Some(Box::new(move || {
+                    reads += 1;
+                    if reads == at {
+                        clock::LATE.set(true);
+                        jump.set(Some(!clock::ASSUMED.get()));
+                    }
+                })));
+                let view = ws.drain_view(&names, settle_only).unwrap();
+                clock::ON_READ.set(None);
+                clock::LATE.set(false);
+                (view, before_call.get())
+            };
+            let (during, before_call) = view(at, false);
+            if before_call == Some(true) {
+                assert_eq!(row(&during, first), ("hold", why.clone()), "{what}");
+                if let Some(id) = other {
+                    let (outcome, told) = row(&during, id);
+                    let known = told == waits || told == ended(id);
+                    assert!(outcome == "hold" && known, "{what}, {id}: {told}");
+                }
+            } else {
+                assert_eq!(row(&during, first).0, "send", "{what}");
+            }
+            // Without a call the readings go on to the end of the report.
+            if let Some(id) = other.filter(|_| at == 1) {
+                for at in 1.. {
+                    let (settled, jump) = view(at, true);
+                    let (outcome, told) = row(&settled, id);
+                    let what = format!("settle only, at reading {at}, {id}: {told}");
+                    assert_eq!(outcome, "hold", "{what}");
+                    if jump.is_none() {
+                        assert!(told.contains(APPROVED), "{what}");
+                        break;
+                    }
+                    assert!(told == waits || told == ended(id), "{what}");
+                }
+            }
             // Whether the approval was still there at the jump, if it came.
             let unused = Rc::new(Cell::new(None));
             let (jump, path, mut reads) = (unused.clone(), record.path.clone(), 0);
@@ -3928,36 +4000,16 @@ fn no_call_starts_after_the_hour_however_late_the_hour_ends() {
             })));
             let report = ws.drain(&names, false).unwrap();
             clock::ON_READ.set(None);
-            let late = clock::LATE.replace(false);
+            clock::LATE.set(false);
             let called = root.join("sent").exists();
             match unused.get() {
                 Some(true) => {
-                    let what = format!("{} at reading {at}", record.data["op"]);
                     assert!(!called, "{what}: the call started after the hour");
-                    // What the view says from then on.
-                    clock::LATE.set(late);
-                    let view = ws.drain_view(&names, false).unwrap();
-                    clock::LATE.set(false);
-                    let first = record.id();
-                    let why = report.held[first].to_string();
-                    assert!(!why.contains("cannot be approved"), "{what}: {why}");
-                    assert_eq!(row(&view, first), ("hold", why.clone()), "{what}");
-                    if !record.calendar() || row(&during, first).0 != "send" {
-                        assert_eq!(row(&during, first), ("hold", why.clone()), "{what}");
-                    }
+                    // As the view says from then on.
+                    assert_eq!(report.held[first].to_string(), why, "{what}");
                     if let Some(id) = other {
-                        // It names the first one, with its reason, or the view
-                        // when the approval ended after the holds were made.
-                        let waits = format!("insert {first} remains unresolved. {why}");
-                        assert_eq!(row(&view, id), ("hold", waits.clone()), "{what}");
-                        let ended = format!(
-                            "insert {first} came first, but its approval no longer counts, so it was not sent. Run google drain --dry-run, which shows the next step of record {id}"
-                        );
-                        let told = ("hold", report.held[id].to_string());
-                        for told in [told, row(&during, id)] {
-                            let known = [&waits, &ended].contains(&&told.1);
-                            assert!(told.0 == "hold" && known, "{what}, {id}: {told:?}");
-                        }
+                        let told = report.held[id].to_string();
+                        assert!(told == waits || told == ended(id), "{what}, {id}: {told}");
                     }
                     assert_eq!(fs::read(&record.path).unwrap(), before, "{what}");
                     held += 1;
