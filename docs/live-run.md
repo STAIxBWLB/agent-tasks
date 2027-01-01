@@ -277,7 +277,7 @@ atask --workspace "$WS" google approve --intent "$INTENT" -- "$ID"
    - The view shows the record with `receipt` true, or its reason says that it no longer matches its receipt: the call was made and only the settlement is left. Repair what the reason names, then have it settled as under "Confirm" above. Its `lastError` can still say that the outcome is unknown, but the receipt counts.
    - The record file still has a `sendApproval`: no call was made. Clear up what the reason names, then go on with step 7 while the approval counts, or with step 1 after its hour.
    - It is an event update and `google approve` refuses it because the ledger has its event: this section is no longer for the record. Go by its reason in the view.
-   - Otherwise the approval is used up, and the call may have been made. Go by the new `lastError` in the table above, and begin again at step 1 if the record is to be sent again.
+   - Otherwise the approval is used up, and the call may have been made. If `held` said that the file changed while the call ran and that its new state was kept, the cause named there is what became of the call, and the file has no `lastError` of it: find out what the new state is for. Otherwise go by the new `lastError` in the table above, and begin again at step 1 if the record is to be sent again.
 
 If you stop between step 6 and step 8, nothing has to be undone: the approval ends with its hour, and the record is held again.
 

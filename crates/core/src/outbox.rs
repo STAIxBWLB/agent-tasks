@@ -202,17 +202,19 @@ impl Record {
         ours && self.save_result(ws).is_ok()
     }
 
-    /// The call used the approval up, also if the newer file still has it.
-    fn use_up(&self, ws: &Workspace, before: &str) -> Result<()> {
-        let before: Value = serde_json::from_str(before)?;
+    /// The call used the approval up, also if the newer file still has it. No
+    /// other can have been given: the drain holds the lock that `google approve`
+    /// needs.
+    fn use_up(&self, ws: &Workspace) -> Result<()> {
         let Some(mut data) = self.on_disk().filter(|_| !self.taken_over()) else {
             return Ok(());
         };
-        let approval = |data: &Value| data.get(SEND_APPROVAL).map(Value::to_string);
-        if approval(&data).is_none() || approval(&data) != approval(&before) {
+        if (data.as_object_mut())
+            .and_then(|r| r.remove(SEND_APPROVAL))
+            .is_none()
+        {
             return Ok(());
         }
-        data.as_object_mut().unwrap().remove(SEND_APPROVAL);
         let path = self.path.clone();
         Record { path, data }.save(ws)
     }
@@ -1013,8 +1015,14 @@ impl Record {
             return Ok(Some(result));
         }
         let error = r["lastError"].as_str().unwrap_or_default();
-        // The drain refuses such an insert, so no retry is offered for it.
-        if !sim.live() && self.calendar() && self.new_insert() && !self.effect_unrecorded() {
+        // The drain refuses such an insert, so no retry is offered for it. A
+        // prepared one takes none, and without its note it is only dropped.
+        if !sim.live()
+            && status != "prepared"
+            && self.calendar()
+            && self.new_insert()
+            && !self.effect_unrecorded()
+        {
             Ledger::called(sim, r)?;
         }
         if self.link_retry(sim, ledger) {
@@ -3325,7 +3333,7 @@ impl Workspace {
                             let reason = format!(
                                 "{error}. The file of record {id} changed while the call ran, so its new state was kept"
                             );
-                            record.use_up(self, &before)?;
+                            record.use_up(self)?;
                             report.failed.retain(|failed| *failed != id);
                             report.held.insert(id, reason);
                         } else {

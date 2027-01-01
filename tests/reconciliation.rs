@@ -2028,7 +2028,8 @@ fn the_view_follows_a_note_named_in_another_case() {
 // an unresolved insert of its kind. An insert that is sent does.
 #[test]
 fn an_unresolved_insert_does_not_hold_a_discard() {
-    for calendar in [false, true] {
+    // The saved calendar ID can have become a key of the settings since.
+    for (calendar, key) in [(false, false), (true, false), (true, true)] {
         let tmp = fixture(&json!({"notes":{(ONE):TIMED}}));
         let root = tmp.path();
         let mut lost = insert_record(calendar, "a", ONE);
@@ -2039,8 +2040,17 @@ fn an_unresolved_insert_does_not_hold_a_discard() {
         prepared["status"] = json!("prepared");
         save(root, &record_path("m"), &prepared);
         put(root, TWO, TIMED);
+        if key {
+            config(root, &renamed(CONFIG));
+        }
         let report = viewed_drain(root, &[]);
         assert!(report["held"]["m"].is_string(), "{report}");
+        if key {
+            // Its own reason, with no other insert before it.
+            fs::remove_file(root.join(record_path("a"))).unwrap();
+            held(root, "m", "names its calendar by the key");
+            save(root, &record_path("a"), &lost);
+        }
         fs::remove_file(root.join(TWO)).unwrap();
         let plan = ok(root, PREVIEW);
         assert_eq!(plan["held"]["m"], Value::Null, "{plan}");
@@ -12008,11 +12018,18 @@ mod gws_recovery {
             // The desktop app took the same change over.
             let mut web = stale.clone();
             web["webActionId"] = json!("a-web-action");
+            // Another program writes the fields of the approval in its own order.
+            let mut ordered = newer.clone();
+            let approval = ordered["sendApproval"].as_object().unwrap();
+            let turned: Vec<_> = approval.clone().into_iter().rev().collect();
+            ordered["sendApproval"] = Value::Object(turned.into_iter().collect());
+            assert_ne!(ordered.to_string(), newer.to_string());
             for (what, text) in [
                 (WRITE, &stale),
                 (WRITE, &web),
                 (WRITE, &other),
                 (WRITE, &newer),
+                (WRITE, &ordered),
                 (REMOVE, &stale),
             ] {
                 for end in ["", REFUSED, UNKNOWN] {
@@ -12043,7 +12060,7 @@ mod gws_recovery {
                     // settles any state of the same change.
                     let kept = text == &web
                         || text == &other && end != UNKNOWN
-                        || text == &newer && end == REFUSED;
+                        || text == &newer && end == REFUSED; // `ordered` is equal to it
                     let settled = end.is_empty() && !kept;
                     let synced = if settled { json!([id]) } else { json!([]) };
                     assert_eq!(report["synced"], synced, "{at}: {report}");
