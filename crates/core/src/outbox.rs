@@ -20,6 +20,38 @@ use std::{
     sync::OnceLock,
 };
 
+/// What the age of an approval is measured against. The unit tests move it on
+/// while atask reads the notes.
+#[cfg(not(test))]
+mod clock {
+    pub(crate) fn now() -> chrono::DateTime<chrono::Utc> {
+        chrono::Utc::now()
+    }
+}
+#[cfg(test)]
+pub(crate) mod clock {
+    use std::cell::{Cell, RefCell};
+    type Seen = Box<dyn FnMut()>;
+    thread_local! {
+        pub(crate) static LATE: Cell<bool> = const { Cell::new(false) };
+        pub(crate) static ON_READ: RefCell<Option<Seen>> = const { RefCell::new(None) };
+    }
+
+    pub(crate) fn now() -> chrono::DateTime<chrono::Utc> {
+        let late = chrono::Duration::minutes(if LATE.get() { 61 } else { 0 });
+        chrono::Utc::now() + late
+    }
+
+    /// Called for every path in the workspace before it is read.
+    pub(crate) fn read() {
+        ON_READ.with_borrow_mut(|seen| {
+            if let Some(seen) = seen {
+                seen();
+            }
+        });
+    }
+}
+
 const OUTBOX: &str = ".maru/today/outbox";
 /// Neither atask nor the desktop app reads it.
 const ENDED: &str = ".maru/today/outbox-ended";
@@ -624,7 +656,7 @@ impl Record {
         let age = approval["approvedAt"]
             .as_str()
             .and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok())
-            .map(|t| Utc::now().signed_duration_since(t));
+            .map(|t| clock::now().signed_duration_since(t));
         if self.calendar() && !self.calendar_approval(sim, ledger) {
             Err("It has none for such a calendar change")
         } else if approval.is_null() {
@@ -3421,6 +3453,15 @@ impl Workspace {
                                 continue;
                             }
                         };
+                        // The hour can have ended during the readings above, so
+                        // it is checked after all of them, and reads no file.
+                        if !record.approved(&sim, &ledger)
+                            && let Err(error) = record.check_send(self, &sim, &ledger, || Ok(()))
+                        {
+                            report.held.insert(id, Reason::of(&error));
+                            unsettled.extend(left(self, &sim, record));
+                            continue;
+                        }
                         let fields = record.data.as_object_mut().unwrap();
                         fields.remove(NOTE_LINKED);
                         if linked {
@@ -3743,4 +3784,96 @@ fn a_web_record_is_never_written_or_removed() {
     record.save(&ws).unwrap();
     record.discard_unsent(&ws).unwrap();
     assert!(!path.exists());
+}
+
+// The hour can end during any reading, also the last one before the call. The
+// clock jumps at each of them in turn.
+#[cfg(unix)]
+#[test]
+fn no_call_starts_after_the_hour_however_late_the_hour_ends() {
+    use std::{cell::Cell, os::unix::fs::PermissionsExt, rc::Rc};
+    const EVENT: &str = "---\ntitle: A\ncalendarStart: '2026-07-21T10:00:00Z'\n";
+    const NOTE: &str = "tasks/active/a.md";
+    let linked = format!("{EVENT}calendarEventId: evt\n---\n");
+    let planned = format!("{EVENT}---\n");
+    let task = "---\ntitle: A\nstatus: active\ngoogleTaskId: evt\n---\n";
+    let update = json!({"id":"a","op":"calendarUpsert","taskPath":NOTE,"googleTaskId":"evt",
+        "calendarId":"team@example.com","status":"ready","attempts":0,
+        "calendar":{"summary":"A","startIso":"2026-07-21T19:00:00+09:00",
+            "endIso":"2026-07-21T20:00:00+09:00","timeZone":"Asia/Seoul"}});
+    let upsert = json!({"id":"a","op":"upsert","taskPath":NOTE,"googleTaskId":"evt",
+        "status":"ready","attempts":0,"payload":{"title":"A","notes":"","due":null,"status":"needsAction"}});
+    for (note, record) in [
+        (planned.as_str(), None),
+        (linked.as_str(), Some(update)),
+        (task, Some(upsert)),
+    ] {
+        let (mut held, mut sent) = (0, 0);
+        for at in 1.. {
+            let dir = tempfile::tempdir().unwrap();
+            let root = dir.path();
+            for name in [OUTBOX, "tasks/active", "calendar"] {
+                fs::create_dir_all(root.join(name)).unwrap();
+            }
+            fs::write(root.join(".maru/atask.lock"), "").unwrap();
+            let stub = root.join("gws");
+            let script = "#!/bin/sh\necho call >> \"${0%/*}/sent\"\necho '{\"id\":\"evt\"}'\n";
+            fs::write(&stub, script).unwrap();
+            fs::set_permissions(&stub, fs::Permissions::from_mode(0o755)).unwrap();
+            let config = json!({"task_management":{"provider":"gws","gws_binary":stub,
+                "timezone":"Asia/Seoul","google":{"calendar":{"default_calendar":"team",
+                    "calendars":{"team":{"id":"team@example.com"}}}}}});
+            fs::write(root.join("workspace.config.yaml"), config.to_string()).unwrap();
+            fs::write(root.join(NOTE), note).unwrap();
+            let ws = Workspace::open_fixture(root).unwrap();
+            if let Some(record) = &record {
+                let file = root.join(OUTBOX).join("a.json");
+                fs::write(file, record.to_string()).unwrap();
+                let intent = crate::simulation::intent(&ws.records().unwrap()[0].data);
+                ws.approve("a", &intent, false, false).unwrap();
+            } else {
+                let plan = ws.calendar_sync(None, false, None).unwrap().fingerprint;
+                ws.calendar_sync(None, true, Some(&plan)).unwrap();
+            }
+            let record = ws.records().unwrap().remove(0);
+            let before = fs::read(&record.path).unwrap();
+            // Whether the approval was still there at the jump, if it came.
+            let unused = Rc::new(Cell::new(None));
+            let (jump, path, mut reads) = (unused.clone(), record.path.clone(), 0);
+            clock::ON_READ.set(Some(Box::new(move || {
+                reads += 1;
+                if reads == at {
+                    clock::LATE.set(true);
+                    let now = fs::read_to_string(&path).unwrap();
+                    jump.set(Some(now.contains(SEND_APPROVAL)));
+                }
+            })));
+            let report = ws.drain(&[record.name()], false);
+            clock::ON_READ.set(None);
+            clock::LATE.set(false);
+            let report = report.unwrap();
+            let called = root.join("sent").exists();
+            match unused.get() {
+                Some(true) => {
+                    let what = format!("{} at reading {at}", record.data["op"]);
+                    assert!(!called, "{what}: the call started after the hour");
+                    assert!(report.held.contains_key(record.id()), "{what}");
+                    assert_eq!(fs::read(&record.path).unwrap(), before, "{what}");
+                    held += 1;
+                }
+                late => {
+                    assert!(
+                        called && report.synced == [record.id()],
+                        "{}",
+                        json!(report)
+                    );
+                    sent += 1;
+                    if late.is_none() {
+                        break;
+                    }
+                }
+            }
+        }
+        assert!(held > 5 && sent > 1, "{held} {sent}");
+    }
 }

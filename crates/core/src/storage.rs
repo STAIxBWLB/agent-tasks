@@ -170,6 +170,8 @@ impl Workspace {
 
     // Check every existing component, including dangling links and state paths.
     pub(crate) fn checked(&self, relative: impl AsRef<Path>) -> Result<PathBuf> {
+        #[cfg(test)]
+        crate::outbox::clock::read();
         let mut path = self.root.clone();
         for part in relative.as_ref().components() {
             let Component::Normal(name) = part else {
