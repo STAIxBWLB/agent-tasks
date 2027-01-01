@@ -3,7 +3,7 @@ use crate::{
     Workspace,
     outbox::{Claims, Holds, NOT_YET, Record, Replay, SEND_APPROVAL, Unsettled, settlement_failed},
     simulation::Simulation,
-    storage::atomic,
+    storage::{atomic, folded},
     text,
 };
 use anyhow::{Context, Result, bail, ensure};
@@ -102,14 +102,15 @@ impl Ledger {
     }
 
     /// The events that the ledger has for this note, each with its calendar. With
-    /// the real client an entry counts however it spells the path.
+    /// the real client an entry counts however it spells the path, also when the
+    /// note is gone.
     fn events_of(&self, ws: &Workspace, sim: &Simulation, note: &str) -> Vec<(&str, &str)> {
-        let file = sim.live().then(|| ws.identity(note));
+        let file = sim.live().then(|| ws.note_file(note));
         let events = self.0["events"].as_object().unwrap().iter();
         events
             .filter(|(_, entry)| {
                 let path = entry["relPath"].as_str().unwrap();
-                path == note || file.as_ref().is_some_and(|file| ws.identity(path) == *file)
+                path == note || (file.as_ref()).is_some_and(|file| ws.note_file(path).same(file))
             })
             .map(|(event, entry)| (event.as_str(), entry["calendarId"].as_str().unwrap()))
             .collect()
@@ -153,6 +154,69 @@ impl Ledger {
             "calendar note {note:?} already has {} in the ledger, and a note has one event at most.{own} Leave the link of the note and the ledger as they are and keep any record of this note held, until the person has decided which event belongs to the note",
             others.join(" and ")
         );
+    }
+
+    /// Whether the real client may delete the event of `r`. It says what is
+    /// allowed, and holds everything else. `links` has every link of every note.
+    /// Without it they are all read here.
+    fn check_delete(
+        &self,
+        ws: &Workspace,
+        sim: &Simulation,
+        r: &Value,
+        links: Option<&Links>,
+    ) -> Result<()> {
+        let id = r["googleTaskId"].as_str().unwrap();
+        let path = r["taskPath"].as_str().unwrap();
+        ensure!(
+            crate::provider::google_id(id),
+            "{id:?} cannot be a Google ID. {LINKS_STAY}"
+        );
+        let dest = Self::called(sim, r)?;
+        let entry = &self.0["events"][id];
+        ensure!(
+            entry["calendarId"] == dest,
+            "the ledger has no entry for event {id:?} on calendar {dest:?}"
+        );
+        self.check_only_event(ws, sim, path, dest, Some(id))?;
+        let from = entry["relPath"].as_str().unwrap();
+        require_parent(ws, from)?;
+        require_parent(ws, path)?;
+        let linked = match links {
+            Some(links) => links.get(id).cloned().unwrap_or_default(),
+            None => (linked_notes(ws, id)?.into_iter())
+                .map(|(path, _)| path)
+                .collect(),
+        };
+        ensure!(
+            linked.len() < 2,
+            "event {id:?} is linked by {linked:?}. {LINKS_STAY}"
+        );
+        for note in &linked {
+            let doc = read_replay_note(ws, note)?;
+            if let Some(named) = calendar(&doc).filter(|c| !sim.matches_calendar(c, dest)) {
+                bail!("the note at {note:?} links it and names calendar {named:?}. {LINKS_STAY}");
+            }
+            ensure!(
+                cancelled(&doc),
+                "the note at {note:?} links it and is not cancelled. If the event has to go, set status: cancelled in that note"
+            );
+            ws.ensure_unclaimed(&doc)?;
+        }
+        // ponytail: lists the notes again for each delete. Hand the list in if a
+        // plan with many deletes gets slow.
+        for other in all_note_paths(ws)? {
+            let here = |path: &str| {
+                other == path
+                    || (folded(&other) == folded(path)
+                        && ws.note_file(&other).same(&ws.note_file(path)))
+            };
+            ensure!(
+                linked.contains(&other) || !(here(from) || here(path)),
+                "the note at {other:?} does not link it, so the event may still belong to that note. {LINKS_STAY}"
+            );
+        }
+        Ok(())
     }
 
     /// The ID of the calendar that a change is for. The checks and the call both
@@ -374,7 +438,7 @@ impl Ledger {
             // A receipt gives no note a second event. One whose event the ledger
             // has for the note already adds none, whatever else is there.
             let there = (entry["relPath"].as_str())
-                .is_some_and(|path| ws.identity(path) == ws.identity(&target));
+                .is_some_and(|path| ws.note_file(path).same(&ws.note_file(&target)));
             if !there {
                 self.check_only_event(ws, sim, &target, dest, Some(id))?;
             }
@@ -1452,6 +1516,7 @@ fn plan_sync(
         }
     }
     let entries: BTreeMap<_, _> = ledger.0["events"].as_object().unwrap().iter().collect();
+    let mut deletes = Vec::new();
     for (id, e) in entries {
         if live.contains(id) {
             continue;
@@ -1474,7 +1539,8 @@ fn plan_sync(
         if busy(path, Some(id), &superseded) {
             continue;
         }
-        // Publishing it would queue a delete that no drain sends.
+        // Publishing it would queue a delete that no drain sends. The checks need
+        // the whole plan, so the rest of the reason comes below.
         if sim.live() {
             let mut reason = format!(
                 "event {id:?} of calendar note {path:?} is not deleted, and its ledger entry stays. {NOT_YET}"
@@ -1483,6 +1549,13 @@ fn plan_sync(
                 reason += &format!(". {used}");
             } else if let Some(error) = &unreadable {
                 reason += &format!(". A note that cannot be read may still need it: {error}");
+            } else {
+                deletes.push(CalendarAction {
+                    rel_path: path.into(),
+                    action: "delete",
+                    event_id: Some(id.clone()),
+                    payload: None,
+                });
             }
             (holds.reasons).insert(format!("calendarDelete:{id}"), reason);
             continue;
@@ -1529,6 +1602,16 @@ fn plan_sync(
             ledger.check_only_event(ws, sim, path, destination, event)?;
             planned.check_only_event(&view, sim, path, destination, event)
         };
+        for a in &deletes {
+            let draft = a.draft(destination, "");
+            let checked = (ledger.check_delete(ws, sim, &draft, Some(&links)))
+                .and_then(|()| planned.check_delete(&view, sim, &draft, Some(&links_after)));
+            if let Err(error) = checked {
+                let key = format!("calendarDelete:{}", a.event_id.as_ref().unwrap());
+                let reason = holds.reasons.get_mut(&key).unwrap();
+                *reason += &format!(". {error:#}");
+            }
+        }
         let check = |a: &CalendarAction| {
             one_event(&a.rel_path, a.event_id.as_deref())?;
             if let Some(id) = &a.event_id {
@@ -1590,13 +1673,16 @@ fn plan_sync(
     }
     // With the real client a path counts however it is spelled, which needs a
     // look at each file. Here that is once for the whole plan.
-    let taken: BTreeSet<_> = (ledger.0["events"].as_object().unwrap().values())
+    let taken: Vec<_> = (ledger.0["events"].as_object().unwrap().values())
         .filter(|_| sim.live())
-        .map(|entry| ws.identity(entry["relPath"].as_str().unwrap()))
+        .map(|entry| ws.note_file(entry["relPath"].as_str().unwrap()))
         .collect();
     actions.retain(|a| {
         if a.action == "insert"
-            && (!sim.live() || taken.contains(&ws.identity(&a.rel_path)))
+            && (!sim.live() || {
+                let note = ws.note_file(&a.rel_path);
+                taken.iter().any(|entry| entry.same(&note))
+            })
             && let Err(error) = ledger.check_only_event(ws, sim, &a.rel_path, destination, None)
         {
             holds
