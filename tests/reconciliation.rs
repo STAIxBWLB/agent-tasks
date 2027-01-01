@@ -11500,6 +11500,7 @@ mod gws_recovery {
             shipped(root, &[DRAIN, &["--"], names.as_slice()].concat())
         };
         assert_eq!(names().len(), 2);
+        let queued = names();
         stub.mode("server");
         assert_eq!(drain(&names())["synced"], json!([]));
         assert_eq!(stub.calls().len(), 1);
@@ -11518,6 +11519,13 @@ mod gws_recovery {
         let id = row["id"].as_str().unwrap();
         end_refused(root, id, false, NEEDS);
         ends(root, id, true);
+        // What step 5 of the guide compares then: each name is there as it was,
+        // or its record is among the ended ones.
+        for name in queued {
+            let (ended, _) = name.split_once('=').unwrap();
+            let file = root.join(format!(".maru/today/outbox-ended/{ended}.json"));
+            assert!(names().contains(&name) != file.exists(), "{name}");
+        }
         assert_eq!(drain(&names())["synced"].as_array().unwrap().len(), 1);
         assert_eq!(stub.calls().len(), 2);
     }
@@ -11613,7 +11621,7 @@ mod gws_recovery {
         }
         const INSERT: &str = "calendar insert";
         const PATCH: &str = "calendar patch";
-        let breaks: [(&[&str], Break); 11] = [
+        let breaks: [(&[&str], Break); 13] = [
             (
                 &[INSERT, PATCH],
                 ("no approval", |root, id| {
@@ -11644,6 +11652,20 @@ mod gws_recovery {
                 ("the approval of a person", |root, id| {
                     edit(root, id, |r| {
                         r["sendApproval"].as_object_mut().unwrap().remove("plan");
+                    });
+                }),
+            ),
+            (
+                &[INSERT, PATCH],
+                ("an empty plan", |root, id| {
+                    edit(root, id, |r| r["sendApproval"]["plan"] = json!(""));
+                }),
+            ),
+            (
+                &[INSERT, PATCH],
+                ("no fingerprint", |root, id| {
+                    edit(root, id, |r| {
+                        r["sendApproval"]["plan"] = json!("F".repeat(64))
                     });
                 }),
             ),
@@ -11723,6 +11745,12 @@ mod gws_recovery {
                 if !record["webActionId"].is_null() {
                     continue;
                 }
+                // No approval of a person takes the place of the one of a plan.
+                if *what == "no entry any more" {
+                    let args = approve_args(&root, &id, &[]);
+                    let args: Vec<_> = args.iter().map(String::as_str).collect();
+                    shipped_refused(&root, &args, "a reviewed plan queued it");
+                }
                 // What the call may have done is confirmed or given up.
                 if unknown {
                     let remote = if op == INSERT { FOUND } else { SENT };
@@ -11771,6 +11799,44 @@ mod gws_recovery {
                 ends(&root, &id, op == "calendar patch");
             }
         }
+    }
+
+    // Its receipt would wait for every note, so its call does too.
+    #[test]
+    fn a_planned_change_waits_until_every_note_can_be_read() {
+        for op in ["calendar insert", "calendar patch"] {
+            let stub = Stub::new();
+            let (tmp, id) = callable(op, &stub);
+            let root = tmp.path();
+            put_plan_approval(root, &id);
+            put(root, ".maruignore", TWO);
+            put(root, TWO, "---\ntitle: [\n---\n");
+            stays(root, &id, "Repair the frontmatter in");
+            let name = name_of(root, &id);
+            let report = viewed_drain(root, &[&name]);
+            assert!(report["held"][&id].is_string(), "{op}: {report}");
+            put(root, TWO, TIMED);
+            sends_once(root, &id, &name);
+        }
+    }
+
+    // The ID that the record saved is the key of another calendar by now, and the
+    // ledger was replaced by one that has the event there.
+    #[test]
+    fn a_planned_update_goes_only_to_the_calendar_that_was_reviewed() {
+        let stub = Stub::new();
+        let (tmp, id) = callable("calendar patch", &stub);
+        let root = tmp.path();
+        put_plan_approval(root, &id);
+        let config = fs::read_to_string(root.join("workspace.config.yaml")).unwrap();
+        put(root, "workspace.config.yaml", &renamed(&config));
+        let mut ledger = get(root, LEDGER);
+        for entry in ledger["events"].as_object_mut().unwrap().values_mut() {
+            entry["calendarId"] = json!("other@calendar.example.invalid");
+        }
+        save(root, LEDGER, &ledger);
+        stays(root, &id, "names its calendar by the key");
+        ends(root, &id, true);
     }
 
     // Issue #59: the one calendar change that `google approve` takes. The ledger
@@ -14991,18 +15057,26 @@ fn gws_holds_in_the_plan_what_it_could_not_publish() {
         assert_eq!(pending_for(root, OTHER)["taskPath"], OTHER);
     }
 
-    // A note that cannot be read may link any event, so nothing is inserted.
+    // A note that cannot be read may link any event, so nothing is sent.
+    const THREE: &str = "tasks/active/three.md";
+    let mut third = entry(THREE);
+    third["summary"] = json!("Before");
     let tmp = live(
-        &json!({"notes":{(ONE):TIMED,(OTHER):"---\ntitle: [\n---\n"},
-            "ledger":{"schema":1,"events":{"evt-gone":entry(TWO)}}}),
+        &json!({"notes":{(ONE):TIMED,(THREE):linked(TIMED, "evt-three"),
+                (OTHER):"---\ntitle: [\n---\n"},
+            "ledger":{"schema":1,"events":{"evt-gone":entry(TWO),"evt-three":third}}}),
         &stub,
     );
     put(tmp.path(), ".maruignore", OTHER);
     let plan = shipped(tmp.path(), PREVIEW);
     assert_eq!(plan["actions"], json!([]), "{plan}");
     let held = |key: String| plan["held"][&key].as_str().unwrap_or_default();
-    let why = held(format!("calendarInsert:{ONE}"));
-    assert!(why.contains("while a note cannot be read"), "{plan}");
+    for key in [
+        format!("calendarInsert:{ONE}"),
+        "calendarEvent:evt-three".into(),
+    ] {
+        assert!(held(key).contains("while a note cannot be read"), "{plan}");
+    }
     let why = held("calendarDelete:evt-gone".into());
     assert!(
         why.contains(NOT_YET) && why.contains("may still need it"),

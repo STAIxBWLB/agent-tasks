@@ -625,10 +625,12 @@ impl Record {
     fn calendar_approval(&self, sim: &Simulation, ledger: &Ledger) -> bool {
         let plan = &self.data[SEND_APPROVAL]["plan"];
         if self.unbound_update(sim, ledger) {
-            plan.is_null()
-        } else {
-            self.queued_upsert(sim) && plan.is_string() && self.never_sent(sim)
+            return plan.is_null();
         }
+        // As a preview prints it.
+        let hex = |b: u8| matches!(b, b'0'..=b'9' | b'a'..=b'f');
+        let plan = plan.as_str().unwrap_or_default();
+        plan.len() == 64 && plan.bytes().all(hex) && self.queued_upsert(sim) && self.never_sent(sim)
     }
 
     fn approved(&self, sim: &Simulation, ledger: &Ledger) -> bool {
@@ -2521,6 +2523,12 @@ impl Workspace {
                 record.data["googleTaskId"],
                 record.data["calendarId"],
                 record.calendar_hold(&sim)
+            )));
+        }
+        // The event can have lost its entry since the plan was reviewed.
+        if saved && !record.data[SEND_APPROVAL]["plan"].is_null() {
+            return Err(refused(format!(
+                "a reviewed plan queued it, and nothing else approves a change of a plan. {GIVE_UP}"
             )));
         }
         // What is left of the calendar is refused below, whatever its intent and

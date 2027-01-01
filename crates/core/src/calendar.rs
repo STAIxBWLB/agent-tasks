@@ -288,9 +288,11 @@ impl Ledger {
         receipt: Option<&str>,
     ) -> Result<()> {
         let id = r["googleTaskId"].as_str().unwrap();
-        // The ledger shows the calendar of an event that exists. Nothing shows
-        // the one of an insert but its record.
-        let dest = if receipt.is_some() || (id.is_empty() && r["op"] == "calendarUpsert") {
+        // The ledger shows the calendar of an event that exists, but a real call
+        // goes only where the record says. Nothing else shows the one of an
+        // insert.
+        let upsert = r["op"] == "calendarUpsert";
+        let dest = if receipt.is_some() || (upsert && (sim.live() || id.is_empty())) {
             Self::called(sim, r)?
         } else {
             Self::destination(sim, r)?
@@ -386,11 +388,15 @@ impl Ledger {
                 "prepared event has no live timed note at {path:?}. Reconcile the note before replay"
             );
         }
-        if !expected.is_empty() {
+        // A real call waits until every note can be read, because its receipt
+        // would: also an insert, whose event no note can link yet.
+        let call = sim.live() && receipt.is_none();
+        if !expected.is_empty() || call {
             // Checked before any send, while a duplicate link is still harmless.
             // Creating a link needs every note readable. An update of an
-            // existing link does not.
-            let complete = linked.is_none() || receipt.is_some() || r["status"] == "prepared";
+            // existing link in the fixture does not.
+            let complete =
+                linked.is_none() || receipt.is_some() || r["status"] == "prepared" || call;
             let next = "Reconcile the moved or duplicate note with the queued path before replay";
             check_other_backrefs(ws, path, expected, complete, links, next)?;
         }
@@ -1526,13 +1532,12 @@ fn plan_sync(
             if a.action == "adopt" {
                 return Ok(());
             }
-            if let Some(error) = unreadable.as_ref().filter(|_| a.action == "insert") {
-                bail!("no event is inserted while a note cannot be read. {error}");
+            if let Some(error) = &unreadable {
+                bail!("no event is inserted or updated while a note cannot be read. {error}");
             }
             let draft = a.draft(destination, "");
             planned.authorize(&view, sim, &draft, None)?;
-            let links = unreadable.is_none().then_some(&links_after);
-            planned.validate_note(&view, sim, &draft, None, links)?;
+            planned.validate_note(&view, sim, &draft, None, Some(&links_after))?;
             Ok(())
         };
         actions.retain(|a| {
