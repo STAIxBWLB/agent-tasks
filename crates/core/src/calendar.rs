@@ -168,7 +168,7 @@ impl Ledger {
     /// The calendar that the call of this record went to or goes to. An older
     /// version passed a key on, which Google may take for another calendar. A
     /// saved ID can also have become the key of another calendar since.
-    fn called<'a>(sim: &'a Simulation, r: &Value) -> Result<&'a str> {
+    pub fn called<'a>(sim: &'a Simulation, r: &Value) -> Result<&'a str> {
         let dest = Self::destination(sim, r)?;
         ensure!(
             r["calendarId"] == dest,
@@ -243,7 +243,15 @@ impl Ledger {
             "the record holds {id:?} as its event, which cannot be a Google ID"
         );
         // First, so that no text asks for a link on a note with another event.
-        self.check_only_event(ws, sim, path, dest, Some(id))?;
+        if let Err(error) = self.check_only_event(ws, sim, path, dest, Some(id)) {
+            // The event can be one of another calendar all the same.
+            if let Ok(linked) = linked_notes(ws, id)
+                && let Err(other) = check_calendars(&linked, sim, id, dest)
+            {
+                bail!("{error}. Also: {other}");
+            }
+            return Err(error);
+        }
         let owner = live_owner(ws, sim, id, dest, false)?;
         ensure!(
             owner == path,
@@ -833,8 +841,35 @@ fn delete_targets(
     Ok(targets)
 }
 
+// Ignored files are among them too.
+fn linked_notes(ws: &Workspace, id: &str) -> Result<Vec<(String, Document)>> {
+    let mut linked = Vec::new();
+    for path in all_note_paths(ws)? {
+        let doc = read_replay_note(ws, &path)?;
+        if backref(&doc).as_deref() == Some(id) {
+            linked.push((path, doc));
+        }
+    }
+    Ok(linked)
+}
+
+fn check_calendars(
+    linked: &[(String, Document)],
+    sim: &Simulation,
+    id: &str,
+    dest: &str,
+) -> Result<()> {
+    for (path, doc) in linked {
+        if let Some(named) = calendar(doc).filter(|c| !sim.matches_calendar(c, dest)) {
+            bail!(
+                "event {id} at {path:?} targets another calendar: the note names {named:?}, and the change is for {dest:?}. Check the destination before replay"
+            );
+        }
+    }
+    Ok(())
+}
+
 // Both a linked retry and a moved receipt need a unique, live backref.
-// Ignored files participate in this check too.
 // Settling a receipt changes only local files, so an all-day note may own it.
 fn live_owner(
     ws: &Workspace,
@@ -843,21 +878,9 @@ fn live_owner(
     dest: &str,
     settling: bool,
 ) -> Result<String> {
-    let mut linked = Vec::new();
-    for path in all_note_paths(ws)? {
-        let doc = read_replay_note(ws, &path)?;
-        if backref(&doc).as_deref() == Some(id) {
-            linked.push((path, doc));
-        }
-    }
+    let linked = linked_notes(ws, id)?;
     // Of every note first, so that no other reason hides it.
-    for (path, doc) in &linked {
-        if let Some(named) = calendar(doc).filter(|c| !sim.matches_calendar(c, dest)) {
-            bail!(
-                "event {id} at {path:?} targets another calendar: the note names {named:?}, and the change is for {dest:?}. Check the destination before replay"
-            );
-        }
-    }
+    check_calendars(&linked, sim, id, dest)?;
     let mut owner = None;
     for (path, doc) in linked {
         ensure!(
@@ -1406,8 +1429,15 @@ fn plan_sync(
     for (id, path) in &moved {
         ledger.0["events"][id]["relPath"] = json!(path);
     }
+    // With the real client a path counts however it is spelled, which needs a
+    // look at each file. Here that is once for the whole plan.
+    let taken: BTreeSet<_> = (ledger.0["events"].as_object().unwrap().values())
+        .filter(|_| sim.live())
+        .map(|entry| ws.identity(entry["relPath"].as_str().unwrap()))
+        .collect();
     actions.retain(|a| {
         if a.action == "insert"
+            && (!sim.live() || taken.contains(&ws.identity(&a.rel_path)))
             && let Err(error) = ledger.check_only_event(ws, sim, &a.rel_path, destination, None)
         {
             holds

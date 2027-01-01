@@ -182,6 +182,49 @@ impl Record {
             .context("the file of this record was removed while its call ran and cannot be written back. Check permissions and inspect google status before retrying")
     }
 
+    /// Whether the file still holds this record after its call. One that is gone,
+    /// or is as it was `before` the attempt was recorded, is no newer change. After
+    /// a call that was made, neither is another state of the same change. It is
+    /// written back at once, before anything else can fail.
+    fn keep_attempt(&self, ws: &Workspace, before: &str, made: bool) -> bool {
+        if self.unchanged() {
+            return true;
+        }
+        let ours = match self.on_disk() {
+            Some(data) => {
+                let same =
+                    || crate::simulation::intent(&data) == crate::simulation::intent(&self.data);
+                let text = data.to_string();
+                text == before || made && same() && !self.taken_over()
+            }
+            None => self.path.try_exists().is_ok_and(|exists| !exists),
+        };
+        ours && self.save_result(ws).is_ok()
+    }
+
+    /// The call used the approval up, also if the newer file still has it.
+    fn use_up(&self, ws: &Workspace, before: &str) -> Result<()> {
+        let before: Value = serde_json::from_str(before)?;
+        let Some(mut data) = self.on_disk().filter(|_| !self.taken_over()) else {
+            return Ok(());
+        };
+        let approval = |data: &Value| data.get(SEND_APPROVAL).map(Value::to_string);
+        if approval(&data).is_none() || approval(&data) != approval(&before) {
+            return Ok(());
+        }
+        data.as_object_mut().unwrap().remove(SEND_APPROVAL);
+        let path = self.path.clone();
+        Record { path, data }.save(ws)
+    }
+
+    /// Whether the file has become the record of a desktop web action.
+    fn taken_over(&self) -> bool {
+        self.on_disk().is_some_and(|data| {
+            let path = self.path.clone();
+            Record { path, data }.web_action()
+        })
+    }
+
     /// Refuses a record whose change is recorded as applied, also one that no
     /// longer matches its receipt.
     fn check_unsettled(&self, ws: &Workspace, sim: &Simulation) -> Result<()> {
@@ -970,6 +1013,10 @@ impl Record {
             return Ok(Some(result));
         }
         let error = r["lastError"].as_str().unwrap_or_default();
+        // The drain refuses such an insert, so no retry is offered for it.
+        if !sim.live() && self.calendar() && self.new_insert() && !self.effect_unrecorded() {
+            Ledger::called(sim, r)?;
+        }
         if self.link_retry(sim, ledger) {
             bail!(
                 "saved event ID on {id} has no ledger entry or verified receipt. {}",
@@ -3039,6 +3086,8 @@ impl Workspace {
         };
         let mut report = DrainReport::default();
         let mut not_started = Vec::new();
+        // The first record whose file another program changed during its call.
+        let mut overtaken: Option<String> = None;
         let mut holds = Holds::default();
         // Settle every receipt before reserving notes or considering new calls.
         // A failed settlement remains on disk with its receipt for the next run.
@@ -3086,6 +3135,19 @@ impl Workspace {
                     Ok(Replay::Discard) => {
                         record.discard_unsent(self)?;
                         report.discarded.push(id);
+                        continue;
+                    }
+                    // What that change is for is not worked out here, and the
+                    // next drain does it for every record. One that needs no
+                    // call does not wait.
+                    Ok(Replay::LinkedPatch(_) | Replay::Apply { receipt: None, .. })
+                        if overtaken.is_some() =>
+                    {
+                        let first = overtaken.as_deref().unwrap_or_default();
+                        let reason = format!(
+                            "the file of record {first} changed while its call ran, so nothing else was sent. Run google drain --dry-run, which shows the next step of record {id}"
+                        );
+                        report.held.insert(id, reason);
                         continue;
                     }
                     // A note, a retry time or another record can change after
@@ -3148,6 +3210,7 @@ impl Workspace {
                     } else {
                         String::new()
                     };
+                    let before = record.data.to_string();
                     // A real client has no atomic receipt. Leave durable
                     // evidence of the attempt first, so a crash during the
                     // call is held as an unknown outcome, never resent.
@@ -3181,10 +3244,12 @@ impl Workspace {
                     };
                     // Another program can have written the file while the call
                     // ran. Nothing here has changed the record since its save.
-                    replaced = sim.live()
-                        && !self.preview
-                        && record.path.try_exists().unwrap_or(true)
-                        && !record.unchanged();
+                    let made = matches!(called, Ok(Called::Done(_)));
+                    replaced =
+                        sim.live() && !self.preview && !record.keep_attempt(self, &before, made);
+                    if replaced {
+                        overtaken = Some(id.clone());
+                    }
                     let known = match &called {
                         Ok(Called::Failed { error, .. }) => crate::provider::outcome(error),
                         // Only a failed settlement holds the record now.
@@ -3192,7 +3257,12 @@ impl Workspace {
                     };
                     match known {
                         Some(known) => {
-                            report.called.insert(id.clone(), known.to_owned());
+                            let also = if replaced {
+                                ". The file of the record changed while the call ran"
+                            } else {
+                                ""
+                            };
+                            report.called.insert(id.clone(), format!("{known}{also}"));
                         }
                         None => not_started.push(id.clone()),
                     }
@@ -3248,16 +3318,17 @@ impl Workspace {
                         record.data["updatedAt"] = json!(Utc::now().to_rfc3339());
                         // Another change in the file stays if this call had no
                         // effect. Without the evidence of one that may have had
-                        // one, the change could be sent twice.
-                        let newer = replaced
-                            && record.data["lastError"]
-                                .as_str()
-                                .is_some_and(crate::provider::refused)
-                            && record.on_disk().is_none_or(|now| {
-                                crate::simulation::intent(&now)
-                                    != crate::simulation::intent(&record.data)
-                            });
-                        if !newer {
+                        // one, the change could be sent twice. atask never sends
+                        // or writes a record of the desktop.
+                        let error = record.data["lastError"].as_str().unwrap_or_default();
+                        if replaced && (crate::provider::refused(error) || record.taken_over()) {
+                            let reason = format!(
+                                "{error}. The file of record {id} changed while the call ran, so its new state was kept"
+                            );
+                            record.use_up(self, &before)?;
+                            report.failed.retain(|failed| *failed != id);
+                            report.held.insert(id, reason);
+                        } else {
                             record.save_result(self)?;
                         }
                         continue;
