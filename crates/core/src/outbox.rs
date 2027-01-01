@@ -1537,6 +1537,13 @@ fn after_a_call(id: &str) -> String {
     )
 }
 
+/// For a delete that passes its checks only since the drain began.
+fn held_at_the_start(id: &str) -> String {
+    format!(
+        "this delete was held when the drain began, so it is not sent in the same drain. What held it has ended since then, for example with a receipt that settled first, so there is nothing to repair. Run google drain --dry-run after the drain, which shows the next step of record {id}"
+    )
+}
+
 const SETTLEMENT_FAILED: &str = "receipt saved but local settlement failed";
 
 pub(crate) fn settlement_failed(record: &Record, error: &anyhow::Error) -> Reason {
@@ -3359,7 +3366,10 @@ impl Workspace {
                     Ok(Replay::Apply { receipt: None, .. })
                         if before_receipts.contains_key(&id) =>
                     {
-                        Err(before_receipts[&id].clone().into())
+                        // Nothing holds it any more, so the old reason is no
+                        // longer true. Its notes still are looked at for a claim.
+                        let why = before_receipts[&id].clone().map(|_| held_at_the_start(&id));
+                        Err(why.into())
                     }
                     Ok(replay @ (Replay::LinkedPatch(_) | Replay::Apply { receipt: None, .. })) => {
                         record.check_send(self, &sim, &ledger, || Ok(replay))

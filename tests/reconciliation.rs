@@ -11658,10 +11658,22 @@ mod gws_recovery {
         fs::remove_file(root.join(UPPER)).unwrap();
         let calls = stub.calls().len();
         let names = [name_of(root, &gone), name_of(root, &other)];
+        {
+            let (_outer, root) = copy(root);
+            let claimed = linked(&note, "evt-b").replacen("---\n", "---\ntaskId: t1\n", 1);
+            put(&root, LOWER, &claimed);
+            let claim = json!({"taskId":"t1","taskPath":LOWER,"lifecycle":"active"});
+            save(&root, ".maru/task-execution/t1.json", &claim);
+            let report = viewed_drain(&root, &[&names[0], &names[1]]);
+            let why = report["held"][&other].as_str().unwrap();
+            assert!(why.contains("execution claim"), "{why}");
+        }
         let report = viewed_drain(root, &[&names[0], &names[1]]);
         assert_eq!(report["synced"], json!([gone]), "{report}");
         let why = report["held"][&other].as_str().unwrap();
-        assert!(why.contains("one event at most"), "{why}");
+        // Its first reason is no longer true, and nothing is left to repair.
+        assert!(why.contains("held when the drain began"), "{why}");
+        assert!(!why.contains("one event at most"), "{why}");
         assert_eq!(stub.calls().len(), calls);
         sends_once(root, &other, &name_of(root, &other));
         assert_eq!(get(root, LEDGER)["events"], json!({}));
