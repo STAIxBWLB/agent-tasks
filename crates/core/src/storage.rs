@@ -266,6 +266,9 @@ mod tests {
             assert_eq!(folded(a), folded(b));
             assert_eq!(folded(a), folded(&split));
         }
+        // It also joins paths that a volume can keep apart. "A note with two events"
+        // in docs/live-run.md gives the rule, this pair and `Größe.md`.
+        assert_eq!(folded("i.md"), folded("ı.md"));
         assert_ne!(folded("tasks/a.md"), folded("tasks/b.md"));
         assert_ne!(folded("tasks/a.md"), folded("calendar/a.md"));
     }

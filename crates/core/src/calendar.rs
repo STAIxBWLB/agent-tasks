@@ -16,6 +16,7 @@ use serde_json::{Value, json};
 use std::{
     collections::{BTreeMap, BTreeSet},
     fs,
+    path::Path,
 };
 use walkdir::WalkDir;
 
@@ -70,9 +71,26 @@ impl Ledger {
         if ws.preview {
             return Ok(());
         }
+        self.write(&ws.checked(LEDGER)?)
+    }
+    /// Save what a plan changes in the ledger, see `check_read`.
+    fn publish(&self, ws: &Workspace, read: &Option<Vec<u8>>) -> Result<()> {
         let path = ws.checked(LEDGER)?;
+        Self::check_read(ws, read)?;
+        self.write(&path)
+    }
+    /// `read` is the file as it was before the plan loaded it. A program that does
+    /// not take the workspace lock can have written it during the scan.
+    fn check_read(ws: &Workspace, read: &Option<Vec<u8>>) -> Result<()> {
+        ensure!(
+            ws.file_bytes(LEDGER)? == *read,
+            "another program changed {LEDGER} while atask checked the plan, so nothing was queued and that change stays. Make sure that nothing else writes to the workspace, then review a new calendar sync --dry-run"
+        );
+        Ok(())
+    }
+    fn write(&self, path: &Path) -> Result<()> {
         atomic(
-            &path,
+            path,
             &serde_json::to_vec_pretty(&self.0)?,
             !path.try_exists()?,
         )
@@ -1887,6 +1905,8 @@ impl Workspace {
             "MCP publishes a calendar plan only on an offline fixture, so nothing was queued or changed. With provider: gws a person publishes the plan they reviewed, as \"Publishing a plan\" in docs/live-run.md says"
         );
         let (_, dest) = sim.destination(requested)?;
+        // Before the load, so that no change can fall between the two.
+        let read = self.file_bytes(LEDGER)?;
         let mut ledger = Ledger::load(self)?;
         let records = self.records()?;
         let claimed = |error| Claims::read(self).refusal(self, &sim, error);
@@ -1947,17 +1967,132 @@ impl Workspace {
             queue.push(record);
         }
         // The scan and every draft were validated under the same workspace lock.
+        // An editor does not take it. So look before the first change, and once more
+        // right before the ledger is replaced.
+        if ledger_changed {
+            Ledger::check_read(self, &read)?;
+        }
         for record in &records {
             if plan.superseded.contains(record.id()) {
                 record.discard_unsent(self)?;
             }
         }
         if ledger_changed {
-            ledger.save(self)?;
+            ledger.publish(self, &read)?;
         }
         for record in queue {
             self.enqueue(&record)?;
         }
         Ok(plan)
+    }
+}
+
+// Another program writes the ledger before each reading of a publication in turn.
+// What it wrote is still there afterwards, and a refusal queues nothing.
+#[test]
+fn a_publication_keeps_what_another_program_writes_to_the_ledger() {
+    use crate::outbox::clock::ON_READ;
+    use std::{cell::Cell, rc::Rc};
+    const DEST: &str = "team@example.com";
+    let timed =
+        |link: &str| format!("---\ntitle: A\ncalendarStart: '2026-07-21T10:00:00Z'\n{link}---\n");
+    let values = json!({"summary":"A","startIso":"2026-07-21T19:00:00+09:00",
+        "endIso":"2026-07-21T20:00:00+09:00","timeZone":"Asia/Seoul"});
+    let entry = |path: &str| json!({"calendarId":DEST,"relPath":path,"payload":values});
+    let moved = json!({"schema":1,"events":{"evt":entry("tasks/active/old.md"),
+        "two":entry("tasks/active/two.md")}});
+    // With and without the real client: a move, an event that the ledger does not
+    // have yet, and on the fixture a delete that the plan drops.
+    for (live, ledger, dropped) in [
+        (true, Some(&moved), false),
+        (false, Some(&moved), false),
+        (false, Some(&moved), true),
+        (true, None, false),
+        (false, None, false),
+    ] {
+        let (mut refused, mut published, mut kept) = (0, 0, 0);
+        for at in 1.. {
+            let dir = tempfile::tempdir().unwrap();
+            let root = dir.path();
+            for name in [".maru/today/outbox", "tasks/active", "calendar"] {
+                fs::create_dir_all(root.join(name)).unwrap();
+            }
+            fs::write(root.join(".maru/atask.lock"), "").unwrap();
+            let mut config = json!({"task_management":{"gws_binary":"fake-gws",
+                "timezone":"Asia/Seoul","google":{"calendar":{"default_calendar":"team",
+                    "calendars":{"team":{"id":DEST}}}}}});
+            if live {
+                config["task_management"]["provider"] = json!("gws");
+                config["task_management"]["gws_binary"] = json!(std::env::current_exe().unwrap());
+            } else {
+                let state = json!({"schema":"atask.fake.v1","calls":[]});
+                fs::write(root.join("atask-fixture.json"), state.to_string()).unwrap();
+            }
+            fs::write(root.join("workspace.config.yaml"), config.to_string()).unwrap();
+            fs::write(root.join("tasks/active/new.md"), timed("")).unwrap();
+            for (path, id) in [("a", "evt"), ("two", "two")] {
+                let link = format!("calendarEventId: {id}\n");
+                fs::write(root.join(format!("tasks/active/{path}.md")), timed(&link)).unwrap();
+            }
+            let file = root.join(LEDGER);
+            if let Some(ledger) = ledger {
+                fs::write(&file, ledger.to_string()).unwrap();
+            }
+            if dropped {
+                let record = json!({"id":"d","op":"calendarDelete","googleTaskId":"two",
+                    "taskPath":"tasks/active/two.md","calendarId":DEST,"status":"ready","attempts":0});
+                fs::write(root.join(".maru/today/outbox/d.json"), record.to_string()).unwrap();
+            }
+            let ws = Workspace::open_fixture(root).unwrap();
+            let plan = ws.calendar_sync(None, false, None).unwrap();
+            assert_eq!(plan.superseded.contains("d"), dropped);
+            let fired = Rc::new(Cell::new(false));
+            let (fire, path, mut reads) = (fired.clone(), file.clone(), 0);
+            ON_READ.set(Some(Box::new(move || {
+                reads += 1;
+                if reads == at {
+                    let mut now: Value = match fs::read(&path) {
+                        Ok(raw) => serde_json::from_slice(&raw).unwrap(),
+                        Err(_) => json!({"schema":1,"events":{}}),
+                    };
+                    now["mark"] = json!("kept");
+                    fs::write(&path, now.to_string()).unwrap();
+                    fire.set(true);
+                }
+            })));
+            let result = ws.calendar_sync(None, true, Some(&plan.fingerprint));
+            ON_READ.set(None);
+            let what = format!("live {live}, dropped {dropped}, reading {at}");
+            let now: Value = serde_json::from_slice(&fs::read(&file).unwrap()).unwrap();
+            assert_eq!(now["mark"] == "kept", fired.get(), "{what}");
+            let records = ws.records().unwrap();
+            let queued = records.iter().filter(|r| r.id() != "d").count();
+            let path = &now["events"]["evt"]["relPath"];
+            match result {
+                Ok(_) => {
+                    assert_eq!((path, queued), (&json!("tasks/active/a.md"), 1), "{what}");
+                    published += 1;
+                }
+                Err(error) => {
+                    let error = error.to_string();
+                    assert!(fired.get(), "{what}: {error}");
+                    // The real client also refuses the plan of another ledger.
+                    let late = error.starts_with("another program changed");
+                    assert!(
+                        late || live && error.contains("no longer the one"),
+                        "{error}"
+                    );
+                    assert!(path != "tasks/active/a.md" && queued == 0, "{what}");
+                    refused += usize::from(late);
+                    kept += usize::from(late && records.iter().any(|r| r.id() == "d"));
+                }
+            }
+            if !fired.get() {
+                break;
+            }
+        }
+        assert!(refused > 5 && published > 1, "{refused} {published}");
+        // Only a change after the first look finds the dropped record gone.
+        assert_eq!(kept, if dropped { refused - 2 } else { 0 });
     }
 }
