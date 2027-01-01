@@ -70,11 +70,13 @@ Go on only if it prints nothing. An error that one of the two directories does n
 
 ## Checking for notes with two names
 
-No note under `tasks/` and `calendar/` may have a second name, as a hard link gives it. atask compares the paths of notes, not the files behind them, so it takes each name there as a note of its own: a plan can then add the same event twice, for example. When atask writes into such a note, the names become two separate files, only one of them gets the change, and the command below no longer finds them. An editor can do the same, or change both. Where this document speaks of the same file under two paths, it means a volume that ignores case or the Unicode form, not a hard link.
+No note under `tasks/` and `calendar/` may have a second name, as a hard link gives it. atask compares the paths of notes, not the files behind them, so it takes each name there as a note of its own: a plan can then add the same event twice, for example. When atask writes into such a note, the names become two separate files, only one of them gets the change, and the command below may no longer find them. An editor can do the same, or change both. Where this document speaks of the same file under two paths, it means a volume that ignores case or the Unicode form, not a hard link.
 
 So look for such notes, with the app closed and every sync and pull stopped, from the workspace root:
 
     find tasks calendar -type f -iname '*.md' -links +1
+
+It does not see a note outside these folders. So run it again each time a step has you put a note back, right after the move and before anything else.
 
 Go on only if it prints nothing. An error that one of the two directories does not exist is fine if this workspace has never had it. With anything in the output, or another error, nothing is settled, approved or published, and every record that is held stays held. Do not edit, move or remove any of the names, whatever a reason or a step below says, and stop until the person decides. The command does not show where the other name is, and atask cannot tell which one is the note: without the right one, a plan can list the delete of its event, or a task is no longer in its list.
 

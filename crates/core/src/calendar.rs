@@ -2023,6 +2023,7 @@ fn a_publication_keeps_what_another_program_writes_to_the_ledger() {
         // Only the bytes differ, not what they say.
         (true, Some(&moved), false, "space"),
         (false, Some(&moved), false, "space"),
+        (false, Some(&moved), true, "space"),
     ] {
         let (aside, space) = (change == "aside", change == "space");
         let (mut refused, mut published, mut kept) = (0, 0, 0);
