@@ -355,8 +355,8 @@ impl Gws {
         let deadline = Instant::now() + self.timeout;
         let status = finished(&mut child, deadline);
         // The call is over once the client exits. Whatever it left running may
-        // still apply the change or fail to, so it is stopped and nothing that
-        // was printed settles the call.
+        // still apply the change or fail to, so it is stopped at once and
+        // nothing that was printed settles the call.
         let exited = status.is_some();
         if !exited
             || outlived(
@@ -411,7 +411,15 @@ fn finished(child: &mut std::process::Child, deadline: Instant) -> Option<ExitSt
 fn outlived(child: &std::process::Child, #[cfg(windows)] job: &Option<job::Job>) -> bool {
     #[cfg(unix)]
     {
-        group_outlived(|| group_error(child))
+        // macOS answers EPERM for a moment while every process of the group
+        // has ended but one is not collected yet. A process atask may not
+        // signal gives the same answer, so a group that keeps it for about two
+        // seconds is running. No such group is final, however late it comes.
+        within_two_seconds(|| match group_error(child) {
+            Some(libc::EPERM) if cfg!(target_os = "macos") => None,
+            error => Some(error != Some(libc::ESRCH)),
+        })
+        .unwrap_or(true)
     }
     #[cfg(windows)]
     {
@@ -422,22 +430,6 @@ fn outlived(child: &std::process::Child, #[cfg(windows)] job: &Option<job::Job>)
         let _ = child;
         true
     }
-}
-
-/// Whether the group still has a member, by the errors `ask` gives for it. One
-/// first seen without any after two seconds may have lost its last member
-/// late, so it counts as running, like an exit that `finished` sees too late.
-#[cfg(unix)]
-fn group_outlived(mut ask: impl FnMut() -> Option<i32>) -> bool {
-    let asked = Instant::now();
-    // macOS answers EPERM for a moment while every process of the group has
-    // ended but one is not collected yet. A process atask may not signal gives
-    // the same answer, so a group that keeps it is running.
-    within_two_seconds(|| match ask() {
-        Some(libc::EPERM) if cfg!(target_os = "macos") => None,
-        error => Some(error != Some(libc::ESRCH) || asked.elapsed() >= Duration::from_secs(2)),
-    })
-    .unwrap_or(true)
 }
 
 /// Whether the call's process group has no member left. Any answer but "no
@@ -1159,19 +1151,6 @@ mod tests {
             assert_eq!(outlived(&child), !collected);
             assert_eq!(collect.join().unwrap(), collected);
             assert_eq!(child.wait().is_ok(), !collected);
-        }
-    }
-
-    // A pause of atask must not hide a process that ended late.
-    #[cfg(unix)]
-    #[test]
-    fn a_group_first_seen_gone_after_two_seconds_counts_as_running() {
-        for (pause, running) in [(0, false), (2_000, true)] {
-            let outlived = group_outlived(|| {
-                thread::sleep(Duration::from_millis(pause));
-                Some(libc::ESRCH)
-            });
-            assert_eq!(outlived, running, "{pause} ms");
         }
     }
 
