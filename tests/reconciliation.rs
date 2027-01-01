@@ -7681,14 +7681,17 @@ mod gws_recovery {
         unconfirmed(root, &id, PLAIN, "receipt event evt-odd has a conflicting");
         let (_outer, after) = copy(root);
         ends(&after, &id, true);
-        // An entry can spell the path in another way, where that is one file.
+        // An entry can spell the path in another way. It counts for the note unless
+        // it has a file of its own.
         let other = "tasks/active/ONE.md";
+        let one_file = root.join(other).exists();
         for ledger in [entry(other), foreign(other)] {
             save(root, LEDGER, &ledger);
-            if root.join(other).exists() {
-                unconfirmed(root, &id, FOUND, &second(ONE));
-            } else {
+            unconfirmed(root, &id, FOUND, &second(ONE));
+            if !one_file {
+                put(root, other, TIMED);
                 settles(root, &id, FOUND).unwrap();
+                fs::remove_file(root.join(other)).unwrap();
             }
         }
         fs::remove_file(root.join(LEDGER)).unwrap();
