@@ -462,7 +462,12 @@ impl Record {
 
     // A saved ID without a binding remains unfinished in every unsynced
     // state. Only an empty-ID insert needs evidence of an attempted call.
-    fn unfinished_insert(&self, ws: &Workspace, sim: &Simulation, ledger: &Ledger) -> bool {
+    pub(crate) fn unfinished_insert(
+        &self,
+        ws: &Workspace,
+        sim: &Simulation,
+        ledger: &Ledger,
+    ) -> bool {
         let r = &self.data;
         if r["status"] == "synced" {
             return false;
@@ -1830,11 +1835,13 @@ impl Holds {
         blocker.map(|(_, why)| why)
     }
 
+    /// `tried` has the reasons of the receipts that this run could not settle.
     pub fn inspect<'a>(
         ws: &Workspace,
         sim: &Simulation,
         ledger: &Ledger,
         records: impl IntoIterator<Item = &'a Record>,
+        tried: &BTreeMap<String, Reason>,
     ) -> Self {
         let mut holds = Self {
             claims: Claims::read(ws),
@@ -1900,6 +1907,9 @@ impl Holds {
                 let saved_task = r["op"] == "upsert" && !record.new_insert();
                 let reason = if let Some(reason) = missing {
                     reason
+                } else if let Some(reason) = tried.get(id) {
+                    // Only the attempt shows that a result cannot be written.
+                    reason.clone()
                 } else if saved_task
                     && r["status"] == "syncing"
                     && web.is_none()
@@ -2835,7 +2845,7 @@ impl Workspace {
             .filter(|r| r.data["status"] != "synced")
             .filter_map(|r| Unsettled::new(self, sim, r))
             .collect();
-        let mut holds = Holds::inspect(self, sim, ledger, records);
+        let mut holds = Holds::inspect(self, sim, ledger, records, &BTreeMap::new());
         holds.share_waits(&unsettled, self, sim, ledger, records);
         let record = &records[at];
         self.replay_or_wait(&unsettled, sim, ledger, record, holds.reason(record))
@@ -2846,7 +2856,7 @@ impl Workspace {
         let sim = Simulation::open(self, true)?;
         let records = self.records()?;
         let ledger = Ledger::load(self)?;
-        let holds = Holds::inspect(self, &sim, &ledger, &records);
+        let holds = Holds::inspect(self, &sim, &ledger, &records, &BTreeMap::new());
         let mut record = records
             .into_iter()
             .find(|r| r.id() == id)
@@ -3332,7 +3342,7 @@ impl Workspace {
         // A failed settlement remains on disk with its receipt for the next run.
         for receipts in [true, false] {
             if !receipts {
-                holds = Holds::inspect(self, &sim, &ledger, &records);
+                holds = Holds::inspect(self, &sim, &ledger, &records, &report.held);
                 holds.share_waits(&unsettled, self, &sim, &ledger, &records);
             }
             for record in &mut records {

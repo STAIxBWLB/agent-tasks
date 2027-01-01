@@ -3108,7 +3108,13 @@ fn receipt_resumes_failed_task_and_calendar_binding_without_repeating_the_effect
         if calendar {
             assert!(!root.join(LEDGER).exists());
         }
-        held(root, "b", "insert a");
+        // The insert behind it repeats why the receipt could not be settled.
+        let report = held(root, "b", "receipt saved but local settlement failed");
+        let why = report["held"]["a"].as_str().unwrap();
+        assert_eq!(
+            report["held"]["b"],
+            format!("insert a remains unresolved. {why}")
+        );
         assert_eq!(state, get(root, STATE));
         put(root, ONE, TIMED);
         assert_eq!(ok(root, DRAIN)["synced"], json!(["a", "b"]));
@@ -12853,6 +12859,28 @@ mod gws_recovery {
         }
     }
 
+    // A receipt makes new work wait only while its own insert is unfinished.
+    #[test]
+    fn a_new_note_waits_only_for_the_receipt_of_an_unfinished_insert() {
+        for (op, action) in [
+            ("calendar insert", "pending"),
+            ("calendar unbound", "pending"),
+            ("calendar update", "insert"),
+            ("calendar delete", "insert"),
+        ] {
+            let stub = Stub::new();
+            let (tmp, id) = callable(op, &stub);
+            let root = tmp.path();
+            put(root, TWO, TIMED);
+            leave_receipt(root, &id, SENT);
+            let plan = ok(root, PREVIEW);
+            let mut rows = plan["actions"].as_array().unwrap().iter();
+            let row = rows.find(|a| a["relPath"] == TWO).unwrap();
+            assert_eq!(row["action"], action, "{op}: {plan}");
+            assert!(stub.calls().is_empty(), "{op}");
+        }
+    }
+
     // A later insert repeats why the receipt before it does not settle, also
     // where only the later one is named and the view has no row for the first.
     #[test]
@@ -12982,6 +13010,50 @@ mod gws_recovery {
         let why = waits(root, "a", "task");
         assert!(why.contains("task relinked"), "{why}");
         assert!(stub.calls().is_empty());
+
+        // A receipt that passes its checks and then cannot be written.
+        for calendar in [true, false] {
+            let stub = Stub::new();
+            let tmp = live(&json!({"notes":{(ONE):TIMED,(TWO):TIMED}}), &stub);
+            let root = tmp.path();
+            let field = ["googleTaskId", "calendarEventId"][usize::from(calendar)];
+            let mut first = insert_record(calendar, "a", ONE);
+            let mut second = insert_record(calendar, "later", TWO);
+            if calendar {
+                first["calendarId"] = json!(DEFAULT);
+                second["calendarId"] = json!(DEFAULT);
+            }
+            save(root, &record_path("a"), &first);
+            leave_receipt(root, "a", "made");
+            let note = TIMED.replacen("---\n", &format!("---\ntaskId: t1\n{field}: &no ''\n"), 1);
+            put(root, ONE, &note);
+            later(root, second);
+
+            for (claimed, text) in [
+                (false, "local settlement failed"),
+                (true, "execution claim"),
+            ] {
+                if claimed {
+                    let claim = json!({"taskId":"t1","taskPath":ONE,"lifecycle":"active"});
+                    save(root, FILE, &claim);
+                }
+                let names = ["a", "later"].map(|id| name_of(root, id));
+                let held = viewed_drain(root, &[&names[0], &names[1]])["held"].clone();
+                let why = held["a"].as_str().unwrap();
+                assert!(why.contains(text), "{field}: {held}");
+                let expected = format!("insert a remains unresolved. {why}");
+                assert_eq!(held["later"], expected, "{field}");
+                if calendar {
+                    let plan = &ok(root, PREVIEW)["held"];
+                    assert_eq!(plan, &json!({"a":why,"later":pointer("later")}));
+                }
+                // A drain that leaves the receipt out does not try to write it.
+                let alone = viewed_drain(root, &[&names[1]])["held"]["later"].clone();
+                let step = ["google drain --dry-run --settle-only", text][usize::from(claimed)];
+                assert!(alone.as_str().unwrap().contains(step), "{field}: {alone}");
+            }
+            assert!(stub.calls().is_empty());
+        }
     }
 
     // Only the ID that the person gives tells where the note of an insert is now.

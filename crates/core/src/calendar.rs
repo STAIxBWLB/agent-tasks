@@ -1357,12 +1357,17 @@ fn plan_sync(
     // would read every note again.
     let events = || records.iter().filter(|r| r.calendar());
     let left = events().filter(|r| !settled.contains(r.id()) && !drains(r));
-    let mut holds = Holds::inspect(&view, sim, &after, left);
+    let mut holds = Holds::inspect(&view, sim, &after, left, &failed);
     holds.reasons.extend(failed);
     // New work still waits for every unfinished insert, settled or not.
-    let insert_waits = Holds::inspect(ws, sim, ledger, events())
-        .calendar_insert
-        .is_some();
+    // For a receipt one check decides that. Its reason would take another
+    // reading of all notes.
+    let (receipts, others): (Vec<_>, Vec<_>) =
+        (pending.iter().copied()).partition(|r| sim.has_receipt(r.id()));
+    let insert_waits = (receipts.iter()).any(|r| r.unfinished_insert(ws, sim, ledger))
+        || Holds::inspect(ws, sim, ledger, others, &BTreeMap::new())
+            .calendar_insert
+            .is_some();
     // Reserve every event a stored receipt names. A receipt that no longer
     // matches its record can name one too, whatever the record says now. An
     // independent adoption must not publish an unverified binding.
