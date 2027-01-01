@@ -8620,6 +8620,35 @@ mod gws_recovery {
             let why = held_reason(&report, &format!("calendarEvent:{ODD}")).unwrap();
             assert!(why.contains(says), "{calendar:?}: {why}");
         }
+        // The delete says so when its note names another calendar.
+        let entry = parse(TRACKED)["ledger"]["events"]["evt-a"].clone();
+        for (calendar, foreign) in [
+            ("", false),
+            ("team", false),
+            (DEFAULT, false),
+            ("other", true),
+            ("person@example.invalid", true),
+        ] {
+            let named = match calendar {
+                "" => String::new(),
+                name => format!("calendarId: {name}\n"),
+            };
+            let note = format!("---\nstatus: cancelled\ncalendarEventId: evt-a\n{named}");
+            let note = TIMED.replacen("---\n", &note, 1);
+            let mut events = json!({"evt-a":entry});
+            events["evt-a"]["relPath"] = json!(ONE);
+            let ledger = json!({"schema":1,"events":events});
+            let tmp = live(&json!({"notes":{(ONE):note},"ledger":ledger}), &stub);
+            for collided in [false, true] {
+                if collided {
+                    collide(tmp.path());
+                }
+                let report = shipped(tmp.path(), PREVIEW);
+                let why = held_reason(&report, "calendarDelete:evt-a").unwrap();
+                let says = why.contains(&format!("names calendar {calendar:?}"));
+                assert_eq!(says, foreign, "{calendar:?}, {collided}: {why}");
+            }
+        }
     }
 
     // Only the desktop app may change a claimed note, so the claim is named
@@ -15265,8 +15294,62 @@ fn gws_counts_the_event_of_a_gone_note_under_every_spelling() {
             assert_eq!(why.contains("one event at most"), holds, "{plan}");
             let changes = &plan["counts"][if own { "patches" } else { "inserts" }];
             assert_eq!(changes, if holds { 0 } else { 1 }, "{plan}");
+            // The delete names the note by the other path. A claim on the note is
+            // found under it, but not where each path has a file of its own.
+            let root = tmp.path();
+            put(root, TEXT, &note.replacen("---\n", "---\ntaskId: t1\n", 1));
+            let claim = json!({"taskId":"t1","taskPath":TEXT,"lifecycle":"active"});
+            save(root, ".maru/task-execution/t1.json", &claim);
+            let claimed = || {
+                let plan = shipped(root, PREVIEW);
+                let why = plan["held"]["calendarDelete:evt-gone"].as_str();
+                why.unwrap().contains("execution claim")
+            };
+            assert_eq!(claimed(), holds, "{own}, {other}");
+            if !root.join(other).exists() {
+                put(root, other, "---\ntitle: Other\n---\n");
+                assert!(!claimed(), "{own}, {other}");
+            }
         }
     }
+}
+
+// Receipts of two files settle on their own, also if one of the files is gone and
+// the path of the other could be a spelling of it.
+#[cfg(unix)]
+#[test]
+fn gws_orders_receipts_by_the_files_that_are_there() {
+    use gws_stub::*;
+    const UPPER: &str = "tasks/active/ONE.md";
+    let entry = |path: &str| {
+        let mut entry = parse(TRACKED)["ledger"]["events"]["evt-a"].clone();
+        entry["relPath"] = json!(path);
+        entry
+    };
+    let stub = Stub::new();
+    let notes = json!({(ONE):linked(TIMED, "evt-a"),(UPPER):linked(TIMED, "evt-b")});
+    let events = json!({"evt-a":entry(ONE),"evt-b":entry(UPPER)});
+    let case = json!({"notes":notes,"ledger":{"schema":1,"events":events}});
+    let tmp = live(&case, &stub);
+    let root = tmp.path();
+    if fs::read_to_string(root.join(ONE)).unwrap() != notes[ONE] {
+        return; // one file on this volume
+    }
+    let plan = shipped(root, PREVIEW);
+    shipped(root, &publish_reviewed(&plan));
+    let records = shipped(root, STATUS);
+    let mut records = records.as_array().unwrap().clone();
+    assert_eq!(records.len(), 2);
+    records.sort_by_key(|r| r["id"].as_str().unwrap().to_owned());
+    for r in &records {
+        let id = r["id"].as_str().unwrap();
+        leave_receipt(root, id, r["googleTaskId"].as_str().unwrap());
+    }
+    fs::remove_file(root.join(records[0]["taskPath"].as_str().unwrap())).unwrap();
+    let later = records[1]["id"].as_str().unwrap();
+    let report = viewed(root, SETTLE_ONLY, &[&name_of(root, later)]);
+    assert_eq!(report["synced"], json!([later]), "{report}");
+    assert!(stub.calls().is_empty());
 }
 
 // The fixture takes two paths as one only where the volume does. So a receipt of

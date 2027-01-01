@@ -4,7 +4,7 @@ use crate::{
     calendar::{Ledger, NoteEdit, all_note_paths},
     provider::Called,
     simulation::Simulation,
-    storage::atomic,
+    storage::{atomic, folded},
     text,
 };
 use anyhow::{Context, Result, bail, ensure};
@@ -1574,10 +1574,28 @@ impl Claims {
     }
 
     // Texts quote every note they name, so a claimed one is found in them too.
-    fn first(&self, reason: &str, concerns: impl Fn(&Claim) -> bool) -> Option<String> {
+    // With the real client a reason can name a note that is gone by another
+    // spelling of this path.
+    // ponytail: a spelling that `{:?}` escapes is only found literally. Hand the
+    // paths in beside the reason if that matters.
+    fn first(
+        &self,
+        ws: &Workspace,
+        sim: &Simulation,
+        reason: &str,
+        concerns: impl Fn(&Claim) -> bool,
+    ) -> Option<String> {
+        let named = |c: &Claim| {
+            reason.contains(&format!("{:?}", c.path))
+                || sim.live() && {
+                    let (note, folds) = (ws.note_file(&c.path), folded(&c.path));
+                    (reason.split('"'))
+                        .any(|path| folded(path) == folds && ws.note_file(path).same(&note))
+                }
+        };
         let mut claims = self.0.iter();
         claims
-            .find(|c| concerns(c) || reason.contains(&format!("{:?}", c.path)))
+            .find(|c| concerns(c) || named(c))
             .map(|c| c.refusal.clone())
     }
 
@@ -1607,7 +1625,7 @@ impl Claims {
         let list = record.data["googleTaskListId"].as_str();
         let items = record.items(sim);
         let calendar = record.data["calendarId"].as_str();
-        self.first(reason, |c| {
+        self.first(ws, sim, reason, |c| {
             if confirmable {
                 return false;
             }
@@ -1640,8 +1658,8 @@ impl Claims {
     }
 
     /// For a refusal that belongs to no record.
-    pub fn refusal(&self, error: anyhow::Error) -> anyhow::Error {
-        let claim = self.first(&format!("{error:#}"), |_| false);
+    pub fn refusal(&self, ws: &Workspace, sim: &Simulation, error: anyhow::Error) -> anyhow::Error {
+        let claim = self.first(ws, sim, &format!("{error:#}"), |_| false);
         claim.map_or(error, |claim| Claimed(claim).into())
     }
 
@@ -1667,7 +1685,7 @@ impl Claims {
                 Some((_, event)) => c.links(sim, event, Some(calendar)),
                 None => false,
             };
-            if let Some(claim) = self.first(reason, concerns) {
+            if let Some(claim) = self.first(ws, sim, reason, concerns) {
                 *reason = claim;
             }
         }

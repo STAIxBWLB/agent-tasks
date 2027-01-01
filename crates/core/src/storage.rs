@@ -33,7 +33,7 @@ pub(crate) struct NoteFile {
 
 impl NoteFile {
     /// The volume says which files are one. About a note that is gone nobody can
-    /// ask it, so that one is the same if it could be.
+    /// ask it, so that one is the same if it could be. A directory is no note.
     pub(crate) fn same(&self, other: &Self) -> bool {
         self.file == other.file || (self.folded == other.folded && !(self.there && other.there))
     }
@@ -111,7 +111,7 @@ impl Workspace {
     pub(crate) fn note_file(&self, path: &str) -> NoteFile {
         let file = self.identity(path);
         NoteFile {
-            there: file.exists(),
+            there: file.is_file(),
             file,
             folded: folded(path),
         }
@@ -265,5 +265,19 @@ mod tests {
         }
         assert_ne!(folded("tasks/a.md"), folded("tasks/b.md"));
         assert_ne!(folded("tasks/a.md"), folded("calendar/a.md"));
+    }
+
+    #[test]
+    fn a_directory_does_not_count_as_the_file_of_a_note() {
+        let tmp = tempfile::tempdir().unwrap();
+        for dir in [".maru", "tasks/A.md"] {
+            std::fs::create_dir_all(tmp.path().join(dir)).unwrap();
+        }
+        let ws = Workspace::open(tmp.path()).unwrap();
+        if tmp.path().join("tasks/a.md").exists() {
+            return; // one path on this volume
+        }
+        std::fs::write(tmp.path().join("tasks/a.md"), "").unwrap();
+        assert!(ws.note_file("tasks/A.md").same(&ws.note_file("tasks/a.md")));
     }
 }

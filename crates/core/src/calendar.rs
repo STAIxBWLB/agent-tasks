@@ -189,7 +189,7 @@ impl Ledger {
         // The same ID on another calendar is another event. The note is not named,
         // so that a desktop claim on it does not replace this reason.
         let mut named = docs.iter().filter_map(calendar);
-        if let Some(named) = named.find(|c| !sim.matches_calendar(c, dest)) {
+        if let Some(named) = named.find(|c| !sim.same_calendar(Some(c), dest)) {
             bail!(
                 "a note has the same event ID and names calendar {named:?}, so the ID may mean another event there. {LINKS_STAY}"
             );
@@ -208,7 +208,7 @@ impl Ledger {
         for (note, doc) in linked.iter().zip(&docs) {
             ensure!(
                 cancelled(doc),
-                "the note at {note:?} has this event and is not cancelled. {LINKS_STAY}"
+                "this event is that of the note at {note:?}, now or after the waiting receipts, and that note is not cancelled. {LINKS_STAY}"
             );
         }
         // ponytail: lists the notes again for each delete. Hand the list in if a
@@ -218,7 +218,7 @@ impl Ledger {
             let file = ws.note_file(&other);
             ensure!(
                 linked.contains(&other) || !places.iter().any(|place| place.same(&file)),
-                "the note at {other:?} does not link it, so the event may still belong to that note. {LINKS_STAY}"
+                "the scan found the note at {other:?} at the path of the event, now or after the waiting receipts, but not among the notes with this event, so the event may still belong to that note. {LINKS_STAY}"
             );
         }
         Ok(())
@@ -1776,7 +1776,7 @@ impl Workspace {
         let (_, dest) = sim.destination(requested)?;
         let mut ledger = Ledger::load(self)?;
         let records = self.records()?;
-        let claimed = |error| Claims::read(self).refusal(error);
+        let claimed = |error| Claims::read(self).refusal(self, &sim, error);
         let mut plan = plan_sync(self, &sim, &mut ledger, &records, dest).map_err(claimed)?;
         if !simulate {
             return Ok(plan);
