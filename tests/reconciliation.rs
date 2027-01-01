@@ -15759,6 +15759,70 @@ fn gws_orders_receipts_by_the_files_that_are_there() {
     assert!(stub.calls().is_empty());
 }
 
+// A note that got another case is a moved note. Its receipt does not take its
+// event away from the path of another one, which would end the hold of that note
+// too. Under its earlier name it settles.
+#[cfg(unix)]
+#[test]
+fn gws_holds_the_receipt_of_a_renamed_note_beside_another_event() {
+    use gws_stub::*;
+    const UPPER: &str = "tasks/active/ONE.md";
+    const MIXED: &str = "tasks/active/One.md";
+    let entry = |path: &str| {
+        let mut entry = parse(TRACKED)["ledger"]["events"]["evt-a"].clone();
+        entry["relPath"] = json!(path);
+        entry
+    };
+    // (the path of another event, where its note is)
+    for other in [None, Some(ONE), Some(UPPER)] {
+        let stub = Stub::new();
+        let note = linked(&TIMED.replacen("---\n", "---\ntaskId: t1\n", 1), "evt-a");
+        let ledger = json!({"schema":1,"events":{"evt-a":entry(UPPER)}});
+        let tmp = live(&json!({"notes":{(UPPER):note},"ledger":ledger}), &stub);
+        let root = tmp.path();
+        if root.join(ONE).exists() {
+            return; // one file on this volume
+        }
+        shipped(root, &publish_reviewed(&shipped(root, PREVIEW)));
+        let id = shipped(root, STATUS)[0]["id"].as_str().unwrap().to_owned();
+        let name = name_of(root, &id);
+        leave_receipt(root, &id, "evt-a");
+        if other == Some(ONE) {
+            put(root, ONE, &linked(TIMED, "evt-b"));
+        }
+        if let Some(path) = other {
+            let mut ledger = get(root, LEDGER);
+            ledger["events"]["evt-b"] = entry(path);
+            save(root, LEDGER, &ledger);
+        }
+        let before = get(root, LEDGER);
+        fs::rename(root.join(UPPER), root.join(MIXED)).unwrap();
+        if other.is_some() {
+            let report = viewed(root, SETTLE_ONLY, &[&name]);
+            let why = report["held"][&id].as_str().unwrap_or_default();
+            for part in ["one event at most", "\"evt-b\"", DEFAULT] {
+                assert!(why.contains(part), "{other:?}, {part}: {report}");
+            }
+            assert_eq!(ok(root, PREVIEW)["held"][&id], why, "{other:?}");
+            // A claim on the note is found under the name that it has now.
+            let file = root.join(".maru/task-execution/t1.json");
+            let claim = json!({"taskId":"t1","taskPath":MIXED,"lifecycle":"active"});
+            save(root, ".maru/task-execution/t1.json", &claim);
+            held(root, &id, "execution claim");
+            fs::remove_file(file).unwrap();
+            assert_eq!(get(root, LEDGER), before, "{other:?}");
+            fs::rename(root.join(MIXED), root.join(UPPER)).unwrap();
+        }
+        let report = viewed(root, SETTLE_ONLY, &[&name]);
+        assert_eq!(report["synced"], json!([id]), "{other:?}: {report}");
+        let after = get(root, LEDGER);
+        let path = if other.is_some() { UPPER } else { MIXED };
+        assert_eq!(after["events"]["evt-a"]["relPath"], path, "{other:?}");
+        assert_eq!(after["events"]["evt-b"], before["events"]["evt-b"]);
+        assert!(stub.calls().is_empty());
+    }
+}
+
 // The fixture takes two paths as one only where the volume does. So a receipt of
 // a note that got another case there is still checked against the event of its
 // new path.

@@ -526,11 +526,11 @@ impl Ledger {
                 "receipt event {id} has a conflicting ledger owner. Reconcile its destination and note path before replay"
             );
             // A receipt gives no note a second event. One whose event the ledger
-            // has for the note already adds none, whatever else is there.
-            let there = entry["relPath"].as_str().is_some_and(|path| {
-                ws.identity(path) == ws.identity(&target)
-                    || sim.live() && ws.note_file(path).same(&ws.note_file(&target))
-            });
+            // has for the note already adds none, whatever else is there. A path
+            // that is gone is not the note, however alike it is spelled: the note
+            // moved from there, and the check looks at both paths.
+            let there = (entry["relPath"].as_str())
+                .is_some_and(|path| ws.identity(path) == ws.identity(&target));
             if !there {
                 self.check_only_event(ws, sim, &target, dest, Some(id))?;
             }
