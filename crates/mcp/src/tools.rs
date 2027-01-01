@@ -64,7 +64,7 @@ const TOOLS: &[Tool] = &[
     },
     Tool {
         name: "atask_calendar_sync",
-        description: "Preview with dry-run or enqueue locally with simulate. Neither sends events. With provider: gws simulate is refused.",
+        description: "Preview with dry-run or enqueue locally with simulate. Neither sends events. With provider: gws only the preview is available here: a person publishes a reviewed plan with the CLI.",
         read_only: false,
         required: &["mode"],
         optional: &["destination", "plan"],
@@ -241,7 +241,7 @@ pub(super) fn call(root: &Path, name: &str, args: &Value) -> Result<Value> {
         }
         "atask_calendar_sync" => {
             let simulate = required("mode")? == "simulate";
-            return Ok(serde_json::to_value(ws.calendar_sync(
+            return Ok(serde_json::to_value(ws.calendar_sync_fixture(
                 destination,
                 simulate,
                 field("plan"),

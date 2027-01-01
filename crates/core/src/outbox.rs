@@ -28,7 +28,7 @@ const RELEASED_DELETE: &str = "previous outcome not recorded. Check the fixture 
 /// That a person approved sending this record as it is: its intent, the time and
 /// the reviewed plan. It guards against accidents, it does not prove who did it.
 /// Maru drops the field when it rewrites a record, which only holds the record.
-const SEND_APPROVAL: &str = "sendApproval";
+pub(crate) const SEND_APPROVAL: &str = "sendApproval";
 // Set before the live call of a task update whose note already carried its ID.
 // The receipt can settle much later, so the record has to remember it.
 const NOTE_LINKED: &str = "noteLinked";
@@ -101,11 +101,14 @@ pub(crate) const GIVE_UP: &str =
     "To give this change up instead, follow \"Ending a record\" in docs/live-run.md";
 
 /// Said of a calendar change that atask never sends with the real client.
-const NOT_YET: &str = "atask does not send this kind of calendar change with provider: gws yet, and no approval or option lifts that (issue #59)";
+pub(crate) const NOT_YET: &str = "atask does not send this kind of calendar change with provider: gws yet, and no approval or option lifts that (issue #59)";
 
-/// Said of the update of an event with a saved ID. It names the condition and
-/// not whether it is met, because it is said without a look at the ledger.
-const ONLY_UNBOUND: &str = "atask sends this change only while the ledger has no entry for its event (issue #59), and only after google approve, as \"Sending one record\" in docs/live-run.md says. google approve checks that first, and says why if it does not take the record";
+/// Said of an insert. Only the publication of a reviewed plan approves one.
+const PLANNED: &str = "atask sends this kind of calendar change, a new event, only as part of a reviewed plan, once and in the hour after its publication, as \"Publishing a plan\" in docs/live-run.md says. google approve does not take it";
+
+/// Said of the update of an event with a saved ID. It names both conditions and
+/// not which one is met, because it is said without a look at the ledger.
+const SAVED_EVENT: &str = "atask sends this kind of calendar change, an update, only with an approval. If the ledger has an entry for its event, only the reviewed plan that queued it gives one, once and in the hour after its publication, as \"Publishing a plan\" in docs/live-run.md says. If the ledger has none, only google approve does, as \"Sending one record\" there says. google approve checks that first, and says why if it does not take the record";
 
 /// Said with every hold of a web record. It must not call the app safe: the app
 /// also sends what atask cannot see (issue #50).
@@ -378,19 +381,24 @@ impl Record {
         sim.live() && self.calendar() && !sim.has_receipt(self.id())
     }
 
-    /// A queued update of an event with a saved ID, whatever the ledger has. The
-    /// program that prepared a record did not finish its note, so that is none.
-    fn saved_update(&self, sim: &Simulation) -> bool {
+    /// A queued insert or update, with the real client: the only calendar changes
+    /// that take an approval. The program that prepared a record did not finish
+    /// its note, so that is none.
+    fn queued_upsert(&self, sim: &Simulation) -> bool {
         self.decided_alone(sim)
             && self.data["op"] == "calendarUpsert"
-            && !self.new_insert()
             && !self.web_action()
             && !matches!(self.data["status"].as_str(), Some("prepared" | "synced"))
     }
 
-    /// The only calendar change that atask sends with the real client (issue
-    /// #59). Every place that lets one through asks here with the ledger as it is
-    /// then: once the event has an entry, an approval counts for nothing.
+    /// The one of an event with a saved ID, whatever the ledger has.
+    fn saved_update(&self, sim: &Simulation) -> bool {
+        self.queued_upsert(sim) && !self.new_insert()
+    }
+
+    /// The only calendar change that `google approve` takes. Every place that lets
+    /// one through asks here with the ledger as it is then: once the event has an
+    /// entry, only the approval of a plan counts.
     fn unbound_update(&self, sim: &Simulation, ledger: &Ledger) -> bool {
         self.saved_update(sim) && ledger.unbound(&self.data)
     }
@@ -597,8 +605,8 @@ impl Record {
             .as_str()
             .and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok())
             .map(|t| Utc::now().signed_duration_since(t));
-        if self.calendar() && !self.unbound_update(sim, ledger) {
-            Err("atask sends no such calendar change")
+        if self.calendar() && !self.calendar_approval(sim, ledger) {
+            Err("It has none for such a calendar change")
         } else if approval.is_null() {
             Err("It has none")
         } else if approval["intent"] != crate::simulation::intent(&self.data) {
@@ -607,6 +615,19 @@ impl Record {
             Err("The approval is not from the last hour")
         } else {
             Ok(())
+        }
+    }
+
+    /// Whether the approval is of the kind that this calendar change takes: the
+    /// one of a published plan, or without an entry for the event the one of
+    /// `google approve`. Neither counts for the other. A plan was compared with
+    /// the calendar before any call, so it says nothing about what one left.
+    fn calendar_approval(&self, sim: &Simulation, ledger: &Ledger) -> bool {
+        let plan = &self.data[SEND_APPROVAL]["plan"];
+        if self.unbound_update(sim, ledger) {
+            plan.is_null()
+        } else {
+            self.queued_upsert(sim) && plan.is_string() && self.never_sent(sim)
         }
     }
 
@@ -685,7 +706,9 @@ impl Record {
 
     fn sends_when(&self, sim: &Simulation) -> &'static str {
         if self.saved_update(sim) {
-            ONLY_UNBOUND
+            SAVED_EVENT
+        } else if self.queued_upsert(sim) {
+            PLANNED
         } else {
             NOT_YET
         }
@@ -1032,7 +1055,8 @@ impl Record {
             );
         }
         // A calendar approval follows a comparison with the event as it is now,
-        // which holds whether or not an earlier call was applied.
+        // which holds whether or not an earlier call was applied. The one of a
+        // plan counts only while there was none.
         if approved
             && (self.calendar()
                 || self.data[SEND_APPROVAL]["notApplied"] == true
@@ -2478,10 +2502,19 @@ impl Workspace {
         };
         let refused = |why| not_sent(Claims::read(self).reason(self, &sim, record, why));
         let saved = record.saved_update(&sim);
+        let ledger = Ledger::load(self);
+        if record.data[SEND_APPROVAL]["plan"].is_string()
+            && ledger.as_ref().is_ok_and(|l| record.approved(&sim, l))
+        {
+            bail!(
+                "record {id} was not approved again, because the plan that queued it still approves it. google drain --dry-run -- {} shows whether a drain sends it",
+                record.name()
+            );
+        }
         if !saved && let Some(reason) = record.calendar_refusal(self, &sim) {
             return Err(refused(reason));
         }
-        let ledger = Ledger::load(self)?;
+        let ledger = ledger?;
         if saved && let Some(calendar) = ledger.calendar_of(&record.data) {
             return Err(refused(format!(
                 "the ledger has its event {} on calendar {calendar}, and the record is for calendar {}. {}",
@@ -2960,7 +2993,14 @@ impl Workspace {
                 bail!("{why:#}. {GIVE_UP}");
             }
         } else if record.calendar() {
-            ledger.authorize(self, sim, data, receipt.as_deref())?;
+            let checked = ledger.authorize(self, sim, data, receipt.as_deref());
+            if receipt.is_some() || !sim.live() {
+                checked?;
+            } else if let Err(why) =
+                checked.and_then(|()| crate::calendar::check_values(self, sim, data))
+            {
+                bail!("{why:#}. {GIVE_UP}");
+            }
         }
         record.check_payload()?;
         if receipt.is_none() {

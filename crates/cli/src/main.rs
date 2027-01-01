@@ -100,7 +100,10 @@ enum Command {
 enum CalendarCommand {
     /// Preview (--dry-run) or enqueue (--simulate) calendar operations.
     ///
-    /// With provider: gws only the preview works yet (issue #59).
+    /// With provider: gws, --simulate needs --plan with the fingerprint of a
+    /// preview that a person reviewed. That approves each queued insert and update
+    /// for one call within one hour. Deletes stay held (issue #59). Steps:
+    /// "Publishing a plan" in docs/live-run.md.
     // The usage that clap makes repeats the options that were given, also those
     // that do not go together.
     #[command(verbatim_doc_comment, override_usage = "atask calendar sync [OPTIONS]")]
@@ -108,7 +111,7 @@ enum CalendarCommand {
         // `run` refuses it together with --simulate or --plan.
         #[arg(long, required_unless_present_any = ["simulate", "plan"])]
         dry_run: bool,
-        /// Enqueue for google drain. Refused with provider: gws
+        /// Enqueue for google drain. With provider: gws only together with --plan
         #[arg(long)]
         simulate: bool,
         /// With --simulate: publish only if the plan still has this fingerprint
@@ -252,7 +255,7 @@ fn run(cli: Cli) -> Result<()> {
             Cli::command()
                 .error(
                     clap::error::ErrorKind::ArgumentConflict,
-                    format!("{refusal}. --simulate publishes a plan with the offline fixture. With provider: gws nothing is published yet (issue #59). For a preview, use --dry-run without --simulate and --plan"),
+                    format!("{refusal}. --simulate publishes a plan. With provider: gws it needs --plan with the fingerprint of a reviewed preview. For a preview, use --dry-run without --simulate and --plan"),
                 )
                 .exit();
         }
