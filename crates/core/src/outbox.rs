@@ -1124,14 +1124,14 @@ impl Record {
             bail!("{reason}");
         }
         if status == "prepared" {
-            ensure!(
-                !retry,
-                "prepared record {id} cannot be retried. Check the original note and outbox, then run google drain --dry-run, which shows its next step"
-            );
             // Only an approval that a call used says so of a preparation.
             if self.awaits_confirmation(sim) {
                 bail!(self.live_recovery(ws, sim));
             }
+            ensure!(
+                !retry,
+                "prepared record {id} cannot be retried. Check the original note and outbox, then run google drain --dry-run, which shows its next step"
+            );
             let conflicts = self.preparation_conflicts(sim);
             ensure!(
                 conflicts.is_empty(),

@@ -13350,7 +13350,7 @@ mod gws_recovery {
         }
     }
 
-    // No drain settles the receipt of a prepared record, so it can only be ended.
+    // No drain settles the receipt of a prepared record, so it is never confirmed.
     #[test]
     fn a_prepared_record_with_a_used_approval_can_be_ended() {
         for op in [
@@ -13377,8 +13377,59 @@ mod gws_recovery {
             assert!(reason.contains("Ending a record"), "{op}: {reason}");
             assert!(!reason.contains("REMOTE_ID"), "{op}: {reason}");
             unconfirmed(root, &id, SENT, &format!("record {id} is only prepared"));
+            let retry = ["google", "retry", "--", &id];
+            shipped_refused(root, &retry, "may or may not have been applied");
+            shipped_refused(root, &retry, "Ending a record");
             end_refused(root, &id, false, NEEDS);
+            // A task change that was not applied can be sent again, while its note
+            // is as it was prepared.
+            if cfg!(debug_assertions) && op == "task complete" {
+                let (_outer, root) = copy(root);
+                let name = approved(&root, &id, &["--not-applied"]);
+                sends_once(&root, &id, &name);
+            }
             ends(root, &id, true);
+        }
+    }
+
+    // What its call left is not known, so another insert could make a duplicate.
+    #[test]
+    fn a_new_insert_waits_for_one_with_a_used_approval() {
+        for calendar in [true, false] {
+            for (first, later) in [("a", "b"), ("b", "a")] {
+                let stub = Stub::new();
+                let tmp = live(&json!({"notes":{(ONE):TIMED,(TWO):TIMED}}), &stub);
+                let root = tmp.path();
+                save(
+                    root,
+                    &record_path(first),
+                    &insert_record(calendar, first, ONE),
+                );
+                save(
+                    root,
+                    &record_path(later),
+                    &insert_record(calendar, later, TWO),
+                );
+                let names = [name_of(root, first), name_of(root, later)];
+                // Without the used approval the other one does not wait for it.
+                let remains = format!("insert {first} remains unresolved");
+                let named = ["--", &names[0], &names[1]];
+                let view = shipped(root, &[VIEW, &named].concat()).to_string();
+                assert!(!view.contains(&remains), "{calendar}, {first}: {view}");
+                put_used_approval(root, first);
+                if calendar {
+                    put_plan_approval(root, later);
+                } else {
+                    put_approval(root, later);
+                }
+                let names = [name_of(root, first), name_of(root, later)];
+                let held = viewed_drain(root, &[&names[0], &names[1]]);
+                let why = held["held"][first].as_str().unwrap();
+                assert!(why.contains("may or may not have been applied"), "{why}");
+                let why = held["held"][later].as_str().unwrap();
+                assert!(why.contains(&remains), "{calendar}, {first}: {why}");
+                assert!(stub.calls().is_empty(), "{calendar}, {first}");
+            }
         }
     }
 
