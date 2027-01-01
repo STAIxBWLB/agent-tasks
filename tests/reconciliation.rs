@@ -12888,6 +12888,8 @@ mod gws_recovery {
                 (TWO, &[TWO]),
                 (TWO, &[ONE, TWO]),
                 (ONE, &[ONE]),
+                // The note is gone.
+                ("", &[]),
             ] {
                 let case = format!("{op}, {at}, {others:?}");
                 let stub = Stub::new();
@@ -12906,13 +12908,20 @@ mod gws_recovery {
                     note = linked(&note, SENT);
                 }
                 fs::remove_file(root.join(ONE)).unwrap();
-                put(root, at, &note.replacen("---\n", "---\ntaskId: t1\n", 1));
+                if !at.is_empty() {
+                    put(root, at, &note.replacen("---\n", "---\ntaskId: t1\n", 1));
+                }
                 put(root, THREE, TIMED);
                 let mut record = insert_record(true, "later", THREE);
                 record["calendarId"] = first["calendarId"].clone();
                 later(root, record);
 
                 let why = waits(root, &id, &case);
+                if at.is_empty() {
+                    assert!(why.contains("Restore the original note"), "{case}: {why}");
+                    assert!(stub.calls().is_empty(), "{case}");
+                    continue;
+                }
                 assert!(why.contains("one event at most"), "{case}: {why}");
                 assert!(!why.contains("Put the note back"), "{case}: {why}");
                 let claim = json!({"taskId":"t1","taskPath":at,"lifecycle":"active"});
@@ -12922,15 +12931,35 @@ mod gws_recovery {
                 assert!(!why.contains("one event at most"), "{case}: {why}");
                 fs::remove_file(root.join(FILE)).unwrap();
 
-                // Without the other event nothing holds either of them.
-                save(root, LEDGER, &json!({"schema":1,"events":{}}));
-                let view = shipped(root, VIEW);
-                let outcome = |id: &str| {
-                    let mut rows = view["records"].as_array().unwrap().iter();
-                    rows.find(|r| r["id"] == id).unwrap()["outcome"].clone()
+                let outcomes = || {
+                    let view = shipped(root, VIEW);
+                    let rows = view["records"].as_array().unwrap();
+                    [id.as_str(), "later"].map(|id| {
+                        let row = rows.iter().find(|r| r["id"] == id).unwrap();
+                        row["outcome"].as_str().unwrap().to_owned()
+                    })
                 };
-                assert_eq!(outcome(&id), "settle", "{case}: {view}");
-                assert_eq!(outcome("later"), "send", "{case}: {view}");
+                // The receipt of an event that the ledger has holds no insert,
+                // also where it is held itself.
+                if op == "calendar unbound" {
+                    ledger["events"][SENT] = json!({
+                        "calendarId":DEFAULT,"relPath":ONE,"payload":first["calendar"]});
+                    save(root, LEDGER, &ledger);
+                    let own = if at == TWO { "hold" } else { "settle" };
+                    assert_eq!(outcomes(), [own, "send"], "{case}");
+                }
+
+                // Without the other event the later one waits only where the
+                // drain leaves the first out, and then shows how to settle it.
+                save(root, LEDGER, &json!({"schema":1,"events":{}}));
+                let report = viewed_drain(root, &[&name_of(root, "later")]);
+                let why = report["held"]["later"].as_str().unwrap_or_default();
+                let step = format!(
+                    "insert {id} remains unresolved. Run google drain --dry-run --settle-only -- {},",
+                    name_of(root, &id)
+                );
+                assert!(why.starts_with(&step), "{case}: {report}");
+                assert_eq!(outcomes(), ["settle", "send"], "{case}");
                 assert!(stub.calls().is_empty(), "{case}");
             }
         }
