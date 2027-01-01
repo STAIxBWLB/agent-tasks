@@ -413,7 +413,8 @@ fn outlived(child: &std::process::Child, #[cfg(windows)] job: &Option<job::Job>)
     {
         // macOS answers EPERM for a moment while every process of the group
         // has ended but one is not collected yet. A process atask may not
-        // signal gives the same answer, so a group that keeps it is running.
+        // signal gives the same answer, so a group that keeps it for about two
+        // seconds is running. No such group is final, however late it comes.
         within_two_seconds(|| match group_error(child) {
             Some(libc::EPERM) if cfg!(target_os = "macos") => None,
             error => Some(error != Some(libc::ESRCH)),
