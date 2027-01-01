@@ -41,15 +41,22 @@ pub(crate) struct Ledger(Value);
 pub(crate) type NoteEdit = (String, String, String);
 impl Ledger {
     pub fn load(ws: &Workspace) -> Result<Self> {
-        let path = ws.checked(LEDGER)?;
-        let data: Value = if path.try_exists()? {
-            serde_json::from_slice(
-                &fs::read(path)
-                    .context("cannot read calendar ledger. Check calendar-sync.json permissions")?,
-            )
-            .context("invalid calendar ledger. Restore schema 1")?
-        } else {
-            json!({"schema":1,"events":{}})
+        Self::parse(ws, &Self::read(ws)?)
+    }
+    /// The file as it is on disk, if there is one.
+    fn read(ws: &Workspace) -> Result<Option<Vec<u8>>> {
+        match fs::read(ws.checked(LEDGER)?) {
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            read => (read.map(Some))
+                .context("cannot read calendar ledger. Check calendar-sync.json permissions"),
+        }
+    }
+    fn parse(ws: &Workspace, read: &Option<Vec<u8>>) -> Result<Self> {
+        let data: Value = match read {
+            Some(raw) => {
+                serde_json::from_slice(raw).context("invalid calendar ledger. Restore schema 1")?
+            }
+            None => json!({"schema":1,"events":{}}),
         };
         ensure!(
             data["schema"] == 1 && data["events"].is_object(),
@@ -79,11 +86,11 @@ impl Ledger {
         Self::check_read(ws, read)?;
         self.write(&path)
     }
-    /// `read` is the file as it was before the plan loaded it. A program that does
-    /// not take the workspace lock can have written it during the scan.
+    /// `read` is the file that the plan was made from. A program that does not
+    /// take the workspace lock can have written it during the scan.
     fn check_read(ws: &Workspace, read: &Option<Vec<u8>>) -> Result<()> {
         ensure!(
-            ws.file_bytes(LEDGER)? == *read,
+            Self::read(ws)? == *read,
             "another program changed {LEDGER} while atask checked the plan, so nothing was queued and that change stays. Make sure that nothing else writes to the workspace, then review a new calendar sync --dry-run"
         );
         Ok(())
@@ -1905,9 +1912,9 @@ impl Workspace {
             "MCP publishes a calendar plan only on an offline fixture, so nothing was queued or changed. With provider: gws a person publishes the plan they reviewed, as \"Publishing a plan\" in docs/live-run.md says"
         );
         let (_, dest) = sim.destination(requested)?;
-        // Before the load, so that no change can fall between the two.
-        let read = self.file_bytes(LEDGER)?;
-        let mut ledger = Ledger::load(self)?;
+        // The same bytes for the plan and the comparison, never two readings.
+        let read = Ledger::read(self)?;
+        let mut ledger = Ledger::parse(self, &read)?;
         let records = self.records()?;
         let claimed = |error| Claims::read(self).refusal(self, &sim, error);
         let mut plan = plan_sync(self, &sim, &mut ledger, &records, dest).map_err(claimed)?;
@@ -1988,7 +1995,8 @@ impl Workspace {
 }
 
 // Another program writes the ledger before each reading of a publication in turn.
-// What it wrote is still there afterwards, and a refusal queues nothing.
+// What it wrote is still there afterwards, and a refusal queues nothing. It can
+// also move the file away for a moment and put it back, as editors do.
 #[test]
 fn a_publication_keeps_what_another_program_writes_to_the_ledger() {
     use crate::outbox::clock::ON_READ;
@@ -1999,16 +2007,19 @@ fn a_publication_keeps_what_another_program_writes_to_the_ledger() {
     let values = json!({"summary":"A","startIso":"2026-07-21T19:00:00+09:00",
         "endIso":"2026-07-21T20:00:00+09:00","timeZone":"Asia/Seoul"});
     let entry = |path: &str| json!({"calendarId":DEST,"relPath":path,"payload":values});
-    let moved = json!({"schema":1,"events":{"evt":entry("tasks/active/old.md"),
-        "two":entry("tasks/active/two.md")}});
+    let mut moved = json!({"schema":1,"events":{"evt":entry("tasks/active/old.md"),
+        "two":entry("tasks/active/two.md"),"far":entry("tasks/active/far.md")}});
+    moved["events"]["far"]["calendarId"] = json!("other@example.com");
     // With and without the real client: a move, an event that the ledger does not
     // have yet, and on the fixture a delete that the plan drops.
-    for (live, ledger, dropped) in [
-        (true, Some(&moved), false),
-        (false, Some(&moved), false),
-        (false, Some(&moved), true),
-        (true, None, false),
-        (false, None, false),
+    for (live, ledger, dropped, aside) in [
+        (true, Some(&moved), false, false),
+        (false, Some(&moved), false, false),
+        (false, Some(&moved), true, false),
+        (true, None, false, false),
+        (false, None, false, false),
+        (true, Some(&moved), false, true),
+        (false, Some(&moved), false, true),
     ] {
         let (mut refused, mut published, mut kept) = (0, 0, 0);
         for at in 1.. {
@@ -2030,7 +2041,7 @@ fn a_publication_keeps_what_another_program_writes_to_the_ledger() {
             }
             fs::write(root.join("workspace.config.yaml"), config.to_string()).unwrap();
             fs::write(root.join("tasks/active/new.md"), timed("")).unwrap();
-            for (path, id) in [("a", "evt"), ("two", "two")] {
+            for (path, id) in [("a", "evt"), ("two", "two"), ("far", "far")] {
                 let link = format!("calendarEventId: {id}\n");
                 fs::write(root.join(format!("tasks/active/{path}.md")), timed(&link)).unwrap();
             }
@@ -2048,9 +2059,17 @@ fn a_publication_keeps_what_another_program_writes_to_the_ledger() {
             assert_eq!(plan.superseded.contains("d"), dropped);
             let fired = Rc::new(Cell::new(false));
             let (fire, path, mut reads) = (fired.clone(), file.clone(), 0);
+            let (away, back) = (root.join("away"), root.join("away"));
             ON_READ.set(Some(Box::new(move || {
                 reads += 1;
-                if reads == at {
+                if aside {
+                    if reads == at {
+                        fs::rename(&path, &away).unwrap();
+                        fire.set(true);
+                    } else if away.exists() {
+                        fs::rename(&away, &path).unwrap();
+                    }
+                } else if reads == at {
                     let mut now: Value = match fs::read(&path) {
                         Ok(raw) => serde_json::from_slice(&raw).unwrap(),
                         Err(_) => json!({"schema":1,"events":{}}),
@@ -2060,11 +2079,21 @@ fn a_publication_keeps_what_another_program_writes_to_the_ledger() {
                     fire.set(true);
                 }
             })));
-            let result = ws.calendar_sync(None, true, Some(&plan.fingerprint));
+            // The fixture also publishes a plan that nobody reviewed.
+            let reviewed = live.then_some(plan.fingerprint.as_str());
+            let result = ws.calendar_sync(None, true, reviewed);
             ON_READ.set(None);
-            let what = format!("live {live}, dropped {dropped}, reading {at}");
+            let what = format!("live {live}, dropped {dropped}, aside {aside}, reading {at}");
+            if back.exists() {
+                assert!(!file.exists(), "{what}");
+                fs::rename(&back, &file).unwrap();
+            }
             let now: Value = serde_json::from_slice(&fs::read(&file).unwrap()).unwrap();
-            assert_eq!(now["mark"] == "kept", fired.get(), "{what}");
+            assert_eq!(now["mark"] == "kept", fired.get() && !aside, "{what}");
+            if ledger.is_some() {
+                let far = &now["events"]["far"];
+                assert_eq!(far, &moved["events"]["far"], "{what}");
+            }
             let records = ws.records().unwrap();
             let queued = records.iter().filter(|r| r.id() != "d").count();
             let path = &now["events"]["evt"]["relPath"];
@@ -2091,8 +2120,35 @@ fn a_publication_keeps_what_another_program_writes_to_the_ledger() {
                 break;
             }
         }
-        assert!(refused > 5 && published > 1, "{refused} {published}");
+        let least = if aside { 0 } else { 5 };
+        assert!(refused > least && published > 1, "{refused} {published}");
         // Only a change after the first look finds the dropped record gone.
         assert_eq!(kept, if dropped { refused - 2 } else { 0 });
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn a_ledger_that_cannot_be_read_says_what_to_check() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join(LEDGER);
+    fs::create_dir_all(file.parent().unwrap()).unwrap();
+    fs::write(dir.path().join("atask-fixture.json"), "{}").unwrap();
+    fs::write(&file, r#"{"schema":1,"events":{}}"#).unwrap();
+    fs::set_permissions(&file, fs::Permissions::from_mode(0o000)).unwrap();
+    if fs::read(&file).is_ok() {
+        return; // root reads every file
+    }
+    let ws = Workspace::open_fixture(dir.path()).unwrap();
+    for error in [
+        Ledger::load(&ws).err().unwrap(),
+        Ledger::check_read(&ws, &None).unwrap_err(),
+    ] {
+        let error = format!("{error:#}");
+        assert!(
+            error.contains("Check calendar-sync.json permissions"),
+            "{error}"
+        );
     }
 }
