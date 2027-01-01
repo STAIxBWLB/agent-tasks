@@ -3329,13 +3329,11 @@ impl Workspace {
         let mut holds = Holds::default();
         // A receipt can take away what speaks against a delete, such as another
         // event of its note. As in the plan, that holds the delete too.
-        let before_receipts: BTreeMap<String, Reason> = (records.iter())
+        let held_before_receipts: BTreeSet<String> = (records.iter())
             .filter(|r| chosen.contains(r.id()) && r.data["status"] != "synced")
             .filter(|r| r.data["op"] == "calendarDelete" && r.decided_alone(&sim))
-            .filter_map(|r| {
-                let error = self.preflight(&sim, &ledger, r).err()?;
-                Some((r.id().to_owned(), Reason::of(&error)))
-            })
+            .filter(|r| self.preflight(&sim, &ledger, r).is_err())
+            .map(|r| r.id().to_owned())
             .collect();
         // Settle every receipt before reserving notes or considering new calls.
         // A failed settlement remains on disk with its receipt for the next run.
@@ -3364,12 +3362,11 @@ impl Workspace {
                 // The last gate before the client, whatever preflight saw.
                 let replay = match next {
                     Ok(Replay::Apply { receipt: None, .. })
-                        if before_receipts.contains_key(&id) =>
+                        if held_before_receipts.contains(&id) =>
                     {
-                        // Nothing holds it any more, so the old reason is no
-                        // longer true. Its notes still are looked at for a claim.
-                        let why = before_receipts[&id].clone().map(|_| held_at_the_start(&id));
-                        Err(why.into())
+                        // It passes every check now, so the old reason is no
+                        // longer true, and no note it is about has a claim.
+                        Err(Reason::plain(held_at_the_start(&id)).into())
                     }
                     Ok(replay @ (Replay::LinkedPatch(_) | Replay::Apply { receipt: None, .. })) => {
                         record.check_send(self, &sim, &ledger, || Ok(replay))
