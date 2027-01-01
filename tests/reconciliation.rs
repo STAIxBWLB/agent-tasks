@@ -11762,6 +11762,67 @@ mod gws_recovery {
         }
     }
 
+    // No call was made yet, so nothing is held and there is nothing to confirm.
+    #[test]
+    fn an_approved_calendar_change_is_not_called_held() {
+        for op in ["calendar insert", "calendar patch", "calendar unbound"] {
+            let stub = Stub::new();
+            let (tmp, id) = callable(op, &stub);
+            let root = tmp.path();
+            if op == "calendar unbound" {
+                put_approval(root, &id);
+            } else {
+                put_plan_approval(root, &id);
+            }
+            let name = name_of(root, &id);
+            let intent = name.split_once('=').unwrap().1;
+            let confirm = ["google", "confirm", "--intent", intent, "--remote-id=item"];
+            let confirm = [&confirm[..], &[id.as_str()]].concat();
+            let retry: &[&str] = &["google", "retry", &id];
+            for (args, what) in [
+                (&confirm[..], "cannot be confirmed"),
+                (retry, "was not released"),
+            ] {
+                let why = format!(
+                    "atask: record {id} {what}, because it has an approval that no call has used yet, so nothing was changed. google drain --dry-run -- {name} shows"
+                );
+                shipped_refused(root, args, &why);
+            }
+            sends_once(root, &id, &name);
+        }
+    }
+
+    // While the ledger gives a note to two events, a receipt moves neither away.
+    #[test]
+    fn a_receipt_takes_no_event_from_a_note_with_two() {
+        let stub = Stub::new();
+        let (tmp, id) = callable("calendar patch", &stub);
+        let root = tmp.path();
+        let mut record = get(root, &record_path(&id));
+        record["status"] = json!("syncing");
+        record["attempts"] = json!(1);
+        save(root, &record_path(&id), &record);
+        confirm(root, &id, SENT).unwrap();
+        fs::rename(root.join(ONE), root.join(TWO)).unwrap();
+        // The event alone follows its note.
+        let (_outer, alone) = copy(root);
+        let name = name_of(root, &id);
+        let settle = [SETTLE_ONLY, &["--", &name]].concat();
+        assert_eq!(shipped(&alone, &settle)["synced"], json!([id]));
+        assert_eq!(get(&alone, LEDGER)["events"][SENT]["relPath"], TWO);
+        let mut ledger = get(root, LEDGER);
+        ledger["events"]["evt-rival"] = ledger["events"][SENT].clone();
+        save(root, LEDGER, &ledger);
+        let report = viewed(root, SETTLE_ONLY, &[&name_of(root, &id)]);
+        let why = report["held"][&id].as_str().unwrap();
+        assert!(why.contains("one event at most"), "{why}");
+        assert_eq!(get(root, LEDGER), ledger);
+        // Back at its path it takes nothing away.
+        fs::rename(root.join(TWO), root.join(ONE)).unwrap();
+        let report = viewed(root, SETTLE_ONLY, &[&name_of(root, &id)]);
+        assert_eq!(report["synced"], json!([id]), "{report}");
+    }
+
     // A person reviewed values, so a call sends those of the note as it is only
     // while they are the same.
     #[test]
@@ -15017,6 +15078,19 @@ fn gws_holds_in_the_plan_what_it_could_not_publish() {
         (
             same.as_str(),
             json!({"evt-own":entry(TWO),"evt-rival":entry(ONE)}),
+            "calendarEvent:evt-own".into(),
+            two,
+        ),
+        // Nor does one leave a path that the ledger gives to two events.
+        (
+            moved.as_str(),
+            json!({"evt-own":entry(TWO),"evt-rival":entry(TWO)}),
+            "calendarEvent:evt-own".into(),
+            two,
+        ),
+        (
+            same.as_str(),
+            json!({"evt-own":entry(TWO),"evt-rival":entry(TWO)}),
             "calendarEvent:evt-own".into(),
             two,
         ),

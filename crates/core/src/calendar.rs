@@ -121,6 +121,9 @@ impl Ledger {
     /// Any event of the path may be the right one, so no text says which link the
     /// note should have. It does not tell what the note links either: a view shows
     /// the note as a waiting receipt will leave it, not as it is on disk.
+    ///
+    /// With the real client the path that the ledger has for `event` counts too:
+    /// a change for another path takes it away from the note there.
     pub fn check_only_event(
         &self,
         ws: &Workspace,
@@ -132,7 +135,13 @@ impl Ledger {
         let mut others = self.events_of(ws, sim, note);
         others.retain(|(id, _)| Some(*id) != event);
         if !others.iter().any(|(_, on)| sim.live() || *on == dest) {
-            return Ok(());
+            let from = event.and_then(|id| self.0["events"][id]["relPath"].as_str());
+            return match from {
+                Some(from) if sim.live() && from != note => {
+                    self.check_only_event(ws, sim, from, dest, event)
+                }
+                _ => Ok(()),
+            };
         }
         let others: Vec<_> = (others.iter())
             .map(|(id, on)| format!("event {id:?} on calendar {on:?}"))

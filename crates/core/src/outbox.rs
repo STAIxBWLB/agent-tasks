@@ -633,6 +633,18 @@ impl Record {
         plan.len() == 64 && plan.bytes().all(hex) && self.queued_upsert(sim) && self.never_sent(sim)
     }
 
+    /// Said instead of a hold, which a calendar change with a current approval
+    /// does not have. `what` is what the command cannot do.
+    fn still_approved(&self, sim: &Simulation, ledger: &Ledger, what: &str) -> Result<()> {
+        ensure!(
+            !self.calendar() || !self.approved(sim, ledger),
+            "record {} {what}, because it has an approval that no call has used yet, so nothing was changed. google drain --dry-run -- {} shows whether a drain sends it",
+            self.id(),
+            self.name()
+        );
+        Ok(())
+    }
+
     fn approved(&self, sim: &Simulation, ledger: &Ledger) -> bool {
         sim.live() && self.approval(sim, ledger).is_ok()
     }
@@ -998,6 +1010,9 @@ impl Record {
             && matches!(status, "retryNeeded" | "authBlocked")
             && !self.uncertain(sim)
             && !ledger.unbound(r);
+        if retry {
+            self.still_approved(sim, ledger, "was not released")?;
+        }
         let approved = !retry && self.approved(sim, ledger);
         let sent = released || (approved && self.calendar());
         if !sent && let Some(reason) = self.calendar_refusal(ws, sim) {
@@ -2216,6 +2231,10 @@ impl Workspace {
         let record = record.context("unknown outbox id. Run google status")?;
         record.check_unsettled(self, &sim)?;
         if !record.may_have_been_applied(&sim) && !record.nothing_to_delete() {
+            // A ledger that cannot be read is not what is said here first.
+            if let Ok(ledger) = Ledger::load(self) {
+                record.still_approved(&sim, &ledger, "cannot be confirmed")?;
+            }
             if let Some(reason) = record.calendar_refusal(self, &sim) {
                 let reason = Claims::read(self).reason(self, &sim, &record, reason);
                 bail!("record {id} cannot be confirmed, so nothing was changed. {reason}");
