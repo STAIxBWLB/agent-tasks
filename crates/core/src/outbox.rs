@@ -104,6 +104,10 @@ const SHOW_NEXT: &str = "Then run google drain --dry-run again, which shows the 
 pub(crate) const GIVE_UP: &str =
     "To give this change up instead, follow \"Ending a record\" in docs/live-run.md";
 
+/// Said of a change that needs no call any more.
+const RECEIPT_WAITS: &str =
+    "The record has a receipt, and google drain --dry-run shows what becomes of it";
+
 /// Said of a change whose program did not finish its note.
 const ONLY_PREPARED: &str = "atask does not send this kind of calendar change, one that was only prepared, with provider: gws, and no approval or option lifts that";
 
@@ -2013,7 +2017,13 @@ impl Workspace {
             .map(|r| {
                 let file = r.path.display().to_string();
                 let web_hold = r.web_hold(&sim);
-                let sends = (sim.live() && r.calendar()).then(|| r.sends_when(&sim));
+                let sends = (sim.live() && r.calendar()).then(|| {
+                    if sim.has_receipt(r.id()) {
+                        RECEIPT_WAITS
+                    } else {
+                        r.sends_when(&sim)
+                    }
+                });
                 let v = r.data;
                 // The present wording, so that no live record tells its reader
                 // to retry. The two texts of a fixture run keep their cause.
@@ -3262,6 +3272,16 @@ impl Workspace {
         // The first record whose file another program changed during its call.
         let mut overtaken: Option<String> = None;
         let mut holds = Holds::default();
+        // A receipt can take away what speaks against a delete, such as another
+        // event of its note. As in the plan, that holds the delete too.
+        let before_receipts: BTreeMap<String, Reason> = (records.iter())
+            .filter(|r| chosen.contains(r.id()) && r.data["status"] != "synced")
+            .filter(|r| r.data["op"] == "calendarDelete" && r.decided_alone(&sim))
+            .filter_map(|r| {
+                let error = self.preflight(&sim, &ledger, r).err()?;
+                Some((r.id().to_owned(), Reason::of(&error)))
+            })
+            .collect();
         // Settle every receipt before reserving notes or considering new calls.
         // A failed settlement remains on disk with its receipt for the next run.
         for receipts in [true, false] {
@@ -3288,6 +3308,11 @@ impl Workspace {
                 };
                 // The last gate before the client, whatever preflight saw.
                 let replay = match next {
+                    Ok(Replay::Apply { receipt: None, .. })
+                        if before_receipts.contains_key(&id) =>
+                    {
+                        Err(before_receipts[&id].clone().into())
+                    }
                     Ok(replay @ (Replay::LinkedPatch(_) | Replay::Apply { receipt: None, .. })) => {
                         record.check_send(self, &sim, &ledger, || Ok(replay))
                     }

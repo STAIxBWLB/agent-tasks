@@ -11531,7 +11531,12 @@ mod gws_recovery {
                 let mut sent = serde_json::Deserializer::from_str(sent).into_iter();
                 let sent: Value = sent.next().unwrap().unwrap();
                 assert_eq!(sent, params);
-                // The note keeps its link, and nothing plans the event again.
+                // The note has lost its link, and nothing plans the event again.
+                let note = fs::read_to_string(root.join(ONE)).unwrap();
+                assert!(note.contains("status: cancelled"), "{note}");
+                for key in ["calendarEventId", "calendarId"] {
+                    assert!(!note.contains(key), "{note}");
+                }
                 let plan = shipped(root, PREVIEW);
                 assert_eq!(plan["counts"]["deletes"], 0, "{plan}");
                 assert_eq!(plan["counts"]["inserts"], 0, "{plan}");
@@ -11614,6 +11619,52 @@ mod gws_recovery {
         (id, name)
     }
 
+    // The receipt of one delete takes away the event that holds another one. The
+    // drain that settles it still holds that one, and only the next one sends it.
+    #[test]
+    fn a_receipt_does_not_let_out_a_delete_that_was_held_before_it() {
+        const UPPER: &str = "tasks/active/GRÖSSE.md";
+        const LOWER: &str = "tasks/active/Größe.md";
+        let stub = Stub::new();
+        let note = TIMED.replacen("---\n", "---\nstatus: cancelled\n", 1);
+        let entry = |path: &str| {
+            let mut entry = parse(TRACKED)["ledger"]["events"]["evt-a"].clone();
+            entry["relPath"] = json!(path);
+            entry
+        };
+        let events = json!({"evt-a": entry(UPPER), "evt-b": entry(LOWER)});
+        let notes = json!({(UPPER): linked(&note, "evt-a"), (LOWER): linked(&note, "evt-b")});
+        let case = json!({"notes":notes,"ledger":{"schema":1,"events":events}});
+        let tmp = live(&case, &stub);
+        let root = tmp.path();
+        if fs::read_dir(root.join("tasks/active")).unwrap().count() < 2 {
+            return; // This volume keeps both paths in one file.
+        }
+        let plan = shipped(root, PREVIEW);
+        assert_eq!(plan["counts"]["deletes"], 2, "{plan}");
+        shipped(root, &publish_reviewed(&plan));
+        let status = shipped(root, STATUS);
+        let id_of = |event: &str| {
+            let row = (status.as_array().unwrap().iter()).find(|r| r["googleTaskId"] == event);
+            row.unwrap()["id"].as_str().unwrap().to_owned()
+        };
+        let (gone, other) = (id_of("evt-a"), id_of("evt-b"));
+        stub.mode("gone");
+        shipped(root, &[DRAIN, &["--", &name_of(root, &gone)]].concat());
+        stub.mode("ok");
+        confirm(root, &gone, "evt-a").unwrap();
+        fs::remove_file(root.join(UPPER)).unwrap();
+        let calls = stub.calls().len();
+        let names = [name_of(root, &gone), name_of(root, &other)];
+        let report = viewed_drain(root, &[&names[0], &names[1]]);
+        assert_eq!(report["synced"], json!([gone]), "{report}");
+        let why = report["held"][&other].as_str().unwrap();
+        assert!(why.contains("one event at most"), "{why}");
+        assert_eq!(stub.calls().len(), calls);
+        sends_once(root, &other, &name_of(root, &other));
+        assert_eq!(get(root, LEDGER)["events"], json!({}));
+    }
+
     // One call is all that a plan approves, whatever it did. Until the record is
     // settled or ended nothing is published, and its entry stays.
     #[test]
@@ -11647,6 +11698,12 @@ mod gws_recovery {
                 assert_eq!(settles(&root, &id, SENT).is_ok(), gone, "{mode}");
                 if gone {
                     confirm(&root, &id, SENT).unwrap();
+                    let status = shipped(&root, STATUS);
+                    let said = status[0]["lastError"].as_str().unwrap();
+                    assert!(!said.contains(ONLY_PREPARED), "{mode}: {said}");
+                    if mode == "gone" {
+                        assert!(said.contains("The record has a receipt"), "{said}");
+                    }
                     let report = viewed(&root, SETTLE_ONLY, &[&name_of(&root, &id)]);
                     assert_eq!(report["synced"], json!([id]), "{report}");
                     assert_eq!(get(&root, LEDGER)["events"], json!({}), "{mode}");
@@ -15490,6 +15547,25 @@ fn gws_says_what_holds_a_delete() {
             put(root, path, note);
         }
     }
+}
+
+// The last look could not read it as a note, so the plan does not list the delete.
+#[cfg(unix)]
+#[test]
+fn gws_holds_the_delete_of_a_note_whose_path_is_a_folder() {
+    use gws_stub::*;
+    let stub = Stub::new();
+    let events = json!({"evt-a": parse(TRACKED)["ledger"]["events"]["evt-a"]});
+    let path = events["evt-a"]["relPath"].as_str().unwrap();
+    let tmp = live(
+        &json!({"notes":{},"ledger":{"schema":1,"events":events}}),
+        &stub,
+    );
+    fs::create_dir_all(tmp.path().join(path)).unwrap();
+    let plan = shipped(tmp.path(), PREVIEW);
+    assert_eq!(plan["counts"]["deletes"], 0, "{plan}");
+    let why = plan["held"]["calendarDelete:evt-a"].as_str().unwrap();
+    assert!(why.contains("is a folder"), "{why}");
 }
 
 // A missing folder holds only the delete of its note. A note that cannot be read

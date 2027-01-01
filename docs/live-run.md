@@ -264,7 +264,7 @@ It is refused, and changes nothing, unless the call of the record may have been 
 - **Another record has a receipt that is not settled.** This is another calendar record, or a task record whose receipt atask cannot read or match. Settle that one first, by its own reason in the view, then run the same command again. If nothing settles it, this record stays held or is ended.
 - **The note is not at the `taskPath`** of a `calendarUpsert`, also if another note links the event now. If the note was moved and you are sure which one it is, put it back until the record shows `synced`, unless a desktop execution claim exists for it. If another note is at that path, or you cannot tell, end the record or keep it held. An insert is linked to whatever unlinked note is at its path.
 - **The note or the ledger names another event for the path**, on whatever calendar. Leave both as they are and end the record. No command settles a note with two events: see "A note with two events" below.
-- **An active note still links the event of a delete.** The message names the note. If you made sure that the event is gone, and that the link and the calendar of the note are both those of the record, remove the link from the note and confirm the record again. The next plan then lists a new event for the note. If the file does not have the link, an earlier receipt still writes it: settle that one first. In any other case leave the link as it is and keep the record held.
+- **An active note still links the event of a delete.** The message names the note. If you made sure that the event is gone, and that the link and the calendar of the note are both those of the record, remove the link from the note and confirm the record again. The next plan then lists a new event for the note if it has a start time. An all-day note gets none. If the file does not have the link, an earlier receipt still writes it: settle that one first. In any other case leave the link as it is and keep the record held.
 - **The event already has a ledger entry for another note.** The record did not create that event. Check the ID that you set as `REMOTE_ID`. If no other event fits, the insert left nothing that you can confirm: keep the record held or end it.
 - **The record names its calendar by a key of `workspace.config.yaml`.** If this was the ID of its calendar when the change was queued, and the settings were changed since, restore the earlier settings, then run the same command again. Otherwise the record cannot be confirmed: end it.
 - **The ledger has no entry for the event on its calendar, or its event ID cannot be a Google ID**, such as a quoted one. The record cannot be confirmed. If it is an update and the ledger has no entry for the event on any calendar, "Sending one record" below can settle it. Otherwise end it. Do not write the entry or the ID by hand.
@@ -355,11 +355,11 @@ Never move an ended file back into the outbox. The desktop app could send it, an
 
 With `provider: gws` atask deletes an event only as part of a reviewed plan, with one call in the hour after its publication ("Publishing a plan" above). `google approve` takes no delete of an event. Deleting a task and the offline fixture are not affected.
 
-The plan lists a `delete` for an event of the ledger that no note asks for any more, if all of this is true. atask checks it again when the plan is published and last before the call:
+The plan lists a `delete` for an event of the ledger that no note asks for any more, if all of this is true. atask checks it again when the plan is published and last before the call. A drain also checks it as things are before it settles a receipt: what holds the delete then holds it for that whole drain, and the next preview shows whether it still does.
 
 - The ledger has the event on the `default_calendar`, and its ID can be one of Google.
 - The ledger has no other event for the same note, on any calendar. Paths that differ only in case or in the Unicode form of a character count as one note unless two separate files are there. Some volumes open the same file under both paths: that is one note.
-- atask can read every note, and the folder of the note exists.
+- atask can read every note, the folder of the note exists, and no folder has the path of the note.
 - No note links the event, or only one does, which has `status: cancelled` and names the `default_calendar` or no calendar.
 - No other note is at the path of the event.
 
@@ -373,6 +373,7 @@ To have an event deleted, set `status: cancelled` in its note and leave its link
 - **The ledger has another event for the same note.** See "A note with two events" below. Until the ledger has only one of them, the delete stays held.
 - **A folder is missing.** After an incomplete checkout, restore it. If the notes really were removed, create the folder empty. Then begin again with a new preview.
 - **A note cannot be read**, or its links cannot be verified. Repair the file that the reason names, then begin again with a new preview.
+- **A folder has the path of the note.** The delete stays held as long as it is there.
 - **The event ID cannot be a Google ID.** The delete stays held.
 
 **A `calendarDelete` in the outbox** makes its one call only while the plan that queued it approves it. Without that, for example one that the desktop app or an earlier version queued, one whose hour has passed or one whose call failed, it is held:

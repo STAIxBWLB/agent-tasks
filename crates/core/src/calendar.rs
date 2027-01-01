@@ -225,8 +225,17 @@ impl Ledger {
             self.check_only_event(ws, sim, note, dest, Some(id))?;
         }
         let from = entry["relPath"].as_str().unwrap();
-        require_parent(ws, from)?;
-        require_parent(ws, path)?;
+        for place in [from, path] {
+            require_parent(ws, place)?;
+            // The last look reads the note, and a scan does not list this.
+            ensure!(
+                !ws.checked(place)?.is_dir(),
+                naming!(
+                    [place],
+                    "{place:?} is a folder, so atask cannot tell whether the note of this event is gone. {LINKS_STAY}"
+                )
+            );
+        }
         ensure!(
             linked.len() < 2,
             naming!(
