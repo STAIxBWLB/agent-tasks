@@ -1605,22 +1605,15 @@ fn a_receipt_never_settles_on_a_calendar_that_took_the_name_of_its_own() {
     converged(root, 1, 1);
 }
 
-// Not if that drain could not settle it: the receipt does not name the calendar.
+// Issue #59: nothing but the record says where an insert belongs, and the key may
+// stand for another calendar by now. The other records do not wait for it.
 #[test]
-fn an_interrupted_settlement_for_a_calendar_named_by_its_key_stays_held() {
+fn an_insert_that_names_its_calendar_by_a_key_is_held_before_its_call() {
     let tmp = pair();
     let root = tmp.path();
-    put(
-        root,
-        ONE,
-        &TIMED.replace("title:", "calendarEventId: &blank ''\ntitle:"),
-    );
     let mut record = insert_record(true, "a", ONE);
     record["calendarId"] = json!("team");
     save(root, &record_path("a"), &record);
-    assert_eq!(viewed_drain(root, &[])["synced"], json!([]));
-    assert_eq!(call_count(root), 1);
-    put(root, ONE, TIMED);
     let mut patch = insert_record(true, "b", TWO);
     patch["googleTaskId"] = json!("evt-b");
     save(root, &record_path("b"), &patch);
@@ -1630,19 +1623,7 @@ fn an_interrupted_settlement_for_a_calendar_named_by_its_key_stays_held() {
     save(root, LEDGER, &json!({"schema":1,"events":{"evt-b":entry}}));
     let report = held(root, "a", "names its calendar by the key");
     assert_eq!(report["synced"], json!(["b"]), "{report}");
-    assert_eq!(call_count(root), 2);
-}
-
-// The fixture still takes a key for the call and its settlement in one drain.
-#[test]
-fn the_fixture_settles_its_own_call_for_a_calendar_named_by_its_key() {
-    let tmp = fixture(&json!({"notes":{(ONE):TIMED}}));
-    let root = tmp.path();
-    let mut record = insert_record(true, "a", ONE);
-    record["calendarId"] = json!("team");
-    save(root, &record_path("a"), &record);
-    assert_eq!(viewed_drain(root, &[])["synced"], json!(["a"]));
-    converged(root, 1, 1);
+    assert_eq!(call_count(root), 1);
 }
 
 // Issue #59: the event of the record is on the calendar that had the saved ID.
@@ -4663,6 +4644,7 @@ case "$mode" in
   garbled) printf 'not json {SECRET}\n' ;;
   say) cat "$here/say" ;;
   meanwhile) cp "$here/note" "$(cat "$here/path")"; cat "$here/say" ;;
+  during) cat "$here/say"; sh "$here/during" "$(cat "$here/path")" "$here/note" ;;
   locked) cp "$here/note" "$(cat "$here/path")"; chmod 000 "$(cat "$here/path")"; cat "$here/say" ;;
   tell) cat "$here/say"; cat "$here/tell" >&2 ;;
   flood) cat "$here/say"; head -c 3000000 /dev/zero | tr '\0' ' ' ;;
@@ -11415,6 +11397,9 @@ mod gws_recovery {
                 let note = fs::read(root.join(ONE)).unwrap();
                 let ledger = fs::read(root.join(LEDGER)).unwrap();
 
+                let why = "only a task change takes a word";
+                not_approved(root, &id, &["--not-applied"], why);
+                assert_eq!(get(root, &record_path(&id)), record, "{at}");
                 let name = approved(root, &id, &[]);
                 assert_eq!(fs::read(root.join(LEDGER)).unwrap(), ledger, "{at}");
                 let view = shipped(root, &[VIEW, &["--", &name]].concat());
@@ -11888,9 +11873,128 @@ mod gws_recovery {
         let why = report["held"][&id].as_str().unwrap();
         assert!(why.contains(elsewhere), "{why}");
         assert_eq!(get(root, LEDGER), both);
+        // One refusal names every event that the note has.
+        both["events"].as_object_mut().unwrap().remove(SENT);
+        both["events"]["evt-two"] = json!({"calendarId":DEFAULT,"relPath":TWO,"payload":payload});
+        save(root, LEDGER, &both);
+        let report = viewed_drain(root, &[&name]);
+        let why = report["held"][&id].as_str().unwrap();
+        for part in ["\"evt-rival\"", elsewhere, "\"evt-two\"", DEFAULT, SENT] {
+            assert!(why.contains(part), "{part}: {why}");
+        }
+        // The note has the event already, so the receipt adds none.
+        both["events"][SENT] = json!({"calendarId":DEFAULT,"relPath":TWO,"payload":payload});
+        save(root, LEDGER, &both);
+        {
+            let (_outer, root) = copy(root);
+            let root = root.as_path();
+            assert_eq!(viewed_drain(root, &[&name])["synced"], json!([id]));
+            let events = &get(root, LEDGER)["events"];
+            for event in ["evt-rival", "evt-two"] {
+                assert_eq!(events[event], both["events"][event]);
+            }
+        }
         put(root, LEDGER, r#"{"schema":1,"events":{}}"#);
         assert_eq!(viewed_drain(root, &[&name])["synced"], json!([id]));
         assert_eq!(get(root, LEDGER)["events"][SENT]["relPath"], TWO);
+    }
+
+    // The live plan queues no insert for a note whose event is on any calendar.
+    #[test]
+    fn a_live_plan_holds_an_insert_whose_note_has_an_event_elsewhere() {
+        let stub = Stub::new();
+        let tmp = live(&json!({"notes":{(ONE):TIMED}}), &stub);
+        let root = tmp.path();
+        let elsewhere = "earlier@calendar.example.invalid";
+        let entry = json!({"calendarId":elsewhere,"relPath":ONE,"payload":{},
+            "syncedAt":"2026-07-20T00:00:00Z"});
+        save(
+            root,
+            LEDGER,
+            &json!({"schema":1,"events":{"evt-rival":entry}}),
+        );
+        let plan = ok(root, PREVIEW);
+        let why = plan["held"][format!("calendarInsert:{ONE}")].as_str();
+        let why = why.unwrap_or_else(|| panic!("{plan}"));
+        for part in ["\"evt-rival\"", elsewhere] {
+            assert!(why.contains(part), "{part}: {why}");
+        }
+    }
+
+    // Another program writes or removes the file of a record while its call runs.
+    // Its own change stays, unless that would lose what the call may have done.
+    #[test]
+    fn a_record_file_that_changes_during_its_call_is_not_written_over() {
+        const WRITE: &str = "cp \"$2\" \"$1\"";
+        const REMOVE: &str = "rm \"$1\"";
+        const REFUSED: &str = "; echo '{\"error\":{\"code\":400}}' >&2; exit 1";
+        const UNKNOWN: &str = "; echo '{\"error\":{\"code\":500}}' >&2; exit 1";
+        for calendar in [false, true] {
+            let stub = Stub::new();
+            let (tmp, id, name) = if calendar {
+                let (tmp, id) = unbound(&stub);
+                let name = approved(tmp.path(), &id, &[]);
+                (tmp, id, name)
+            } else {
+                approved_insert("task insert", &stub)
+            };
+            let file = record_path(&id);
+            let stale = get(tmp.path(), &file);
+            let mut other = stale.clone();
+            let field = if calendar { "calendar" } else { "payload" };
+            other[field]["title"] = json!("Another change");
+            for (what, text) in [(WRITE, &stale), (WRITE, &other), (REMOVE, &stale)] {
+                for end in ["", REFUSED, UNKNOWN] {
+                    let at = format!("{calendar}, {what}{end}, {}", text == &other);
+                    let (_outer, root) = copy(tmp.path());
+                    let root = root.as_path();
+                    let made = if calendar { SENT } else { "made-1" };
+                    let say = if end.is_empty() {
+                        json!({"id":made}).to_string()
+                    } else {
+                        String::new()
+                    };
+                    for (name, text) in [
+                        ("say", say),
+                        ("note", text.to_string()),
+                        ("path", root.join(&file).to_str().unwrap().to_owned()),
+                        ("during", format!("{what}{end}")),
+                    ] {
+                        fs::write(stub.dir.path().join(name), text).unwrap();
+                    }
+                    stub.mode("during");
+                    let calls = call_count(root);
+                    let report = shipped(root, &[DRAIN, &["--", &name]].concat());
+                    assert_eq!(call_count(root), calls + 1, "{at}: {report}");
+                    let after = get(root, &file);
+                    let kept =
+                        what == WRITE && end != UNKNOWN && (text == &other || end.is_empty());
+                    if kept {
+                        assert_eq!(&after, text, "{at}");
+                        assert_eq!(report["synced"], json!([]), "{at}: {report}");
+                    } else {
+                        // What is left is the result, and nothing allows a call.
+                        assert!(after.get("sendApproval").is_none(), "{at}: {after}");
+                        assert_eq!(after["lastError"].is_null(), end.is_empty(), "{at}");
+                    }
+                    if end.is_empty() {
+                        let receipts = get(root, RECEIPTS);
+                        assert_eq!(receipts["receipts"][&id]["result"], made, "{at}");
+                    }
+                    // Nothing is sent a second time, and a stale copy settles.
+                    stub.mode("say");
+                    let now = name_of(root, &id);
+                    let again = shipped(root, &[DRAIN, &["--", &now]].concat());
+                    assert_eq!(call_count(root), calls + 1, "{at}: {again}");
+                    let settled = end.is_empty() && text == &stale;
+                    assert_eq!(
+                        get(root, &file)["status"] == "synced",
+                        settled,
+                        "{at}: {again}"
+                    );
+                }
+            }
+        }
     }
 
     // The files of the record are as they were, but the event has two notes now.

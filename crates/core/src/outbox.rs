@@ -173,6 +173,15 @@ impl Record {
             .context("cannot save outbox status. Check permissions and inspect google status before retrying")
     }
 
+    /// Save after a call, which is evidence also if the file is gone by then.
+    fn save_result(&self, ws: &Workspace) -> Result<()> {
+        if ws.preview || self.path.try_exists()? {
+            return self.save(ws);
+        }
+        atomic(&self.path, &serde_json::to_vec_pretty(&self.data)?, true)
+            .context("the file of this record was removed while its call ran and cannot be written back. Check permissions and inspect google status before retrying")
+    }
+
     /// Refuses a record whose change is recorded as applied, also one that no
     /// longer matches its receipt.
     fn check_unsettled(&self, ws: &Workspace, sim: &Simulation) -> Result<()> {
@@ -485,12 +494,14 @@ impl Record {
         }
     }
 
+    fn on_disk(&self) -> Option<Value> {
+        (fs::read(&self.path).ok()).and_then(|text| serde_json::from_slice(&text).ok())
+    }
+
     /// Whether the file still holds this record. Two values are equal in any key
     /// order, and the intent is not, so this compares their text.
     fn unchanged(&self) -> bool {
-        let now: Option<Value> =
-            (fs::read(&self.path).ok()).and_then(|text| serde_json::from_slice(&text).ok());
-        now.map(|now| now.to_string()) == Some(self.data.to_string())
+        self.on_disk().map(|now| now.to_string()) == Some(self.data.to_string())
     }
 
     /// Why no confirmation is offered. The refusal can be one that a person can
@@ -2261,7 +2272,8 @@ impl Workspace {
                 targets == [path],
                 "the note of this change is not at {path:?}, and {targets:?} links the event now"
             );
-            ledger.check_only_event(&ws, path, &result)?;
+            let (_, dest) = sim.destination(None)?;
+            ledger.check_only_event(&ws, sim, path, dest, Some(&result))?;
         }
         Ok(result)
     }
@@ -2488,6 +2500,11 @@ impl Workspace {
             return Err(not_sent(why));
         }
         let record = &records[at];
+        // Last, so that it hides no other reason.
+        ensure!(
+            !(saved && not_applied),
+            "record {id} was not approved and nothing was changed. It is an event update, and only a task change takes a word on what an earlier call left. Compare the event with the queued change as docs/live-run.md describes, then run the same command without that option"
+        );
         // Only the lock of atask is held, as in `end`.
         let now = Record {
             path: record.path.clone(),
@@ -2614,7 +2631,7 @@ impl Workspace {
                 .unwrap_or_else(|| record.approve_step(self, sim))
         );
         if record.calendar() {
-            ledger.authorize(sim, &record.data, None)?;
+            ledger.authorize(self, sim, &record.data, None)?;
         }
         let r = &mut record.data;
         // An imported interruption may have zero attempts. An explicit retry
@@ -2888,7 +2905,7 @@ impl Workspace {
                 bail!("{why:#}. {GIVE_UP}");
             }
         } else if record.calendar() {
-            ledger.authorize(sim, data, receipt.as_deref())?;
+            ledger.authorize(self, sim, data, receipt.as_deref())?;
         }
         record.check_payload()?;
         if receipt.is_none() {
@@ -3099,6 +3116,7 @@ impl Workspace {
                     }
                 };
                 let mut looked_at = None;
+                let mut replaced = false;
                 // The fake effect and receipt are committed together under the lock.
                 let result = if receipt.is_some() {
                     receipt
@@ -3161,6 +3179,12 @@ impl Workspace {
                     } else {
                         sim.call(&record.data, &calendar)
                     };
+                    // Another program can have written the file while the call
+                    // ran. Nothing here has changed the record since its save.
+                    replaced = sim.live()
+                        && !self.preview
+                        && record.path.try_exists().unwrap_or(true)
+                        && !record.unchanged();
                     let known = match &called {
                         Ok(Called::Failed { error, .. }) => crate::provider::outcome(error),
                         // Only a failed settlement holds the record now.
@@ -3222,7 +3246,20 @@ impl Workspace {
                                 .saturating_add(1)
                         );
                         record.data["updatedAt"] = json!(Utc::now().to_rfc3339());
-                        record.save(self)?;
+                        // Another change in the file stays if this call had no
+                        // effect. Without the evidence of one that may have had
+                        // one, the change could be sent twice.
+                        let newer = replaced
+                            && record.data["lastError"]
+                                .as_str()
+                                .is_some_and(crate::provider::refused)
+                            && record.on_disk().is_none_or(|now| {
+                                crate::simulation::intent(&now)
+                                    != crate::simulation::intent(&record.data)
+                            });
+                        if !newer {
+                            record.save_result(self)?;
+                        }
                         continue;
                     };
                     let result = Some(result);
@@ -3244,7 +3281,11 @@ impl Workspace {
                     result
                 };
                 if let Some(remote_id) = result {
-                    let settled = if record.calendar() {
+                    let settled = if replaced {
+                        Err(anyhow::anyhow!(
+                            "the file of record {id} changed while the call ran, so it was not written and the change was not settled"
+                        ))
+                    } else if record.calendar() {
                         let called = looked_at.is_some();
                         if looked_at
                             .is_some_and(|files| self.call_files(record).ok() != Some(files))
@@ -3320,7 +3361,7 @@ impl Workspace {
                     report.failed.push(id);
                 }
                 record.data["updatedAt"] = json!(Utc::now().to_rfc3339());
-                record.save(self)?;
+                record.save_result(self)?;
             }
         }
         let outdated = sim.live() && !self.preview && !report.called.is_empty();

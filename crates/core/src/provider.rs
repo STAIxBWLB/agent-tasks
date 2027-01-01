@@ -136,6 +136,12 @@ pub(crate) fn no_effect(error: &str) -> bool {
         || HELD_NO_EFFECT.contains(&error)
 }
 
+/// Whether a lastError value shows that the call changed nothing, also if the
+/// record stays held for it.
+pub(crate) fn refused(error: &str) -> bool {
+    no_effect(error) || error == NOT_FOUND || permission_denied(error)
+}
+
 /// Whether a lastError value is a structured refusal for missing permission.
 /// Nothing was applied, but it stays held until a person restores access.
 pub(crate) fn permission_denied(error: &str) -> bool {
