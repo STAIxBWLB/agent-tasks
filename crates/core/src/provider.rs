@@ -1149,9 +1149,7 @@ mod tests {
             });
             assert_eq!(outlived(&child), !collected);
             assert_eq!(collect.join().unwrap(), collected);
-            if !collected {
-                child.wait().unwrap();
-            }
+            assert_eq!(child.wait().is_ok(), !collected);
         }
     }
 
