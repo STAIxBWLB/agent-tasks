@@ -5852,15 +5852,17 @@ fn gws_unreadable_object_beside_a_rejection_stays_unknown() {
 
 // A drain saves a live failure in the record. It must not first need to write
 // the receipt file, which did not change.
+// Only the use of an approval is saved there before the call.
 #[cfg(unix)]
 #[test]
+#[cfg_attr(not(debug_assertions), ignore = "needs the test switch")]
 fn gws_failure_is_saved_without_writing_receipts() {
     use gws_stub::*;
     use std::os::unix::fs::PermissionsExt;
     let stub = Stub::new();
     let tmp = live(&json!({"notes":{(ONE):TIMED}}), &stub);
     let root = tmp.path();
-    queue_task(root, ONE);
+    queue_unapproved(root, ONE);
     let id = pending_for(root, ONE)["id"].as_str().unwrap().to_owned();
     stub.mode("rate");
     let today = root.join(".maru/today");
@@ -8036,16 +8038,22 @@ mod gws_recovery {
             }),
         ];
         let stub = Stub::new();
-        for (op, change, fits, edit) in cases {
-            let at = format!("{op}, {change}");
+        let both = cases.iter().flat_map(|case| [(case, false), (case, true)]);
+        for ((op, change, fits, edit), used) in both {
+            let at = format!("{op}, {change}, used approval: {used}");
             let (tmp, id) = pending(op, &stub);
             let root = tmp.path();
             let mut record = get(root, &record_path(&id));
-            record["status"] = json!("authBlocked");
-            record["attempts"] = json!(1);
-            record["lastError"] = json!(MARKERS[0]);
+            if !used {
+                record["status"] = json!("authBlocked");
+                record["attempts"] = json!(1);
+                record["lastError"] = json!(MARKERS[0]);
+            }
             edit(root, &mut record);
             save(root, &record_path(&id), &record);
+            if used {
+                put_used_approval(root, &id);
+            }
             let before = snapshot(root);
             // Some of these records no command reads at all.
             let readable = shipped_cli(root, STATUS).output().unwrap().status.success();
@@ -8378,6 +8386,32 @@ mod gws_recovery {
         let mut record = get(root, &record_path(id));
         record["sendApproval"]["plan"] = json!("f".repeat(64));
         save(root, &record_path(id), &record);
+    }
+
+    // As if the hour of its approval had passed, which is never older than one
+    // that an earlier call used.
+    fn expire(root: &Path, id: &str) {
+        let mut record = get(root, &record_path(id));
+        record["sendApproval"]["approvedAt"] = json!("2026-01-01T00:00:00Z");
+        save(root, &record_path(id), &record);
+        let mut receipts = get(root, RECEIPTS);
+        receipts["usedApprovals"][id] = json!("2025-12-31T00:00:00Z");
+        save(root, RECEIPTS, &receipts);
+    }
+
+    // The file of a record from before the call that used its approval.
+    fn put_used_approval(root: &Path, id: &str) {
+        let now = chrono::Utc::now().to_rfc3339();
+        let mut record = get(root, &record_path(id));
+        record["sendApproval"] = json!({"intent":"","approvedAt":now});
+        save(root, &record_path(id), &record);
+        let mut receipts = if root.join(RECEIPTS).exists() {
+            get(root, RECEIPTS)
+        } else {
+            json!({"schema":"atask.gws-receipts.v1","receipts":{}})
+        };
+        receipts["usedApprovals"] = json!({(id):now});
+        save(root, RECEIPTS, &receipts);
     }
 
     // Any of the events may be right, also when the note has no link and the
@@ -8939,7 +8973,7 @@ mod gws_recovery {
                 assert!(why.starts_with("provider_outcome_unknown:"), "{at}: {why}");
                 assert!(why.contains("repeats a field"), "{at}: {why}");
                 assert_eq!(get(root, &record_path(&id))["googleTaskId"], "", "{at}");
-                assert!(!root.join(RECEIPTS).exists(), "{at}");
+                assert_eq!(get(root, RECEIPTS)["receipts"], json!({}), "{at}");
             }
         }
         // Any other field says nothing about the outcome.
@@ -13253,6 +13287,187 @@ mod gws_recovery {
         assert_eq!(call_count(root), calls + 1);
     }
 
+    // A used approval cannot be taken out of a file that another program broke
+    // during the call. The file can come back as it was before it.
+    #[test]
+    #[cfg_attr(not(debug_assertions), ignore = "needs the test switch")]
+    fn a_used_approval_does_not_count_again_in_a_file_that_comes_back() {
+        const USED: &str = "its file still has an approval that a call already used";
+        for op in [
+            "task insert",
+            "task patch",
+            "task complete",
+            "task delete",
+            "calendar insert",
+            "calendar patch",
+            "calendar delete",
+            "calendar unbound",
+        ] {
+            let stub = Stub::new();
+            let (tmp, id) = callable(op, &stub);
+            let root = tmp.path();
+            let planned = op.starts_with("calendar") && op != "calendar unbound";
+            if planned {
+                put_plan_approval(root, &id);
+            } else {
+                approved(root, &id, &[]);
+            }
+            let file = root.join(record_path(&id));
+            let old = fs::read(&file).unwrap();
+            let refused = "printf '{' > \"$1\"; echo '{\"error\":{\"code\":400}}' >&2; exit 1";
+            for (name, text) in [
+                ("say", ""),
+                ("path", file.to_str().unwrap()),
+                ("during", refused),
+            ] {
+                fs::write(stub.dir.path().join(name), text).unwrap();
+            }
+            stub.mode("during");
+            let calls = call_count(root);
+            let name = name_of(root, &id);
+            run(root, &[DRAIN, &["--", &name]].concat());
+            assert_eq!(call_count(root), calls + 1, "{op}");
+            assert_eq!(fs::read(&file).unwrap(), b"{", "{op}");
+
+            fs::write(&file, old).unwrap();
+            stub.mode("ok");
+            stays(root, &id, USED);
+            assert_eq!(call_count(root), calls + 1, "{op}");
+            end_refused(root, &id, false, "");
+            if planned {
+                continue;
+            }
+            // A new approval counts once, for a task only with the statement
+            // that the earlier call left nothing.
+            let stated: &[&str] = if op.starts_with("task") {
+                not_approved(root, &id, &[], USED);
+                &["--not-applied"]
+            } else {
+                &[]
+            };
+            let name = approved(root, &id, stated);
+            sends_once(root, &id, &name);
+        }
+    }
+
+    // No drain settles the receipt of a prepared record, so it is never confirmed.
+    #[test]
+    fn a_prepared_record_with_a_used_approval_can_be_ended() {
+        for op in [
+            "task insert",
+            "task patch",
+            "task complete",
+            "task delete",
+            "calendar insert",
+            "calendar patch",
+            "calendar delete",
+            "calendar unbound",
+        ] {
+            let stub = Stub::new();
+            let (tmp, id) = callable(op, &stub);
+            let root = tmp.path();
+            let mut record = get(root, &record_path(&id));
+            record["status"] = json!("prepared");
+            save(root, &record_path(&id), &record);
+            put_used_approval(root, &id);
+            stays(root, &id, "may or may not have been applied");
+            let view = shipped(root, &[VIEW, &["--", &name_of(root, &id)]].concat());
+            let reason = view["records"][0]["reason"].as_str().unwrap();
+            assert!(reason.contains("only prepared"), "{op}: {reason}");
+            assert!(reason.contains("Ending a record"), "{op}: {reason}");
+            assert!(!reason.contains("REMOTE_ID"), "{op}: {reason}");
+            unconfirmed(root, &id, SENT, &format!("record {id} is only prepared"));
+            let retry = ["google", "retry", "--", &id];
+            shipped_refused(root, &retry, "may or may not have been applied");
+            shipped_refused(root, &retry, "Ending a record");
+            end_refused(root, &id, false, NEEDS);
+            // A task change that was not applied can be sent again, while its note
+            // is as it was prepared.
+            if cfg!(debug_assertions) && op == "task complete" {
+                let (_outer, root) = copy(root);
+                let name = approved(&root, &id, &["--not-applied"]);
+                sends_once(&root, &id, &name);
+            }
+            ends(root, &id, true);
+        }
+    }
+
+    // What its call left is not known, so another insert could make a duplicate.
+    #[test]
+    fn a_new_insert_waits_for_one_with_a_used_approval() {
+        for calendar in [true, false] {
+            for (first, later) in [("a", "b"), ("b", "a")] {
+                let stub = Stub::new();
+                let tmp = live(&json!({"notes":{(ONE):TIMED,(TWO):TIMED}}), &stub);
+                let root = tmp.path();
+                save(
+                    root,
+                    &record_path(first),
+                    &insert_record(calendar, first, ONE),
+                );
+                save(
+                    root,
+                    &record_path(later),
+                    &insert_record(calendar, later, TWO),
+                );
+                let names = [name_of(root, first), name_of(root, later)];
+                // Without the used approval the other one does not wait for it.
+                let remains = format!("insert {first} remains unresolved");
+                let named = ["--", &names[0], &names[1]];
+                let view = shipped(root, &[VIEW, &named].concat()).to_string();
+                assert!(!view.contains(&remains), "{calendar}, {first}: {view}");
+                put_used_approval(root, first);
+                if calendar {
+                    put_plan_approval(root, later);
+                } else {
+                    put_approval(root, later);
+                }
+                let names = [name_of(root, first), name_of(root, later)];
+                let held = viewed_drain(root, &[&names[0], &names[1]]);
+                let why = held["held"][first].as_str().unwrap();
+                assert!(why.contains("may or may not have been applied"), "{why}");
+                let why = held["held"][later].as_str().unwrap();
+                assert!(why.contains(&remains), "{calendar}, {first}: {why}");
+                assert!(stub.calls().is_empty(), "{calendar}, {first}");
+            }
+        }
+    }
+
+    // Without the saved mark the approval could count twice, so no call is made.
+    #[test]
+    fn no_call_is_made_if_the_use_of_its_approval_cannot_be_saved() {
+        use std::os::unix::fs::PermissionsExt;
+        let stub = Stub::new();
+        let (tmp, id) = callable("calendar unbound", &stub);
+        let root = tmp.path();
+        let name = approved(root, &id, &[]);
+        let (calls, today) = (call_count(root), root.join(".maru/today"));
+        let before = fs::read(root.join(record_path(&id))).unwrap();
+        let drain = [DRAIN, &["--", &name]].concat();
+        fs::set_permissions(&today, fs::Permissions::from_mode(0o555)).unwrap();
+        let out = shipped_cli(root, &drain).output().unwrap();
+        fs::set_permissions(&today, fs::Permissions::from_mode(0o755)).unwrap();
+        let error = String::from_utf8(out.stderr).unwrap();
+        assert!(!out.status.success(), "{error}");
+        assert!(error.contains("so its gws call was not made"), "{error}");
+        assert_eq!(call_count(root), calls);
+        assert_eq!(fs::read(root.join(record_path(&id))).unwrap(), before);
+        sends_once(root, &id, &name);
+
+        // What cannot be read could hide a used approval.
+        for used in [
+            json!([]),
+            json!({"x":1}),
+            json!({"x":"yesterday"}),
+            json!(null),
+        ] {
+            let mut receipts = get(root, RECEIPTS);
+            receipts["usedApprovals"] = used;
+            save(root, RECEIPTS, &receipts);
+            shipped_refused(root, VIEW, "invalid usedApprovals");
+        }
+    }
+
     // What a changed file is for is not known, so the next record waits, whatever
     // came of the call. A file that is only as it was before the call is no change.
     #[test]
@@ -13792,15 +14007,11 @@ mod gws_recovery {
             };
             unconfirmed();
             // Also when the approval is no longer current.
-            let mut record = get(root, &file);
-            record["sendApproval"]["approvedAt"] = json!("2026-01-01T00:00:00Z");
-            save(root, &file, &record);
+            expire(root, &id);
             unconfirmed();
             stays(root, &id, APPROVE);
             approved(root, &id, &[]);
-            record = get(root, &file);
-            record["sendApproval"]["approvedAt"] = json!("2026-01-01T00:00:00Z");
-            save(root, &file, &record);
+            expire(root, &id);
             unconfirmed();
             // The call of the insert itself can be confirmed.
             let name = approved(root, &id, &[]);

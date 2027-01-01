@@ -9,6 +9,7 @@
 //! Only a fixed outcome class and the exit code are recorded.
 use crate::storage::atomic;
 use anyhow::{Context, Result, ensure};
+use chrono::{DateTime, FixedOffset};
 use serde::{
     Deserialize, Deserializer,
     de::{MapAccess, SeqAccess, Visitor},
@@ -26,10 +27,15 @@ use std::{
 
 pub(crate) const RECEIPTS: &str = ".maru/today/gws-receipts.json";
 const SCHEMA: &str = "atask.gws-receipts.v1";
+const USED: &str = "usedApprovals";
 // Short, so that a process the client leaves behind is found at once.
 const POLL: Duration = Duration::from_millis(1);
 pub(crate) const DEFAULT_TIMEOUT: u64 = 30;
 pub(crate) const MAX_TIMEOUT: u64 = 300;
+
+fn instant(at: &str) -> Option<DateTime<FixedOffset>> {
+    DateTime::parse_from_rfc3339(at).ok()
+}
 
 /// How one provider call ended, mapped onto the outbox's recognized states.
 #[derive(Debug, PartialEq, Eq)]
@@ -181,6 +187,9 @@ pub(crate) struct Gws {
     timeout: Duration,
     file: PathBuf,
     receipts: BTreeMap<String, Value>,
+    /// The `approvedAt` of the last approval that a call of each record used.
+    /// The record file can come back with it, so it does not say so itself.
+    used: BTreeMap<String, String>,
 }
 
 impl Gws {
@@ -195,7 +204,7 @@ impl Gws {
             (1..=MAX_TIMEOUT).contains(&secs),
             "task_management.gws_timeout_seconds must be between 1 and {MAX_TIMEOUT}"
         );
-        let receipts = match fs::read(&file) {
+        let (receipts, used) = match fs::read(&file) {
             Ok(raw) => {
                 let v: Value = serde_json::from_slice(&raw).context(
                     "invalid gws receipt file. Restore .maru/today/gws-receipts.json from backup before replay",
@@ -204,9 +213,18 @@ impl Gws {
                     v["schema"] == SCHEMA && v["receipts"].is_object(),
                     "unknown gws receipt schema. Restore .maru/today/gws-receipts.json before replay"
                 );
-                serde_json::from_value(v["receipts"].clone())?
+                // Only older versions leave no such key. One that cannot be read
+                // must not let an approval count twice.
+                let used = match v.get(USED) {
+                    None => Some(BTreeMap::new()),
+                    Some(used) => serde_json::from_value(used.clone()).ok(),
+                };
+                let used = used
+                    .filter(|used: &BTreeMap<String, String>| used.values().all(|at| instant(at).is_some()))
+                    .with_context(|| format!("invalid {USED} in the gws receipt file. Restore .maru/today/gws-receipts.json from backup before replay"))?;
+                (serde_json::from_value(v["receipts"].clone())?, used)
             }
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => BTreeMap::new(),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Default::default(),
             Err(e) => {
                 return Err(e).context(
                     "cannot read .maru/today/gws-receipts.json. Check its permissions before replay",
@@ -218,6 +236,7 @@ impl Gws {
             timeout: Duration::from_secs(secs),
             file,
             receipts,
+            used,
         })
     }
 
@@ -230,13 +249,33 @@ impl Gws {
             .insert(id.to_owned(), json!({"intent":intent,"result":result}));
     }
 
+    /// Whether a call of this record used an approval given then or later.
+    pub(crate) fn used(&self, id: &str, approved_at: &str) -> bool {
+        let used = self.used.get(id).and_then(|at| instant(at));
+        used.is_some_and(|used| instant(approved_at).is_none_or(|at| at <= used))
+    }
+
+    /// Before the call, so that no crash and no state of the record file can let
+    /// the approval count again.
+    pub(crate) fn use_approval(&mut self, id: &str, approved_at: &str) -> Result<()> {
+        self.used.insert(id.to_owned(), approved_at.to_owned());
+        self.write().with_context(|| {
+            format!("cannot save in .maru/today/gws-receipts.json that record {id} uses its approval, so its gws call was not made. Check permissions, then run google drain --dry-run, which shows its next step")
+        })
+    }
+
     pub(crate) fn save(&self) -> Result<()> {
+        self.write()
+            .context("cannot persist the gws receipt, so the call may have taken effect without one. Reconcile before replay")
+    }
+
+    fn write(&self) -> Result<()> {
+        let state = json!({"schema":SCHEMA,"receipts":self.receipts,(USED):self.used});
         atomic(
             &self.file,
-            &serde_json::to_vec_pretty(&json!({"schema":SCHEMA,"receipts":self.receipts}))?,
+            &serde_json::to_vec_pretty(&state)?,
             !self.file.exists(),
         )
-        .context("cannot persist the gws receipt, so the call may have taken effect without one. Reconcile before replay")
     }
 
     /// Run one call. A confirmed effect is recorded in memory together with

@@ -372,9 +372,21 @@ impl Record {
             && approval["intent"] == crate::simulation::intent(&self.data)
     }
 
+    /// Whether a call already used the approval on this record. Then the file is
+    /// one from before that call, so its status and lastError, and a new task in
+    /// place of an update, say nothing about what the call did.
+    fn outlived_call(&self, sim: &Simulation) -> bool {
+        let at = self.data[SEND_APPROVAL]["approvedAt"].as_str();
+        at.is_some_and(|at| sim.used_approval(self.id(), at))
+    }
+
     /// Whether the provider may have applied this change, going by the record
-    /// alone. The text of a hold and `google confirm` share this one test.
+    /// and the approvals that were used. The text of a hold and `google confirm`
+    /// share this one test.
     fn may_have_been_applied(&self, sim: &Simulation) -> bool {
+        if self.outlived_call(sim) {
+            return true;
+        }
         if self.replaces_task() {
             return false;
         }
@@ -473,7 +485,8 @@ impl Record {
             return false;
         }
         if self.new_insert() {
-            return (r["status"] == "syncing" && !self.replaces_task())
+            return self.outlived_call(sim)
+                || (r["status"] == "syncing" && !self.replaces_task())
                 || (self.uncertain(sim) && !self.refused_task(sim))
                 || sim.has_receipt(self.id())
                 || (r["status"] == "prepared" && !self.preparation_conflicts(sim).is_empty());
@@ -524,6 +537,9 @@ impl Record {
         if sim.has_receipt(self.id()) {
             conflicts.push("a receipt exists");
         }
+        if self.outlived_call(sim) {
+            conflicts.push("a call used its approval");
+        }
         conflicts
     }
 
@@ -567,8 +583,9 @@ impl Record {
     // What to check and how to release a record is in docs/live-run.md.
     fn live_recovery(&self, ws: &Workspace, sim: &Simulation) -> Reason {
         let id = self.id();
+        let used = self.used_before(sim);
         let first = format!(
-            "uncertain or interrupted record {id} has no matching receipt, so the gws call may or may not have been applied. First follow"
+            "uncertain or interrupted record {id} has no matching receipt{used}, so the gws call may or may not have been applied. First follow"
         );
         const STEPS: &str = "of \"Recovering an uncertain live call\" in docs/live-run.md: keep the desktop app closed, make sure no gws or node process from that call is still running";
         // `Claims::reason` replaces this text where the hold leaves atask.
@@ -584,6 +601,15 @@ impl Record {
         Reason::plain(format!(
             "{first} steps 1 to 4 {STEPS} and check the original note. If the effect was applied, set REMOTE_ID to the ID of the item it changed and run `{confirm}`, {SETTLE_AFTER} {id}{unknown}. Otherwise keep the record held and follow step 5 there{note}"
         ))
+    }
+
+    /// Why a record can wait for a confirmation that its own fields do not ask for.
+    fn used_before(&self, sim: &Simulation) -> &'static str {
+        if self.outlived_call(sim) {
+            " and its file still has an approval that a call already used"
+        } else {
+            ""
+        }
     }
 
     /// What an offered confirmation of an insert without a saved ID leaves open.
@@ -663,6 +689,8 @@ impl Record {
             Err("It has none")
         } else if approval["intent"] != crate::simulation::intent(&self.data) {
             Err("The record is no longer the one that was approved")
+        } else if self.outlived_call(sim) {
+            Err("A call already used its approval")
         } else if age.is_none_or(|age| age < Duration::zero() || age > Duration::hours(1)) {
             Err("The approval is not from the last hour")
         } else {
@@ -753,7 +781,13 @@ impl Record {
     fn calendar_hold(&self, sim: &Simulation) -> String {
         let id = self.id();
         let sends = self.sends_when(sim);
+        let used = self.used_before(sim);
         let (call, check, found) = if self.may_have_been_applied(sim) {
+            if self.data["status"] == "prepared" {
+                return format!(
+                    "record {id} is held. Its gws call may or may not have been applied{used}, and google confirm takes no record that is only prepared. {sends}. First follow steps 1 to 3 of \"Recovering an uncertain live call\" in docs/live-run.md. {GIVE_UP}"
+                );
+            }
             (
                 "Its gws call may or may not have been applied",
                 "First follow steps 1 to 3 of \"Recovering an uncertain live call\" in docs/live-run.md. If the change was applied",
@@ -770,7 +804,7 @@ impl Record {
         };
         let (confirm, note) = self.confirm_command();
         format!(
-            "record {id} is held. {call}. {sends}. {check}, set REMOTE_ID to {found} and run `{confirm}`, {SETTLE_AFTER} {id}. google confirm checks the record, the notes and the ledger first, and says why if it does not take the record. {GIVE_UP}{note}"
+            "record {id} is held. {call}{used}. {sends}. {check}, set REMOTE_ID to {found} and run `{confirm}`, {SETTLE_AFTER} {id}. google confirm checks the record, the notes and the ledger first, and says why if it does not take the record. {GIVE_UP}{note}"
         )
     }
 
@@ -1090,6 +1124,10 @@ impl Record {
             bail!("{reason}");
         }
         if status == "prepared" {
+            // Only an approval that a call used says so of a preparation.
+            if self.awaits_confirmation(sim) {
+                bail!(self.live_recovery(ws, sim));
+            }
             ensure!(
                 !retry,
                 "prepared record {id} cannot be retried. Check the original note and outbox, then run google drain --dry-run, which shows its next step"
@@ -2446,6 +2484,10 @@ impl Workspace {
         let ws = self.replay(false);
         let ledger = Ledger::load(&ws)?;
         let (r, id) = (&record.data, record.id());
+        ensure!(
+            r["status"] != "prepared",
+            "record {id} is only prepared, and no drain settles a receipt of such a record"
+        );
         if record.calendar() {
             ws.no_other_receipt(sim, id)?;
             ledger.check_tracked(sim, r, remote_id)?;
@@ -2814,7 +2856,11 @@ impl Workspace {
         if let Some(list) = record.note_list(self) {
             approval["noteList"] = list;
         }
-        record.data[SEND_APPROVAL] = approval;
+        // Without a word on what the earlier call did, a task keeps the approval
+        // that it used, and is refused below as the drain holds it.
+        if not_applied || record.calendar() || !record.outlived_call(sim) {
+            record.data[SEND_APPROVAL] = approval;
+        }
         let next = self.replay_of(sim, ledger, records, at)?;
         let record = &records[at];
         match next {
@@ -3489,7 +3535,15 @@ impl Workspace {
                             unsettled.extend(left(self, &sim, record));
                             continue;
                         }
+                        // One approval, one call, whatever comes of it. The file
+                        // of the record can be replaced or unreadable after it.
+                        if !self.preview
+                            && let Some(at) = record.data[SEND_APPROVAL]["approvedAt"].as_str()
+                        {
+                            sim.use_approval(&id, at)?;
+                        }
                         let fields = record.data.as_object_mut().unwrap();
+                        fields.remove(SEND_APPROVAL);
                         fields.remove(NOTE_LINKED);
                         if linked {
                             fields.insert(NOTE_LINKED.into(), json!(true));
@@ -3500,8 +3554,6 @@ impl Workspace {
                             crate::provider::STRAY
                         ));
                         record.data["updatedAt"] = json!(Utc::now().to_rfc3339());
-                        // One approval, one call, whatever comes of it.
-                        record.data.as_object_mut().unwrap().remove(SEND_APPROVAL);
                         record.save(self)?;
                     }
                     let called = if self.preview {
