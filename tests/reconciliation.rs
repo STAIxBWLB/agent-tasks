@@ -15803,6 +15803,7 @@ fn gws_holds_the_receipt_of_a_renamed_note_beside_another_event() {
             for part in ["one event at most", "\"evt-b\"", DEFAULT] {
                 assert!(why.contains(part), "{other:?}, {part}: {report}");
             }
+            assert_eq!(ok(root, PREVIEW)["held"][&id], why, "{other:?}");
             // A claim on the note is found under the name that it has now.
             let file = root.join(".maru/task-execution/t1.json");
             let claim = json!({"taskId":"t1","taskPath":MIXED,"lifecycle":"active"});
