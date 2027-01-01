@@ -12868,6 +12868,12 @@ mod gws_recovery {
             assert_eq!(both["held"]["later"], expected, "{case}");
             let alone = viewed_drain(root, &[&names[1]]);
             assert_eq!(alone["held"]["later"], expected, "{case}, alone");
+            // The calendar preview gives a reason only for the receipt.
+            if get(root, &record_path(first))["op"] == "calendarUpsert" {
+                let held = &ok(root, PREVIEW)["held"];
+                assert_eq!(held[first], why, "{case}, preview");
+                assert_eq!(held["later"], pointer("later"), "{case}, preview");
+            }
             why.to_owned()
         }
         // An approval of a plan, so that only the first record holds the later one.
