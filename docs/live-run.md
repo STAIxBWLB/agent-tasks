@@ -68,6 +68,24 @@ A drain can write into a note, and the desktop app then refuses a web action tha
 
 Go on only if it prints nothing. An error that one of the two directories does not exist is fine. With anything in the output, a link included, or another error, nothing is settled. Leave the files as they are, do not open the app for this check, and stop until the person decides: there is no safe way to finish a web action yet (issues #49 and #50).
 
+## Checking for notes with two names
+
+No file under `tasks/` and `calendar/` may have a second name there, as a hard link gives it. atask compares the paths of notes, not the files behind them, so it takes each name as a note of its own: a plan can then add the same event twice, for example. When atask writes into such a note, the names become two separate files, only one of them gets the change, and the command below no longer finds them. Where this document speaks of the same file under two paths, it means a volume that ignores case or the Unicode form, not a hard link.
+
+So look for such files, with the app closed and every sync and pull stopped, from the workspace root:
+
+    find tasks calendar -type f -links +1 -exec ls -i {} + | sort
+
+Each line has the number of a file and one of its names. Go on only if no number is there twice. One that is there once has its other name outside these folders, and atask sees one note. An error that one of the two directories does not exist is fine if this workspace has never had it. With another error, stop.
+
+If a number is there twice, nothing is settled, approved or published. Do not take the event link out of one of the names, whatever a reason says: an editor can change both. The person can move one name to a folder outside the workspace, and the note stays under the other one. Do it only if all of this holds for the name that goes:
+
+- No record in `google status` that is not `synced` has it as `taskPath`.
+- No entry under `events` in `.maru/today/calendar-sync.json` has it as `relPath`, on any calendar. Paths compare as in step 4 of "A note with two events" below.
+- The note has no desktop execution claim: `.maru/task-execution/<taskId>.json` does not exist for its `taskId`.
+
+Then do this check again and begin again with a new preview. If it holds for neither name, or you cannot tell, leave the files as they are and stop until the person decides. The app and the syncs stay stopped until then.
+
 ## Checking the Google account
 
 A record names a calendar or a task list but not the account, and no view or fingerprint shows it. `primary` and `@default` are those of whatever account gws uses, and credentials in the environment or in a `.env` file can select another one than the last login, without anyone signing in again. So the person asks gws itself, with the configured `gws_binary`, in the shell and folder in which atask makes its calls, before any item is compared or taken as missing. This only reads:
@@ -80,7 +98,7 @@ The `id` in the answer identifies the primary calendar of the signed-in account.
 
 ## Choosing what a live drain settles
 
-1. Do the check under "Checking for unfinished web actions", then run `google drain --dry-run --settle-only`.
+1. Do the checks under "Checking for unfinished web actions" and "Checking for notes with two names", then run `google drain --dry-run --settle-only`.
 2. Choose only records listed as `settle` or `discard`.
    - For an `upsert` or `calendarUpsert` listed as `settle`, first compare the note at its `taskPath` in `google status` with the queued values in its `recordFile`. Unless the note already carries the ID of the item, or the `recordFile` has `noteLinked: true`, atask links whatever unlinked note is at that path, and the views do not show that another note has taken it. If it is another note, or you are not sure, do not name the record and stop until the person decides.
    - A task record with `noteLinked: true` had its ID on the note when its call began. If the note has no ID now, someone took it out since: the drain settles the record and leaves the note unlinked.
@@ -120,7 +138,7 @@ Until the write of this run is verified (step 5), `google approve` is only for t
 
 1. **Approval: first live preview.** It covers steps 1 and 2, but no drain, no recovery and no command that starts gws.
    - Quit the app and pause every scheduled sync, pulls of the workspace included. Change no task in the web app until the run has ended.
-   - Do the check under "Checking for unfinished web actions".
+   - Do the checks under "Checking for unfinished web actions" and "Checking for notes with two names".
    - Back up `workspace.config.yaml` and, if it exists, `.maru/today/`.
    - Set `provider: gws` and the absolute `gws_binary` under `task_management`. Do not run a drain without `provider: gws` here. If the workspace has a fixture file, it works on this same outbox with a fake client and can mark real records as `synced`.
    - Run `google drain --dry-run`. It refuses a `gws_binary` that is not an absolute path to a file. It does not start gws, so it does not check the login.
@@ -152,7 +170,7 @@ Nothing renews the approval of a plan, and `google approve` does not take a reco
 
 1. **Approval: live preview.** It covers steps 1 and 2, but no drain and no recovery.
    - Quit the app and pause every scheduled sync, pulls of the workspace included.
-   - Do the check under "Checking for unfinished web actions".
+   - Do the checks under "Checking for unfinished web actions" and "Checking for notes with two names".
    - Back up `workspace.config.yaml` and, if it exists, `.maru/today/`.
    - Run `google drain --dry-run`. Go on only if every `outcome` is `none` or there is no record: a plan is not published while any record is not settled, also a task record or one of the desktop app. Handle the others as step 1 of "The first live run" says, each step with an approval of its own. A task change is sent as in "Sending one record" or given up, and a record with a `webActionId` stays as it is, so no plan is published as long as it is there.
 2. **Preview.** Run `calendar sync --dry-run` and keep the output.
@@ -294,6 +312,7 @@ It is refused, and changes nothing, unless the call of the record may have been 
    - **Delete**: it has to be the item that should go. If it is gone already, `google confirm` settles the record after a call that did not find the item or whose outcome is unknown. A delete whose call was never made or was rejected for another reason is sent all the same: the call reports the item as missing, and then it can be confirmed. A task that was assigned from a Google document or a Chat space has an `assignmentInfo` at the provider, and the call also deletes the original task there. Check that before you approve, and approve only if both should go. If only the assigned task should go, keep the delete held and take the assignment back in that document or space.
    - **The saved item of any `op` but a delete is gone for good**, in the right account and the right list: for an `upsert`, take the `googleTaskId` out of the note that carries it and names the record's list, where a missing list means `@default` on both, if there is one, and add `--new-item` in step 6. The same ID with another list is another task, so leave it. The record then creates a new task. A completion or a reopening cannot be sent any more: end the record and reconcile the note by hand.
 5. Check the note.
+   - Do the check under "Checking for notes with two names".
    - For an insert the original note has to be at the `taskPath`. Put it back if it moved. If another note is there, stop.
    - An insert, also one with `--new-item`, is held before its call while a note anywhere under the task and calendar folders cannot be read, because atask then could not check whether another note already has the new item. Repair the note that the reason names.
    - For every `upsert`, also an update: if the note names a list (`googleTaskListId`), it has to be the one in the record (`@default` when the record has none). A note that carries the `googleTaskId` and names no list has its task on `@default`. The update does not write a list into such a note.
@@ -393,7 +412,7 @@ A held delete keeps the desktop app and every scheduled sync stopped ("Starting 
 
 The person can repair this by hand in one case: **the event that the note links is the right one, and only the entries of the others go.** The link of the note stays as it is. An error in this file can delete an event or create a second one, so do it only if every condition holds. If one does not, or you cannot tell, change nothing. The ledger then stays as it is, and so do the stopped app and syncs.
 
-1. Follow step 1 of "Recovering an uncertain live call" above: the app quit, every scheduled sync paused, no process of a call left and the check under "Checking for unfinished web actions" passed. Nothing else may run until you are done.
+1. Follow step 1 of "Recovering an uncertain live call" above: the app quit, every scheduled sync paused, no process of a call left and the check under "Checking for unfinished web actions" passed. Do the check under "Checking for notes with two names" too. Nothing else may run until you are done.
 2. `google status` shows every record as `synced`. Settle or end the others first.
 3. Run `calendar sync --dry-run` and keep the output. Under `held`, only a `calendarDelete:` of an event whose entry is to go and the `calendarEvent:` of the event that the note links may name the note or one of its events, and no such reason names another note, a file that cannot be read or anything else to repair but the other events of the note. The event that the note links is not in `actions` as `adopt`, `skipAllDay` or `skipForeign`.
 4. In `.maru/today/calendar-sync.json`, find every entry under `events` whose `relPath` is the path of the note. Compare the `relPath` of all entries, also of those that step 3 shows as `skipForeign`: one that counts as the same path is one of them too, unless two separate files are there, one under each path. Some volumes open the same file under both paths: that is one note. So is every entry that the reasons of step 3 count for the note. Two paths count as the same if they are equal after every character is decomposed (Unicode NFD), changed to lower case, to upper case and to lower case again, and decomposed once more. If both have only ASCII characters, that is a comparison that ignores case. Otherwise it joins more than that: `i.md` and `ı.md` count as the same path, and so do `Größe.md` and `GRÖSSE.md`. Step 3 can show such an entry as `skipForeign` without a reason under `held`. If you are not sure whether two paths are the same file, stop. The event that the note links has to be one of them, and the `calendarId` of its entry has to be the `id` of the `default_calendar` in `workspace.config.yaml`.
