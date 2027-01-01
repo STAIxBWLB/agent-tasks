@@ -12853,6 +12853,40 @@ mod gws_recovery {
         }
     }
 
+    // Only the ID that the person gives tells where the note of an insert is now.
+    // The event is at the path it left, and the claim is on the note.
+    #[test]
+    fn a_refused_confirmation_finds_the_claim_on_a_moved_note() {
+        let stub = Stub::new();
+        let (tmp, id) = pending("calendar insert", &stub);
+        let root = tmp.path();
+        let mut record = get(root, &record_path(&id));
+        record["status"] = json!("authBlocked");
+        record["attempts"] = json!(1);
+        record["lastError"] = json!(MARKERS[0]);
+        save(root, &record_path(&id), &record);
+        let note = linked(TIMED, "evt-1").replacen("---\n", "---\ntaskId: t1\n", 1);
+        put(root, TWO, &note);
+        fs::remove_file(root.join(ONE)).unwrap();
+        let mut entry = parse(TRACKED)["ledger"]["events"]["evt-a"].clone();
+        entry["relPath"] = json!(ONE);
+        save(root, LEDGER, &json!({"schema":1,"events":{"evt-2":entry}}));
+        let refused = |why: &str| {
+            let before = snapshot(root);
+            let error = confirm(root, &id, "evt-1").unwrap_err();
+            assert!(error.contains(why), "{error}");
+            assert_eq!(snapshot(root), before);
+            error
+        };
+        let why = refused("one event at most");
+        assert!(why.contains(&format!("note {ONE:?} already has event \"evt-2\"")));
+        let claim = json!({"taskId":"t1","taskPath":TWO,"lifecycle":"active"});
+        save(root, ".maru/task-execution/t1.json", &claim);
+        let why = refused("execution claim");
+        assert!(!why.contains("one event at most"), "{why}");
+        assert!(stub.calls().is_empty());
+    }
+
     // The live plan queues no insert for a note whose event is on any calendar.
     #[test]
     fn a_live_plan_holds_an_insert_whose_note_has_an_event_elsewhere() {
@@ -15887,6 +15921,8 @@ fn gws_holds_the_receipt_of_a_renamed_note_beside_another_event() {
             for part in ["one event at most", "\"evt-b\"", DEFAULT] {
                 assert!(why.contains(part), "{other:?}, {part}: {report}");
             }
+            // Both paths of the note can find the same event.
+            assert_eq!(why.matches("\"evt-b\"").count(), 1, "{other:?}: {why}");
             assert_eq!(ok(root, PREVIEW)["held"][&id], why, "{other:?}");
             // A claim on the note is found under the name that it has now.
             let file = root.join(".maru/task-execution/t1.json");
