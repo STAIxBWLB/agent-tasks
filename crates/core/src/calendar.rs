@@ -17,6 +17,7 @@ use std::{
     collections::{BTreeMap, BTreeSet},
     fs,
     path::Path,
+    sync::Arc,
 };
 use walkdir::WalkDir;
 
@@ -34,8 +35,10 @@ fn require_parent(ws: &Workspace, path: &str) -> Result<()> {
     Ok(())
 }
 
+/// The second part has the files of entry paths that were looked up before. Only
+/// the copies that `plan_sync` compares have any: every other check looks again.
 #[derive(Clone, Default)]
-pub(crate) struct Ledger(Value);
+pub(crate) struct Ledger(Value, Arc<BTreeMap<String, NoteFile>>);
 
 // Path, current text and new text.
 pub(crate) type NoteEdit = (String, String, String);
@@ -72,7 +75,7 @@ impl Ledger {
             );
             ws.fixture_note(entry["relPath"].as_str().unwrap())?;
         }
-        Ok(Self(data))
+        Ok(Self(data, Arc::default()))
     }
     fn save(&self, ws: &Workspace) -> Result<()> {
         if ws.preview {
@@ -135,11 +138,15 @@ impl Ledger {
     /// note is gone.
     fn events_of(&self, ws: &Workspace, sim: &Simulation, note: &str) -> Vec<(&str, &str)> {
         let file = sim.live().then(|| ws.note_file(note));
+        let same = |path: &str, file: &NoteFile| match self.1.get(path) {
+            Some(known) => known.same(file),
+            None => ws.note_file(path).same(file),
+        };
         let events = self.0["events"].as_object().unwrap().iter();
         events
             .filter(|(_, entry)| {
                 let path = entry["relPath"].as_str().unwrap();
-                path == note || (file.as_ref()).is_some_and(|file| ws.note_file(path).same(file))
+                path == note || file.as_ref().is_some_and(|file| same(path, file))
             })
             .map(|(event, entry)| (event.as_str(), entry["calendarId"].as_str().unwrap()))
             .collect()
@@ -1759,8 +1766,20 @@ fn plan_sync(
             entry["relPath"] = json!(path);
             entry["calendarId"] = json!(destination);
         }
+        // Each change is compared with every entry of both ledgers, so look at
+        // the file of each path once.
+        let mut current = ledger.clone();
+        if !moved.is_empty() || actions.iter().any(|a| a.published()) {
+            let entries = [&current, &planned].map(|l| l.0["events"].as_object().unwrap());
+            let paths: BTreeSet<_> = (entries.into_iter().flat_map(|events| events.values()))
+                .map(|entry| entry["relPath"].as_str().unwrap())
+                .collect();
+            let known = paths.into_iter().map(|p| (p.to_owned(), ws.note_file(p)));
+            current.1 = Arc::new(known.collect());
+            planned.1 = current.1.clone();
+        }
         let one_event = |path: &str, event: Option<&str>| {
-            ledger.check_only_event(ws, sim, path, destination, event)?;
+            current.check_only_event(ws, sim, path, destination, event)?;
             planned.check_only_event(&view, sim, path, destination, event)
         };
         let files = match actions.iter().any(|a| a.action == "delete") {
@@ -1770,7 +1789,7 @@ fn plan_sync(
         let check = |a: &CalendarAction| {
             let draft = a.draft(destination, "");
             if a.action == "delete" {
-                ledger.check_delete(ws, sim, &draft, Some((&links, &files)))?;
+                current.check_delete(ws, sim, &draft, Some((&links, &files)))?;
                 planned.check_delete(&view, sim, &draft, Some((&links_after, &files)))?;
                 planned.authorize(&view, sim, &draft, None)?;
                 planned.validate_note(&view, sim, &draft, None, Some(&links_after))?;
