@@ -199,7 +199,7 @@ impl Ledger {
             }
             ensure!(
                 cancelled(&doc),
-                "the note at {note:?} links it and is not cancelled. If the event has to go, set status: cancelled in that note"
+                "the note at {note:?} links it and is not cancelled"
             );
             ws.ensure_unclaimed(&doc)?;
         }
