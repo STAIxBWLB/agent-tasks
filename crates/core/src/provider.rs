@@ -411,7 +411,15 @@ fn finished(child: &mut std::process::Child, deadline: Instant) -> Option<ExitSt
 fn outlived(child: &std::process::Child, #[cfg(windows)] job: &Option<job::Job>) -> bool {
     #[cfg(unix)]
     {
-        !group_gone(child)
+        // macOS answers EPERM for a moment while every process of the group
+        // has ended but one is not collected yet. A process atask may not
+        // signal gives the same answer, so a group that keeps it for about two
+        // seconds is running. No such group is final, however late it comes.
+        within_two_seconds(|| match group_error(child) {
+            Some(libc::EPERM) if cfg!(target_os = "macos") => None,
+            error => Some(error != Some(libc::ESRCH)),
+        })
+        .unwrap_or(true)
     }
     #[cfg(windows)]
     {
@@ -428,9 +436,15 @@ fn outlived(child: &std::process::Child, #[cfg(windows)] job: &Option<job::Job>)
 /// such group" counts as a member, such as one atask may not signal.
 #[cfg(unix)]
 fn group_gone(child: &std::process::Child) -> bool {
+    group_error(child) == Some(libc::ESRCH)
+}
+
+/// Why the call's process group cannot be signalled, if it cannot.
+#[cfg(unix)]
+fn group_error(child: &std::process::Child) -> Option<i32> {
     // SAFETY: signal 0 only checks the group this call created.
     let found = unsafe { libc::kill(-(child.id() as libc::pid_t), 0) } == 0;
-    !found && std::io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH)
+    (!found).then(|| std::io::Error::last_os_error().raw_os_error())?
 }
 
 /// Stop the client and everything it started, and report whether that is
@@ -1113,6 +1127,31 @@ mod tests {
         child.wait().unwrap();
         assert!(finished(&mut child, Instant::now()).is_none());
         assert!(finished(&mut child, Instant::now() + Duration::from_secs(60)).is_some());
+    }
+
+    // macOS answers EPERM for a group whose processes have all ended until the
+    // last one is collected. That is no process left behind, unless it stays.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn an_ended_process_that_is_not_collected_yet_is_not_left_behind() {
+        use std::os::unix::process::CommandExt;
+        for collected in [true, false] {
+            let mut child = Command::new("/usr/bin/true")
+                .process_group(0)
+                .spawn()
+                .unwrap();
+            let ended = || (group_error(&child) == Some(libc::EPERM)).then_some(());
+            within_two_seconds(ended).expect("no EPERM for an ended process");
+            let pid = child.id() as libc::pid_t;
+            let collect = thread::spawn(move || {
+                thread::sleep(Duration::from_millis(200));
+                // SAFETY: collects the child of this test, which has ended.
+                collected && unsafe { libc::waitpid(pid, std::ptr::null_mut(), 0) } == pid
+            });
+            assert_eq!(outlived(&child), !collected);
+            assert_eq!(collect.join().unwrap(), collected);
+            assert_eq!(child.wait().is_ok(), !collected);
+        }
     }
 
     // A clean exit must not read as a process left behind.
