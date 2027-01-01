@@ -15549,6 +15549,22 @@ fn gws_says_what_holds_a_delete() {
     }
 }
 
+// A scan that misses this name would take the note of the event for gone.
+#[cfg(unix)]
+#[test]
+fn gws_deletes_no_event_of_a_note_named_only_md() {
+    use gws_stub::*;
+    let stub = Stub::new();
+    let events = json!({"evt-a": parse(TRACKED)["ledger"]["events"]["evt-a"]});
+    let notes = json!({"calendar/.md": linked(TIMED, "evt-a")});
+    let case = json!({"notes":notes,"ledger":{"schema":1,"events":events}});
+    let tmp = live(&case, &stub);
+    let plan = shipped(tmp.path(), PREVIEW);
+    assert_eq!(plan["counts"]["deletes"], 0, "{plan}");
+    assert!(plan["held"]["calendarDelete:evt-a"].is_null(), "{plan}");
+    assert!(plan.to_string().contains("calendar/.md"), "{plan}");
+}
+
 // The last look could not read it as a note, so the plan does not list the delete.
 #[cfg(unix)]
 #[test]

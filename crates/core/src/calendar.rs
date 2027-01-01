@@ -946,12 +946,9 @@ pub(crate) fn all_note_paths(ws: &Workspace) -> Result<Vec<String>> {
                     entry.path().strip_prefix(&ws.root)?
                 )
             );
-            if entry.file_type().is_file()
-                && entry
-                    .path()
-                    .extension()
-                    .is_some_and(|s| s.eq_ignore_ascii_case("md"))
-            {
+            // `Path::extension` has none for a file named `.md`, which is a note too.
+            let name = entry.file_name().to_string_lossy().to_ascii_lowercase();
+            if entry.file_type().is_file() && name.ends_with(".md") {
                 let p = entry
                     .path()
                     .strip_prefix(&ws.root)?
