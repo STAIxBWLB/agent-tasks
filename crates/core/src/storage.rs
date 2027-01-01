@@ -7,6 +7,7 @@ use std::{
     sync::Arc,
 };
 use tempfile::NamedTempFile;
+use unicode_normalization::UnicodeNormalization;
 
 pub struct Workspace {
     pub(crate) root: PathBuf,
@@ -21,6 +22,31 @@ pub struct Workspace {
     pub(crate) nested: bool,
     /// Only the nested checks use and fill it, and one view shares it.
     pub(crate) on_disk: Arc<crate::outbox::OnDisk>,
+}
+
+/// A path as one note. See `Workspace::note_file`.
+#[derive(Clone)]
+pub(crate) struct NoteFile {
+    pub(crate) file: PathBuf,
+    there: bool,
+    pub(crate) folded: String,
+}
+
+impl NoteFile {
+    /// The volume says which files are one. About a note that is gone nobody can
+    /// ask it, so that one is the same if it could be. A directory is no note.
+    pub(crate) fn same(&self, other: &Self) -> bool {
+        self.file == other.file || (self.folded == other.folded && !(self.there && other.there))
+    }
+}
+
+/// Equal for all paths that a volume may take as one: it can ignore case and
+/// the Unicode form. The way through upper case joins what lower case keeps
+/// apart, such as both forms of a small sigma.
+pub(crate) fn folded(path: &str) -> String {
+    let chars = path.nfd().flat_map(char::to_lowercase);
+    let chars = chars.flat_map(char::to_uppercase);
+    chars.flat_map(char::to_lowercase).nfd().collect()
 }
 
 impl Workspace {
@@ -80,6 +106,16 @@ impl Workspace {
             .ok()
             .and_then(|p| p.canonicalize().ok())
             .unwrap_or_else(|| self.root.join(path))
+    }
+
+    /// To compare this path with others that can be gone, see `NoteFile::same`.
+    pub(crate) fn note_file(&self, path: &str) -> NoteFile {
+        let file = self.identity(path);
+        NoteFile {
+            there: file.is_file(),
+            file,
+            folded: folded(path),
+        }
     }
 
     /// What a preview would have written to this note before now.
@@ -208,4 +244,41 @@ pub(crate) fn atomic(path: &Path, bytes: &[u8], new: bool) -> Result<()> {
     #[cfg(unix)]
     File::open(parent)?.sync_all()?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // Every pair is one file on some volume that is in use.
+    #[test]
+    fn folded_paths_are_equal_where_a_volume_may_take_them_as_one() {
+        for (a, b) in [
+            ("tasks/A.md", "tasks/a.md"),
+            ("tasks/회의.md", "tasks/회의.md"),
+            ("tasks/Größe.md", "tasks/GRÖSSE.MD"),
+            ("tasks/ΟΔΟΣ.md", "tasks/οδος.md"),
+            ("tasks/οδοσ.md", "tasks/οδος.md"),
+        ] {
+            let split: String = b.nfd().collect();
+            assert_eq!(folded(a), folded(b));
+            assert_eq!(folded(a), folded(&split));
+        }
+        assert_ne!(folded("tasks/a.md"), folded("tasks/b.md"));
+        assert_ne!(folded("tasks/a.md"), folded("calendar/a.md"));
+    }
+
+    #[test]
+    fn a_directory_does_not_count_as_the_file_of_a_note() {
+        let tmp = tempfile::tempdir().unwrap();
+        for dir in [".maru", "tasks/A.md"] {
+            std::fs::create_dir_all(tmp.path().join(dir)).unwrap();
+        }
+        let ws = Workspace::open(tmp.path()).unwrap();
+        if tmp.path().join("tasks/a.md").exists() {
+            return; // one path on this volume
+        }
+        std::fs::write(tmp.path().join("tasks/a.md"), "").unwrap();
+        assert!(ws.note_file("tasks/A.md").same(&ws.note_file("tasks/a.md")));
+    }
 }

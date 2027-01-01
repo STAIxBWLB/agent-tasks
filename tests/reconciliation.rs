@@ -7681,14 +7681,17 @@ mod gws_recovery {
         unconfirmed(root, &id, PLAIN, "receipt event evt-odd has a conflicting");
         let (_outer, after) = copy(root);
         ends(&after, &id, true);
-        // An entry can spell the path in another way, where that is one file.
+        // An entry can spell the path in another way. It counts for the note unless
+        // it has a file of its own.
         let other = "tasks/active/ONE.md";
+        let one_file = root.join(other).exists();
         for ledger in [entry(other), foreign(other)] {
             save(root, LEDGER, &ledger);
-            if root.join(other).exists() {
-                unconfirmed(root, &id, FOUND, &second(ONE));
-            } else {
+            unconfirmed(root, &id, FOUND, &second(ONE));
+            if !one_file {
+                put(root, other, TIMED);
                 settles(root, &id, FOUND).unwrap();
+                fs::remove_file(root.join(other)).unwrap();
             }
         }
         fs::remove_file(root.join(LEDGER)).unwrap();
@@ -8616,6 +8619,35 @@ mod gws_recovery {
             let report = run(tmp.path(), PREVIEW);
             let why = held_reason(&report, &format!("calendarEvent:{ODD}")).unwrap();
             assert!(why.contains(says), "{calendar:?}: {why}");
+        }
+        // The delete says so when its note names another calendar.
+        let entry = parse(TRACKED)["ledger"]["events"]["evt-a"].clone();
+        for (calendar, foreign) in [
+            ("", false),
+            ("team", false),
+            (DEFAULT, false),
+            ("other", true),
+            ("person@example.invalid", true),
+        ] {
+            let named = match calendar {
+                "" => String::new(),
+                name => format!("calendarId: {name}\n"),
+            };
+            let note = format!("---\nstatus: cancelled\ncalendarEventId: evt-a\n{named}");
+            let note = TIMED.replacen("---\n", &note, 1);
+            let mut events = json!({"evt-a":entry});
+            events["evt-a"]["relPath"] = json!(ONE);
+            let ledger = json!({"schema":1,"events":events});
+            let tmp = live(&json!({"notes":{(ONE):note},"ledger":ledger}), &stub);
+            for collided in [false, true] {
+                if collided {
+                    collide(tmp.path());
+                }
+                let report = shipped(tmp.path(), PREVIEW);
+                let why = held_reason(&report, "calendarDelete:evt-a").unwrap();
+                let says = why.contains(&format!("names calendar {calendar:?}"));
+                assert_eq!(says, foreign, "{calendar:?}, {collided}: {why}");
+            }
         }
     }
 
@@ -15031,6 +15063,368 @@ fn gws_first_live_run_sends_the_reviewed_plan_once() {
     assert_eq!(after["held"], plan["held"]);
     assert!(outcomes().iter().all(|o| *o == "none"));
     assert_eq!(stub.calls().len(), 2);
+}
+
+// The plan names what holds the delete of an event apart from the block on all of
+// them, and no reason asks to change a link. The paths of gone notes are compared
+// by their text, so this is the same on every volume.
+#[cfg(unix)]
+#[test]
+fn gws_says_what_holds_a_delete_besides_the_block() {
+    use gws_stub::*;
+    const TEXT: &str = "tasks/active/Größe.md";
+    const SPELLED: &str = "tasks/active/GRÖSSE.md";
+    const TWO_EVENTS: &str = "one event at most";
+    const LOST: &str = "may still belong to that note";
+    const OTHER: &str = "a note has the same event ID and names calendar \"other\"";
+    let entry = |path: &str| {
+        let mut entry = parse(TRACKED)["ledger"]["events"]["evt-a"].clone();
+        entry["relPath"] = json!(path);
+        entry
+    };
+    let off = |note: &str| note.replacen("---\n", "---\nstatus: cancelled\n", 1);
+    let on = |note: &str, id: &str| {
+        let calendar = format!("---\ncalendarId: {id}\n");
+        note.replacen("---\n", &calendar, 1)
+    };
+    let (own, day) = (linked(TIMED, "evt-a"), linked(ALL_DAY, "evt-a"));
+    let plain = "---\ntitle: Initial\n---\n";
+    let mut foreign = entry(ONE);
+    foreign["calendarId"] = json!("earlier@example.com");
+    let good = json!({"evt-a": entry(ONE)});
+    let rows = [
+        // Nothing but the block holds these.
+        ("cancelled", json!({(ONE): off(&own)}), good.clone(), ""),
+        ("all day", json!({(ONE): off(&day)}), good.clone(), ""),
+        (
+            "no time",
+            json!({(ONE): off(&linked(plain, "evt-a"))}),
+            good.clone(),
+            "",
+        ),
+        ("moved", json!({(TWO): off(&own)}), good.clone(), ""),
+        ("gone", json!({(TWO): plain}), good.clone(), ""),
+        // The note may still need the event.
+        ("lost link", json!({(ONE): TIMED}), good.clone(), LOST),
+        (
+            "no link, no time",
+            json!({(ONE): plain}),
+            good.clone(),
+            LOST,
+        ),
+        (
+            "no link, all day",
+            json!({(ONE): ALL_DAY}),
+            good.clone(),
+            LOST,
+        ),
+        (
+            "no link, cancelled",
+            json!({(ONE): off(TIMED)}),
+            good.clone(),
+            LOST,
+        ),
+        (
+            "another link",
+            json!({(ONE): linked(TIMED, "evt-new")}),
+            good.clone(),
+            LOST,
+        ),
+        (
+            "moved, and another note there",
+            json!({(ONE): plain, (TWO): off(&own)}),
+            good.clone(),
+            LOST,
+        ),
+        (
+            "not cancelled",
+            json!({(ONE): linked(plain, "evt-a")}),
+            good.clone(),
+            "is not cancelled. Leave",
+        ),
+        (
+            "linked twice",
+            json!({(ONE): off(&own), (TWO): off(&own)}),
+            good.clone(),
+            "more than one note has this event",
+        ),
+        (
+            "another calendar",
+            json!({(ONE): on(&off(&own), "other")}),
+            good.clone(),
+            OTHER,
+        ),
+        // The note on the other calendar has another event, so it is no second link.
+        (
+            "linked twice, once on another calendar",
+            json!({(ONE): off(&own), (TWO): on(&off(&own), "other")}),
+            good.clone(),
+            OTHER,
+        ),
+        // The draft names the moved note, and the other one is at its old path.
+        (
+            "moved, and its ID on another calendar at the old path",
+            json!({(ONE): on(&off(&own), "other"), (TWO): off(&own)}),
+            good.clone(),
+            OTHER,
+        ),
+        (
+            "no folder",
+            json!({(TWO): plain}),
+            json!({"evt-a": entry("tasks/backlog/one.md")}),
+            "tasks/backlog",
+        ),
+        (
+            "no Google ID",
+            json!({(TWO): plain}),
+            json!({"evt a": entry(ONE)}),
+            "cannot be a Google ID",
+        ),
+        // The note has another event, also if it is gone.
+        (
+            "two events",
+            json!({(ONE): off(&own)}),
+            json!({"evt-a": entry(ONE), "evt-b": entry(ONE)}),
+            TWO_EVENTS,
+        ),
+        (
+            "two events, one on another calendar",
+            json!({(TWO): plain}),
+            json!({"evt-a": entry(ONE), "evt-b": foreign}),
+            TWO_EVENTS,
+        ),
+        (
+            "two events, spelled apart",
+            json!({(TWO): plain}),
+            json!({"evt-a": entry(TEXT), "evt-b": entry(SPELLED)}),
+            TWO_EVENTS,
+        ),
+        (
+            "moved to the path of another event",
+            json!({(TWO): off(&own)}),
+            json!({"evt-a": entry(ONE), "evt-b": entry(TWO)}),
+            TWO_EVENTS,
+        ),
+        (
+            "ignored, and moved to the path of another event",
+            json!({(TWO): off(&own)}),
+            json!({"evt-a": entry(ONE), "evt-b": entry(TWO)}),
+            TWO_EVENTS,
+        ),
+    ];
+    for (what, notes, events, why) in rows {
+        let stub = Stub::new();
+        let ledger = json!({"schema":1,"events":events});
+        let tmp = live(&json!({"notes":notes,"ledger":ledger}), &stub);
+        let root = tmp.path();
+        if what.starts_with("ignored") {
+            put(root, ".maruignore", TWO);
+        }
+        let plan = shipped(root, PREVIEW);
+        assert_eq!(plan["counts"]["deletes"], 0, "{what}: {plan}");
+        let id = events.as_object().unwrap().keys().next().unwrap();
+        let held = plan["held"][format!("calendarDelete:{id}")].as_str();
+        let held = held.unwrap_or_else(|| panic!("{what}: {plan}"));
+        assert!(held.contains("its ledger entry stays"), "{what}: {held}");
+        let (_, more) = held.split_once(NOT_YET).unwrap();
+        assert_eq!(more.is_empty(), why.is_empty(), "{what}: {held}");
+        assert!(more.contains(why), "{what}: {held}");
+        for step in [
+            "take the calendar link",
+            "take its calendar link",
+            "Reconcile",
+        ] {
+            assert!(!more.contains(step), "{what}: {held}");
+        }
+        shipped(root, &publish_reviewed(&plan));
+        assert_eq!(get(root, LEDGER)["events"], events, "{what}");
+        assert_eq!(shipped(root, STATUS), json!([]), "{what}");
+        assert!(stub.calls().is_empty());
+        // A desktop claim on a note that has this event, or is at its path, comes
+        // before every other reason. One on another note that has the same ID on
+        // another calendar does not.
+        for (path, note) in notes.as_object().unwrap() {
+            let note = note.as_str().unwrap();
+            if !note.contains(&format!("calendarEventId: {id}\n")) {
+                continue;
+            }
+            put(root, path, &note.replacen("---\n", "---\ntaskId: t1\n", 1));
+            let claim = json!({"taskId":"t1","taskPath":path,"lifecycle":"active"});
+            save(root, ".maru/task-execution/t1.json", &claim);
+            let plan = shipped(root, PREVIEW);
+            let held = plan["held"][format!("calendarDelete:{id}")].as_str();
+            let held = held.unwrap_or_else(|| panic!("{what}: {plan}"));
+            let foreign = note.contains("calendarId: other\n") && path != ONE;
+            assert_eq!(
+                held.contains("execution claim"),
+                !foreign,
+                "{what}, {path}: {held}"
+            );
+            assert_eq!(held.contains(OTHER), foreign, "{what}, {path}: {held}");
+            put(root, path, note);
+        }
+    }
+}
+
+// A reason quotes a path whose own quote is followed by the path of a claimed
+// note. That note has nothing to do with the event.
+#[cfg(unix)]
+#[test]
+fn gws_takes_a_claim_only_from_a_note_that_a_reason_names() {
+    use gws_stub::*;
+    let path = format!("tasks/active/a \"{TWO}");
+    let mut events = json!({"evt-a": parse(TRACKED)["ledger"]["events"]["evt-a"]});
+    events["evt-a"]["relPath"] = json!(path);
+    let note = "---\ntaskId: t1\ntitle: Initial\n---\n";
+    let case = json!({"notes":{(TWO):note},"ledger":{"schema":1,"events":events}});
+    let stub = Stub::new();
+    let tmp = live(&case, &stub);
+    let claim = json!({"taskId":"t1","taskPath":TWO,"lifecycle":"active"});
+    save(tmp.path(), ".maru/task-execution/t1.json", &claim);
+    let plan = shipped(tmp.path(), PREVIEW);
+    let held = plan["held"]["calendarDelete:evt-a"].as_str().unwrap();
+    assert!(held.contains(&format!("{path:?}")), "{held}");
+    assert!(!held.contains("execution claim"), "{held}");
+}
+
+// The entry of a note that is gone can be of the same file under another
+// spelling, so its event also holds the update and the insert of that note.
+#[cfg(unix)]
+#[test]
+fn gws_counts_the_event_of_a_gone_note_under_every_spelling() {
+    // A reason escapes a quote and an accent that is a character of its own.
+    const ESCAPED: &str = "tasks/active/DER \"GROSSE\" CAFÉ.md";
+    assert!(format!("{ESCAPED:?}").contains("\\u{"));
+    counts_a_gone_note("tasks/active/Größe.md", "tasks/active/GRÖSSE.md");
+    counts_a_gone_note("tasks/active/Der \"große\" Café.md", ESCAPED);
+}
+
+#[cfg(unix)]
+fn counts_a_gone_note(text: &str, spelled: &str) {
+    use gws_stub::*;
+    let entry = |path: &str| {
+        let mut entry = parse(TRACKED)["ledger"]["events"]["evt-a"].clone();
+        entry["relPath"] = json!(path);
+        entry
+    };
+    for (note, own, key) in [
+        (
+            linked(TIMED, "evt-own"),
+            true,
+            "calendarEvent:evt-own".to_owned(),
+        ),
+        (TIMED.to_owned(), false, format!("calendarInsert:{text}")),
+    ] {
+        // (the path of the other entry, whether it holds)
+        for (other, holds) in [(spelled, true), (TWO, false)] {
+            let stub = Stub::new();
+            let mut events = json!({"evt-gone": entry(other)});
+            if own {
+                events["evt-own"] = entry(text);
+            }
+            let ledger = json!({"schema":1,"events":events});
+            let tmp = live(&json!({"notes":{(text):note},"ledger":ledger}), &stub);
+            let plan = shipped(tmp.path(), PREVIEW);
+            let why = plan["held"][&key].as_str().unwrap_or_default();
+            assert_eq!(why.contains("one event at most"), holds, "{plan}");
+            let changes = &plan["counts"][if own { "patches" } else { "inserts" }];
+            assert_eq!(changes, if holds { 0 } else { 1 }, "{plan}");
+            // The delete names the note by the other path. A claim on the note is
+            // found under it, but not where each path has a file of its own.
+            let root = tmp.path();
+            put(root, text, &note.replacen("---\n", "---\ntaskId: t1\n", 1));
+            let claim = json!({"taskId":"t1","taskPath":text,"lifecycle":"active"});
+            save(root, ".maru/task-execution/t1.json", &claim);
+            let claimed = || {
+                let plan = shipped(root, PREVIEW);
+                let why = plan["held"]["calendarDelete:evt-gone"].as_str();
+                why.unwrap().contains("execution claim")
+            };
+            assert_eq!(claimed(), holds, "{own}, {other}");
+            if !root.join(other).exists() {
+                put(root, other, "---\ntitle: Other\n---\n");
+                assert!(!claimed(), "{own}, {other}");
+            }
+        }
+    }
+    // So is one on the queued note of a record, when the file has the other path now.
+    let stub = Stub::new();
+    let tmp = live(&json!({"notes":{(spelled):TIMED}}), &stub);
+    let root = tmp.path();
+    shipped(root, &publish_reviewed(&shipped(root, PREVIEW)));
+    let id = shipped(root, STATUS)[0]["id"].as_str().unwrap().to_owned();
+    fs::remove_file(root.join(spelled)).unwrap();
+    put(root, text, &TIMED.replacen("---\n", "---\ntaskId: t1\n", 1));
+    let claim = json!({"taskId":"t1","taskPath":text,"lifecycle":"active"});
+    save(root, ".maru/task-execution/t1.json", &claim);
+    held(root, &id, "execution claim");
+    assert!(stub.calls().is_empty());
+}
+
+// Receipts of two files settle on their own, also if one of the files is gone and
+// the path of the other could be a spelling of it.
+#[cfg(unix)]
+#[test]
+fn gws_orders_receipts_by_the_files_that_are_there() {
+    use gws_stub::*;
+    const UPPER: &str = "tasks/active/ONE.md";
+    let entry = |path: &str| {
+        let mut entry = parse(TRACKED)["ledger"]["events"]["evt-a"].clone();
+        entry["relPath"] = json!(path);
+        entry
+    };
+    let stub = Stub::new();
+    let notes = json!({(ONE):linked(TIMED, "evt-a"),(UPPER):linked(TIMED, "evt-b")});
+    let events = json!({"evt-a":entry(ONE),"evt-b":entry(UPPER)});
+    let case = json!({"notes":notes,"ledger":{"schema":1,"events":events}});
+    let tmp = live(&case, &stub);
+    let root = tmp.path();
+    if fs::read_to_string(root.join(ONE)).unwrap() != notes[ONE] {
+        return; // one file on this volume
+    }
+    let plan = shipped(root, PREVIEW);
+    shipped(root, &publish_reviewed(&plan));
+    let records = shipped(root, STATUS);
+    let mut records = records.as_array().unwrap().clone();
+    assert_eq!(records.len(), 2);
+    records.sort_by_key(|r| r["id"].as_str().unwrap().to_owned());
+    for r in &records {
+        let id = r["id"].as_str().unwrap();
+        leave_receipt(root, id, r["googleTaskId"].as_str().unwrap());
+    }
+    fs::remove_file(root.join(records[0]["taskPath"].as_str().unwrap())).unwrap();
+    let later = records[1]["id"].as_str().unwrap();
+    let report = viewed(root, SETTLE_ONLY, &[&name_of(root, later)]);
+    assert_eq!(report["synced"], json!([later]), "{report}");
+    assert!(stub.calls().is_empty());
+}
+
+// The fixture takes two paths as one only where the volume does. So a receipt of
+// a note that got another case there is still checked against the event of its
+// new path.
+#[test]
+fn the_fixture_compares_the_moved_note_of_a_receipt_by_its_file() {
+    const UPPER: &str = "tasks/active/ONE.md";
+    let mut ledger = parse(TRACKED)["ledger"].clone();
+    let mut entry = ledger["events"]["evt-a"].clone();
+    entry["relPath"] = json!(UPPER);
+    ledger["events"] = json!({"evt-a":entry.clone()});
+    let tmp = fixture(&json!({"notes":{(UPPER):linked(TIMED, "evt-a")},"ledger":ledger}));
+    let root = tmp.path();
+    if root.join(ONE).exists() {
+        return; // one file on this volume
+    }
+    assert_eq!(ok(root, PUBLISH)["counts"]["patches"], 1);
+    let record = ok(root, STATUS)[0].clone();
+    let mut state = get(root, STATE);
+    state["receipts"] =
+        json!({(record["id"].as_str().unwrap()):{"intent":record["intent"],"result":"evt-a"}});
+    save(root, STATE, &state);
+    fs::rename(root.join(UPPER), root.join(ONE)).unwrap();
+    entry["relPath"] = json!(ONE);
+    ledger["events"]["evt-b"] = entry;
+    save(root, LEDGER, &ledger);
+    held(root, record["id"].as_str().unwrap(), "one event at most");
 }
 
 // What publishing or the drain would refuse is held in the plan already, so a
