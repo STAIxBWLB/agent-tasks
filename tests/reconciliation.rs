@@ -15161,6 +15161,13 @@ fn gws_says_what_holds_a_delete_besides_the_block() {
             good.clone(),
             OTHER,
         ),
+        // The draft names the moved note, and the other one is at its old path.
+        (
+            "moved, and its ID on another calendar at the old path",
+            json!({(ONE): on(&off(&own), "other"), (TWO): off(&own)}),
+            good.clone(),
+            OTHER,
+        ),
         (
             "no folder",
             json!({(TWO): plain}),
@@ -15257,6 +15264,27 @@ fn gws_says_what_holds_a_delete_besides_the_block() {
             put(root, path, note);
         }
     }
+}
+
+// A reason quotes a path whose own quote is followed by the path of a claimed
+// note. That note has nothing to do with the event.
+#[cfg(unix)]
+#[test]
+fn gws_takes_a_claim_only_from_a_note_that_a_reason_names() {
+    use gws_stub::*;
+    let path = format!("tasks/active/a \"{TWO}");
+    let mut events = json!({"evt-a": parse(TRACKED)["ledger"]["events"]["evt-a"]});
+    events["evt-a"]["relPath"] = json!(path);
+    let note = "---\ntaskId: t1\ntitle: Initial\n---\n";
+    let case = json!({"notes":{(TWO):note},"ledger":{"schema":1,"events":events}});
+    let stub = Stub::new();
+    let tmp = live(&case, &stub);
+    let claim = json!({"taskId":"t1","taskPath":TWO,"lifecycle":"active"});
+    save(tmp.path(), ".maru/task-execution/t1.json", &claim);
+    let plan = shipped(tmp.path(), PREVIEW);
+    let held = plan["held"]["calendarDelete:evt-a"].as_str().unwrap();
+    assert!(held.contains(&format!("{path:?}")), "{held}");
+    assert!(!held.contains("execution claim"), "{held}");
 }
 
 // The entry of a note that is gone can be of the same file under another
