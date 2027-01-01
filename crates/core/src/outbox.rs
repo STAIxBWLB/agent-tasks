@@ -100,8 +100,12 @@ const SHOW_NEXT: &str = "Then run google drain --dry-run again, which shows the 
 pub(crate) const GIVE_UP: &str =
     "To give this change up instead, follow \"Ending a record\" in docs/live-run.md";
 
-/// Said of every calendar change that needs a call, with the real client.
-pub(crate) const NOT_YET: &str = "atask changes no event with provider: gws yet, and no approval or option lifts that (issue #59)";
+/// Said of a calendar change that atask never sends with the real client.
+const NOT_YET: &str = "atask does not send this kind of calendar change with provider: gws yet, and no approval or option lifts that (issue #59)";
+
+/// Said of the update of an event with a saved ID. It names the condition and
+/// not whether it is met, because it is said without a look at the ledger.
+const ONLY_UNBOUND: &str = "atask sends this change only while the ledger has no entry for its event (issue #59), and only after google approve, as \"Sending one record\" in docs/live-run.md says. google approve checks that first, and says why if it does not take the record";
 
 /// Said with every hold of a web record. It must not call the app safe: the app
 /// also sends what atask cannot see (issue #50).
@@ -310,14 +314,31 @@ impl Record {
         sim.live() && self.may_have_been_applied(sim) && !sim.has_receipt(self.id())
     }
 
-    /// A calendar change without a receipt, with the real client. atask does not
-    /// send it, and only `google confirm` says whether it can be confirmed, so
-    /// it waits for no other record, and `check_replay` gives it `calendar_hold`
-    /// before the ledger or a note is looked at: both can differ with the
-    /// records that a drain settles before it. Only a prepared insert has its
-    /// note looked up first: a drain drops one that never landed.
+    /// A calendar change without a receipt, with the real client. Until it is
+    /// `approved`, atask does not send it, and only the commands say whether they
+    /// take it, so it waits for no other record, and `check_replay` gives it
+    /// `calendar_hold` before the ledger or a note is looked at: both can differ
+    /// with the records that a drain settles before it. Only a prepared insert
+    /// has its note looked up first: a drain drops one that never landed.
     pub(crate) fn decided_alone(&self, sim: &Simulation) -> bool {
         sim.live() && self.calendar() && !sim.has_receipt(self.id())
+    }
+
+    /// A queued update of an event with a saved ID, whatever the ledger has. The
+    /// program that prepared a record did not finish its note, so that is none.
+    fn saved_update(&self, sim: &Simulation) -> bool {
+        self.decided_alone(sim)
+            && self.data["op"] == "calendarUpsert"
+            && !self.new_insert()
+            && !self.web_action()
+            && !matches!(self.data["status"].as_str(), Some("prepared" | "synced"))
+    }
+
+    /// The only calendar change that atask sends with the real client (issue
+    /// #59). Every place that lets one through asks here with the ledger as it is
+    /// then: once the event has an entry, an approval counts for nothing.
+    fn unbound_update(&self, sim: &Simulation, ledger: &Ledger) -> bool {
+        self.saved_update(sim) && ledger.unbound(&self.data)
     }
 
     // Google refused this task change, so it had no effect. The record stays
@@ -397,11 +418,13 @@ impl Record {
         conflicts
     }
 
-    // Only Q1 permits a live link to authorize a PATCH without a receipt.
+    // With the fixture, only Q1 permits a live link to authorize a PATCH without
+    // a receipt. The real client takes an approval instead.
     // A damaged receipt must go through the ordinary verification failure.
     pub(crate) fn link_retry(&self, sim: &Simulation, ledger: &Ledger) -> bool {
         let r = &self.data;
-        ledger.unbound(r)
+        !sim.live()
+            && ledger.unbound(r)
             && r["status"] == "retryNeeded"
             && !sim.has_receipt(self.id())
             && (r["lastError"].is_null()
@@ -511,16 +534,15 @@ impl Record {
         }
     }
 
-    /// Whether the approval on this record still holds for one call, and if so
-    /// whether the person stated that an earlier call left nothing.
-    fn approval(&self) -> Result<bool, &'static str> {
+    /// Whether the approval on this record still holds for one call.
+    fn approval(&self, sim: &Simulation, ledger: &Ledger) -> Result<(), &'static str> {
         let approval = &self.data[SEND_APPROVAL];
         let age = approval["approvedAt"]
             .as_str()
             .and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok())
             .map(|t| Utc::now().signed_duration_since(t));
-        if self.calendar() {
-            Err("atask sends no calendar change")
+        if self.calendar() && !self.unbound_update(sim, ledger) {
+            Err("atask sends no such calendar change")
         } else if approval.is_null() {
             Err("It has none")
         } else if approval["intent"] != crate::simulation::intent(&self.data) {
@@ -528,12 +550,12 @@ impl Record {
         } else if age.is_none_or(|age| age < Duration::zero() || age > Duration::hours(1)) {
             Err("The approval is not from the last hour")
         } else {
-            Ok(approval["notApplied"] == true)
+            Ok(())
         }
     }
 
-    fn approved(&self, sim: &Simulation) -> bool {
-        sim.live() && self.approval().is_ok()
+    fn approved(&self, sim: &Simulation, ledger: &Ledger) -> bool {
+        sim.live() && self.approval(sim, ledger).is_ok()
     }
 
     /// Every record that needs a call passes here, in a drain, in its view and
@@ -544,19 +566,20 @@ impl Record {
         &self,
         ws: &Workspace,
         sim: &Simulation,
+        ledger: &Ledger,
         check: impl FnOnce() -> Result<T>,
     ) -> Result<T> {
         if !sim.live() {
             return check();
         }
-        // Whatever the note, the ledger and the switch of the tests say, so they
-        // are not read. A record with a receipt needs no call and does not get
-        // here.
+        // Whatever the note and the switch of the tests say, so they are not
+        // read. A record with a receipt needs no call and does not get here.
         if self.calendar() {
-            bail!("{}", self.calendar_hold(sim));
+            ensure!(self.approved(sim, ledger), "{}", self.calendar_hold(sim));
+            return check();
         }
         let checked = check();
-        let Err(why) = self.approval() else {
+        let Err(why) = self.approval(sim, ledger) else {
             let replay = checked?;
             self.check_note_list(ws, sim)?;
             return Ok(replay);
@@ -578,9 +601,11 @@ impl Record {
     /// The one reason of every calendar change without a receipt, with the real
     /// client. It takes neither the workspace nor the ledger, so that no view,
     /// drain or command can find another one. For the same reason it says that
-    /// `google confirm` decides, and not whether that takes the record.
+    /// `google approve` and `google confirm` decide, and not whether they take
+    /// the record.
     fn calendar_hold(&self, sim: &Simulation) -> String {
         let id = self.id();
+        let sends = self.sends_when(sim);
         let (call, check, found) = if self.may_have_been_applied(sim) {
             (
                 "Its gws call may or may not have been applied",
@@ -594,12 +619,20 @@ impl Record {
                 "that googleTaskId",
             )
         } else {
-            return format!("record {id} is held. {NOT_YET}. {GIVE_UP}");
+            return format!("record {id} is held. {sends}. {GIVE_UP}");
         };
         let (confirm, note) = self.confirm_command();
         format!(
-            "record {id} is held. {call}. {NOT_YET}. {check}, set REMOTE_ID to {found} and run `{confirm}`, {SETTLE_AFTER} {id}. google confirm checks the record, the notes and the ledger first, and says why if it does not take the record. {GIVE_UP}{note}"
+            "record {id} is held. {call}. {sends}. {check}, set REMOTE_ID to {found} and run `{confirm}`, {SETTLE_AFTER} {id}. google confirm checks the record, the notes and the ledger first, and says why if it does not take the record. {GIVE_UP}{note}"
         )
+    }
+
+    fn sends_when(&self, sim: &Simulation) -> &'static str {
+        if self.saved_update(sim) {
+            ONLY_UNBOUND
+        } else {
+            NOT_YET
+        }
     }
 
     /// `calendar_hold` for a change that no drain drops. The commands ask here
@@ -884,7 +917,9 @@ impl Record {
             && matches!(status, "retryNeeded" | "authBlocked")
             && !self.uncertain(sim)
             && !ledger.unbound(r);
-        if !released && let Some(reason) = self.calendar_refusal(ws, sim) {
+        let approved = !retry && self.approved(sim, ledger);
+        let sent = released || (approved && self.calendar());
+        if !sent && let Some(reason) = self.calendar_refusal(ws, sim) {
             bail!("{reason}");
         }
         if status == "prepared" {
@@ -930,10 +965,12 @@ impl Record {
                 self.link_retry_guidance()
             );
         }
-        if !retry
-            && sim.live()
-            && let Ok(not_applied) = self.approval()
-            && (not_applied || !self.may_have_been_applied(sim))
+        // A calendar approval follows a comparison with the event as it is now,
+        // which holds whether or not an earlier call was applied.
+        if approved
+            && (self.calendar()
+                || self.data[SEND_APPROVAL]["notApplied"] == true
+                || !self.may_have_been_applied(sim))
         {
             return Ok(None);
         }
@@ -1642,7 +1679,7 @@ impl Holds {
             let goes = unfinished
                 && missing.is_none()
                 && web.is_none()
-                && record.approved(sim)
+                && record.approved(sim, ledger)
                 && matches!(record.check_replay(ws, sim, ledger, false), Ok(None))
                 && ws.next_step(sim, ledger, record).is_none();
             if goes {
@@ -1812,7 +1849,7 @@ impl Workspace {
             .map(|r| {
                 let file = r.path.display().to_string();
                 let web_hold = r.web_hold(&sim);
-                let never = sim.live() && r.calendar();
+                let sends = (sim.live() && r.calendar()).then(|| r.sends_when(&sim));
                 let v = r.data;
                 // The present wording, so that no live record tells its reader
                 // to retry. The two texts of a fixture run keep their cause.
@@ -1821,14 +1858,14 @@ impl Workspace {
                     FAILED | RELEASED_DELETE if sim.live() => e.split_once(". ").unwrap().0,
                     _ => crate::provider::present_wording(e),
                 });
-                // Nothing sends a calendar change again.
+                // A cause that names a retry gives no way on for a calendar change.
                 let error = error.map(|e| {
                     let known = crate::provider::no_effect(e)
                         || e == crate::provider::NOT_FOUND
                         || crate::provider::permission_denied(e);
-                    match e.split_once(". ") {
-                        Some((cause, _)) if known && never => {
-                            format!("{cause}. Nothing was applied. {NOT_YET}")
+                    match (e.split_once(". "), sends) {
+                        (Some((cause, _)), Some(sends)) if known => {
+                            format!("{cause}. Nothing was applied. {sends}")
                         }
                         _ => e.to_owned(),
                     }
@@ -2372,19 +2409,28 @@ impl Workspace {
                 "record {id} was not approved, because a drain would not send it. Cause: {why}"
             )
         };
-        if let Some(reason) = record.calendar_refusal(self, &sim) {
-            return Err(not_sent(
-                Claims::read(self).reason(self, &sim, record, reason),
-            ));
+        let refused = |why| not_sent(Claims::read(self).reason(self, &sim, record, why));
+        let saved = record.saved_update(&sim);
+        if !saved && let Some(reason) = record.calendar_refusal(self, &sim) {
+            return Err(refused(reason));
         }
         let ledger = Ledger::load(self)?;
+        if saved && let Some(calendar) = ledger.calendar_of(&record.data) {
+            return Err(refused(format!(
+                "the ledger has its event {} on calendar {calendar}, and the record is for calendar {}. {}",
+                record.data["googleTaskId"],
+                record.data["calendarId"],
+                record.calendar_hold(&sim)
+            )));
+        }
         // What is left of the calendar is refused below, whatever its intent and
         // the options.
-        if !record.calendar() {
+        let sendable = saved || !record.calendar();
+        if sendable {
             record.check_intent(expected_intent)?;
         }
         let found = record.data.clone();
-        if new_item && !record.calendar() {
+        if new_item && sendable {
             let saved = record.data["googleTaskId"].as_str().unwrap_or_default();
             ensure!(
                 record.data["op"] == "upsert" && !record.new_insert(),
@@ -2722,7 +2768,7 @@ impl Workspace {
         record: &Record,
         held: Option<&str>,
     ) -> Result<Result<Replay>, String> {
-        let never = record.decided_alone(sim);
+        let never = record.decided_alone(sim) && !record.approved(sim, ledger);
         let prepared = (never || record.data["status"] == "prepared")
             .then(|| self.preflight(sim, ledger, record));
         if !never
@@ -2746,8 +2792,7 @@ impl Workspace {
         if let Some(reason) = record.web_hold(sim) {
             bail!("{reason}");
         }
-        // With the real client check_replay holds it.
-        if !sim.live() && record.link_retry(sim, ledger) {
+        if record.link_retry(sim, ledger) {
             self.fixture_note(note)?;
             let reason = || {
                 format!(
@@ -2776,10 +2821,40 @@ impl Workspace {
         let calls = receipt.is_none() && landed;
         let check = || self.check_apply(sim, ledger, record, receipt, landed);
         if calls {
-            record.check_send(self, sim, check)
+            record.check_send(self, sim, ledger, check)
         } else {
             check()
         }
+    }
+
+    /// The ledger and the note of this record as they are on disk. A file that
+    /// cannot be read is an error, never the same as one that is not there.
+    fn call_files(&self, record: &Record) -> Result<[Option<Vec<u8>>; 2]> {
+        let read = |path: &str| match fs::read(self.checked(path)?) {
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            read => (read.map(Some)).with_context(|| format!("cannot read {path:?}")),
+        };
+        let note = record.data["taskPath"].as_str().unwrap();
+        Ok([read(crate::calendar::LEDGER)?, read(note)?])
+    }
+
+    /// Check a calendar change once more, last before its call and with the
+    /// ledger as it is on disk then. The files are read first, so what another
+    /// program writes from here on shows after the call.
+    fn last_look(
+        &self,
+        sim: &Simulation,
+        record: &Record,
+    ) -> Result<(Ledger, [Option<Vec<u8>>; 2])> {
+        let files = self.call_files(record)?;
+        let ledger = Ledger::load(self)?;
+        let next = self.preflight(sim, &ledger, record)?;
+        ensure!(
+            matches!(next, Replay::Apply { receipt: None, .. }),
+            "record {} changed during this drain, so it was not sent or changed. Run google drain --dry-run, which shows its next step",
+            record.id()
+        );
+        Ok((ledger, files))
     }
 
     /// What holds this record from a replay of its own, if anything does.
@@ -2808,7 +2883,11 @@ impl Workspace {
         if !landed {
             return Ok(Replay::Discard);
         }
-        if record.calendar() {
+        if receipt.is_none() && record.unbound_update(sim, ledger) {
+            if let Err(why) = ledger.check_unbound(self, sim, data) {
+                bail!("{why:#}. {GIVE_UP}");
+            }
+        } else if record.calendar() {
             ledger.authorize(sim, data, receipt.as_deref())?;
         }
         record.check_payload()?;
@@ -2971,7 +3050,7 @@ impl Workspace {
                 // The last gate before the client, whatever preflight saw.
                 let replay = match next {
                     Ok(replay @ (Replay::LinkedPatch(_) | Replay::Apply { receipt: None, .. })) => {
-                        record.check_send(self, &sim, || Ok(replay))
+                        record.check_send(self, &sim, &ledger, || Ok(replay))
                     }
                     replay => replay,
                 };
@@ -3019,12 +3098,26 @@ impl Workspace {
                         continue;
                     }
                 };
+                let mut looked_at = None;
                 // The fake effect and receipt are committed together under the lock.
                 let result = if receipt.is_some() {
                     receipt
                 } else {
-                    // Before the attempt is recorded: a calendar that cannot be
-                    // resolved must not leave an unknown outcome behind.
+                    // Before the attempt is recorded: what fails here must not
+                    // leave an unknown outcome behind.
+                    if record.calendar() && sim.live() && !self.preview {
+                        match self.last_look(&sim, record) {
+                            Ok((now, files)) => {
+                                ledger = now;
+                                looked_at = Some(files);
+                            }
+                            Err(error) => {
+                                report.held.insert(id, format!("{error:#}"));
+                                unsettled.extend(left(self, &sim, record));
+                                continue;
+                            }
+                        }
+                    }
                     let calendar = if record.calendar() {
                         match Ledger::destination(&sim, &record.data) {
                             Ok(id) => id.to_owned(),
@@ -3152,9 +3245,34 @@ impl Workspace {
                 };
                 if let Some(remote_id) = result {
                     let settled = if record.calendar() {
-                        sim.destination(None).and_then(|(_, dest)| {
-                            ledger.settle(self, &record.data, &remote_id, dest, &targets)
-                        })
+                        let called = looked_at.is_some();
+                        if looked_at
+                            .is_some_and(|files| self.call_files(record).ok() != Some(files))
+                        {
+                            Err(anyhow::anyhow!(
+                                "the ledger or the note at {:?} changed while the call ran, so neither was written",
+                                record.data["taskPath"].as_str().unwrap()
+                            ))
+                        } else {
+                            // Other notes can have changed too, so the result
+                            // passes the checks of a receipt that waited.
+                            let checked = if called {
+                                let receipt = Some(remote_id.clone());
+                                self.check_apply(&sim, &ledger, record, receipt, true)
+                            } else {
+                                Ok(Replay::Apply {
+                                    receipt: None,
+                                    targets,
+                                })
+                            };
+                            checked.and_then(|replay| {
+                                let Replay::Apply { targets, .. } = replay else {
+                                    bail!("record {} changed while the call ran", record.id());
+                                };
+                                let (_, dest) = sim.destination(None)?;
+                                ledger.settle(self, &record.data, &remote_id, dest, &targets)
+                            })
+                        }
                     } else if record.data["op"] == "upsert" {
                         self.task_upsert(&sim, &record.data, Some(&remote_id), true)
                             .and_then(|edit| {

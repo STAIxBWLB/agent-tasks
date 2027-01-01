@@ -45,8 +45,9 @@ enum Command {
     /// Inspect or replay the Google outbox.
     ///
     /// With the default offline fixture this never connects to Google. With
-    /// `provider: gws` in workspace.config.yaml, drain sends only a task
-    /// change with a current approval, and --settle-only sends nothing.
+    /// `provider: gws` in workspace.config.yaml, drain sends only what has a
+    /// current approval: a task change, or an update of an event that the
+    /// ledger does not have. --settle-only sends nothing.
     #[command(verbatim_doc_comment)]
     Google {
         #[command(subcommand)]
@@ -160,8 +161,9 @@ enum GoogleCommand {
         #[arg(long, value_name = "ITEM", num_args = 0..=1, default_missing_value = "")]
         remote_id: String,
     },
-    /// Allow one gws call for a task change, as a person's decision.
+    /// Allow one gws call for a queued change, as a person's decision.
     ///
+    /// Takes a task change, or an update of an event that the ledger does not have.
     /// Makes no call itself: a drain that names the record within an hour does.
     /// That drain does not wait for the time of an automatic retry.
     /// "Sending one record" in docs/live-run.md says what to check first.
@@ -171,7 +173,8 @@ enum GoogleCommand {
         /// The record's intent exactly as google status shows it.
         #[arg(long, value_name = "HASH")]
         intent: String,
-        /// States that you checked: an earlier call left nothing at the provider
+        /// States for a task change that you checked: an earlier call left nothing
+        /// at the provider. An event update never needs it.
         #[arg(long)]
         not_applied: bool,
         /// Create a new task, because the saved one is gone for good
