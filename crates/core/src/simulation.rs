@@ -329,6 +329,20 @@ impl Simulation {
         }
     }
 
+    /// Whether a live call of this record already used an approval given then.
+    pub(crate) fn used_approval(&self, id: &str, approved_at: &str) -> bool {
+        matches!(&self.backend, Backend::Gws(gws) if gws.used(id, approved_at))
+    }
+
+    /// Save that the next call of this record uses its approval up.
+    pub(crate) fn use_approval(&mut self, id: &str, approved_at: &str) -> Result<()> {
+        ensure!(self.write, READ_ONLY);
+        match &mut self.backend {
+            Backend::Gws(gws) => gws.use_approval(id, approved_at),
+            Backend::Fixture { .. } => Ok(()),
+        }
+    }
+
     pub fn save(&self) -> Result<()> {
         ensure!(self.write, READ_ONLY);
         match &self.backend {
