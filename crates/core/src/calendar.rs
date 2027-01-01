@@ -1362,7 +1362,8 @@ fn plan_sync(
     // New work still waits for every unfinished insert, settled or not.
     // For a receipt one check decides that. Its reason would take another
     // reading of all notes.
-    let (receipts, others): (Vec<_>, Vec<_>) = events().partition(|r| sim.has_receipt(r.id()));
+    let (receipts, others): (Vec<_>, Vec<_>) =
+        (pending.iter().copied()).partition(|r| sim.has_receipt(r.id()));
     let insert_waits = (receipts.iter()).any(|r| r.unfinished_insert(ws, sim, ledger))
         || Holds::inspect(ws, sim, ledger, others, &BTreeMap::new())
             .calendar_insert
