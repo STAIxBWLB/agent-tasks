@@ -173,6 +173,60 @@ impl Record {
             .context("cannot save outbox status. Check permissions and inspect google status before retrying")
     }
 
+    /// Save after a call, which is evidence also if the file is gone by then.
+    fn save_result(&self, ws: &Workspace) -> Result<()> {
+        if ws.preview || self.path.try_exists()? {
+            return self.save(ws);
+        }
+        atomic(&self.path, &serde_json::to_vec_pretty(&self.data)?, true)
+            .context("the file of this record was removed while its call ran and cannot be written back. Check permissions and inspect google status before retrying")
+    }
+
+    /// Whether the file still holds this record after its call. One that is gone,
+    /// or is as it was `before` the attempt was recorded, is no newer change. After
+    /// a call that was made, neither is another state of the same change. It is
+    /// written back at once, before anything else can fail.
+    fn keep_attempt(&self, ws: &Workspace, before: &str, made: bool) -> bool {
+        if self.unchanged() {
+            return true;
+        }
+        let ours = match self.on_disk() {
+            Some(data) => {
+                let same =
+                    || crate::simulation::intent(&data) == crate::simulation::intent(&self.data);
+                let text = data.to_string();
+                text == before || made && same() && !self.taken_over()
+            }
+            None => self.path.try_exists().is_ok_and(|exists| !exists),
+        };
+        ours && self.save_result(ws).is_ok()
+    }
+
+    /// The call used the approval up, also if the newer file still has it. No
+    /// other can have been given: the drain holds the lock that `google approve`
+    /// needs.
+    fn use_up(&self, ws: &Workspace) -> Result<()> {
+        let Some(mut data) = self.on_disk().filter(|_| !self.taken_over()) else {
+            return Ok(());
+        };
+        if (data.as_object_mut())
+            .and_then(|r| r.remove(SEND_APPROVAL))
+            .is_none()
+        {
+            return Ok(());
+        }
+        let path = self.path.clone();
+        Record { path, data }.save(ws)
+    }
+
+    /// Whether the file has become the record of a desktop web action.
+    fn taken_over(&self) -> bool {
+        self.on_disk().is_some_and(|data| {
+            let path = self.path.clone();
+            Record { path, data }.web_action()
+        })
+    }
+
     /// Refuses a record whose change is recorded as applied, also one that no
     /// longer matches its receipt.
     fn check_unsettled(&self, ws: &Workspace, sim: &Simulation) -> Result<()> {
@@ -485,12 +539,14 @@ impl Record {
         }
     }
 
+    fn on_disk(&self) -> Option<Value> {
+        (fs::read(&self.path).ok()).and_then(|text| serde_json::from_slice(&text).ok())
+    }
+
     /// Whether the file still holds this record. Two values are equal in any key
     /// order, and the intent is not, so this compares their text.
     fn unchanged(&self) -> bool {
-        let now: Option<Value> =
-            (fs::read(&self.path).ok()).and_then(|text| serde_json::from_slice(&text).ok());
-        now.map(|now| now.to_string()) == Some(self.data.to_string())
+        self.on_disk().map(|now| now.to_string()) == Some(self.data.to_string())
     }
 
     /// Why no confirmation is offered. The refusal can be one that a person can
@@ -959,6 +1015,16 @@ impl Record {
             return Ok(Some(result));
         }
         let error = r["lastError"].as_str().unwrap_or_default();
+        // The drain refuses such an insert, so no retry is offered for it. A
+        // prepared one takes none, and without its note it is only dropped.
+        if !sim.live()
+            && status != "prepared"
+            && self.calendar()
+            && self.new_insert()
+            && !self.effect_unrecorded()
+        {
+            Ledger::called(sim, r)?;
+        }
         if self.link_retry(sim, ledger) {
             bail!(
                 "saved event ID on {id} has no ledger entry or verified receipt. {}",
@@ -2261,7 +2327,8 @@ impl Workspace {
                 targets == [path],
                 "the note of this change is not at {path:?}, and {targets:?} links the event now"
             );
-            ledger.check_only_event(&ws, path, &result)?;
+            let (_, dest) = sim.destination(None)?;
+            ledger.check_only_event(&ws, sim, path, dest, Some(&result))?;
         }
         Ok(result)
     }
@@ -2488,6 +2555,11 @@ impl Workspace {
             return Err(not_sent(why));
         }
         let record = &records[at];
+        // Last, so that it hides no other reason.
+        ensure!(
+            !(saved && not_applied),
+            "record {id} was not approved and nothing was changed. It is an event update, and only a task change takes a word on what an earlier call left. Compare the event with the queued change as docs/live-run.md describes, then run the same command without that option"
+        );
         // Only the lock of atask is held, as in `end`.
         let now = Record {
             path: record.path.clone(),
@@ -2614,7 +2686,7 @@ impl Workspace {
                 .unwrap_or_else(|| record.approve_step(self, sim))
         );
         if record.calendar() {
-            ledger.authorize(sim, &record.data, None)?;
+            ledger.authorize(self, sim, &record.data, None)?;
         }
         let r = &mut record.data;
         // An imported interruption may have zero attempts. An explicit retry
@@ -2888,7 +2960,7 @@ impl Workspace {
                 bail!("{why:#}. {GIVE_UP}");
             }
         } else if record.calendar() {
-            ledger.authorize(sim, data, receipt.as_deref())?;
+            ledger.authorize(self, sim, data, receipt.as_deref())?;
         }
         record.check_payload()?;
         if receipt.is_none() {
@@ -3022,6 +3094,8 @@ impl Workspace {
         };
         let mut report = DrainReport::default();
         let mut not_started = Vec::new();
+        // The first record whose file another program changed during its call.
+        let mut overtaken: Option<String> = None;
         let mut holds = Holds::default();
         // Settle every receipt before reserving notes or considering new calls.
         // A failed settlement remains on disk with its receipt for the next run.
@@ -3071,6 +3145,19 @@ impl Workspace {
                         report.discarded.push(id);
                         continue;
                     }
+                    // What that change is for is not worked out here, and the
+                    // next drain does it for every record. One that needs no
+                    // call does not wait.
+                    Ok(Replay::LinkedPatch(_) | Replay::Apply { receipt: None, .. })
+                        if overtaken.is_some() =>
+                    {
+                        let first = overtaken.as_deref().unwrap_or_default();
+                        let reason = format!(
+                            "the file of record {first} changed while its call ran, so nothing else was sent. Run google drain --dry-run, which shows the next step of record {id}"
+                        );
+                        report.held.insert(id, reason);
+                        continue;
+                    }
                     // A note, a retry time or another record can change after
                     // the view, so the names alone do not rule out a call.
                     Ok(Replay::LinkedPatch(_) | Replay::Apply { receipt: None, .. })
@@ -3099,6 +3186,7 @@ impl Workspace {
                     }
                 };
                 let mut looked_at = None;
+                let mut replaced = false;
                 // The fake effect and receipt are committed together under the lock.
                 let result = if receipt.is_some() {
                     receipt
@@ -3130,6 +3218,7 @@ impl Workspace {
                     } else {
                         String::new()
                     };
+                    let before = record.data.to_string();
                     // A real client has no atomic receipt. Leave durable
                     // evidence of the attempt first, so a crash during the
                     // call is held as an unknown outcome, never resent.
@@ -3161,6 +3250,14 @@ impl Workspace {
                     } else {
                         sim.call(&record.data, &calendar)
                     };
+                    // Another program can have written the file while the call
+                    // ran. Nothing here has changed the record since its save.
+                    let made = matches!(called, Ok(Called::Done(_)));
+                    replaced =
+                        sim.live() && !self.preview && !record.keep_attempt(self, &before, made);
+                    if replaced {
+                        overtaken = Some(id.clone());
+                    }
                     let known = match &called {
                         Ok(Called::Failed { error, .. }) => crate::provider::outcome(error),
                         // Only a failed settlement holds the record now.
@@ -3168,7 +3265,12 @@ impl Workspace {
                     };
                     match known {
                         Some(known) => {
-                            report.called.insert(id.clone(), known.to_owned());
+                            let also = if replaced {
+                                ". The file of the record changed while the call ran"
+                            } else {
+                                ""
+                            };
+                            report.called.insert(id.clone(), format!("{known}{also}"));
                         }
                         None => not_started.push(id.clone()),
                     }
@@ -3222,7 +3324,21 @@ impl Workspace {
                                 .saturating_add(1)
                         );
                         record.data["updatedAt"] = json!(Utc::now().to_rfc3339());
-                        record.save(self)?;
+                        // Another change in the file stays if this call had no
+                        // effect. Without the evidence of one that may have had
+                        // one, the change could be sent twice. atask never sends
+                        // or writes a record of the desktop.
+                        let error = record.data["lastError"].as_str().unwrap_or_default();
+                        if replaced && (crate::provider::refused(error) || record.taken_over()) {
+                            let reason = format!(
+                                "{error}. The file of record {id} changed while the call ran, so its new state was kept"
+                            );
+                            record.use_up(self)?;
+                            report.failed.retain(|failed| *failed != id);
+                            report.held.insert(id, reason);
+                        } else {
+                            record.save_result(self)?;
+                        }
                         continue;
                     };
                     let result = Some(result);
@@ -3244,7 +3360,11 @@ impl Workspace {
                     result
                 };
                 if let Some(remote_id) = result {
-                    let settled = if record.calendar() {
+                    let settled = if replaced {
+                        Err(anyhow::anyhow!(
+                            "the file of record {id} changed while the call ran, so it was not written and the change was not settled"
+                        ))
+                    } else if record.calendar() {
                         let called = looked_at.is_some();
                         if looked_at
                             .is_some_and(|files| self.call_files(record).ok() != Some(files))
@@ -3320,7 +3440,7 @@ impl Workspace {
                     report.failed.push(id);
                 }
                 record.data["updatedAt"] = json!(Utc::now().to_rfc3339());
-                record.save(self)?;
+                record.save_result(self)?;
             }
         }
         let outdated = sim.live() && !self.preview && !report.called.is_empty();

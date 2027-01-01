@@ -174,7 +174,7 @@ enum GoogleCommand {
         #[arg(long, value_name = "HASH")]
         intent: String,
         /// States for a task change that you checked: an earlier call left nothing
-        /// at the provider. An event update never needs it.
+        /// at the provider. An event update is refused with it.
         #[arg(long)]
         not_applied: bool,
         /// Create a new task, because the saved one is gone for good
