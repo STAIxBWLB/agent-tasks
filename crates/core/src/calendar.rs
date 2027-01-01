@@ -2012,15 +2012,20 @@ fn a_publication_keeps_what_another_program_writes_to_the_ledger() {
     moved["events"]["far"]["calendarId"] = json!("other@example.com");
     // With and without the real client: a move, an event that the ledger does not
     // have yet, and on the fixture a delete that the plan drops.
-    for (live, ledger, dropped, aside) in [
-        (true, Some(&moved), false, false),
-        (false, Some(&moved), false, false),
-        (false, Some(&moved), true, false),
-        (true, None, false, false),
-        (false, None, false, false),
-        (true, Some(&moved), false, true),
-        (false, Some(&moved), false, true),
+    for (live, ledger, dropped, change) in [
+        (true, Some(&moved), false, "edit"),
+        (false, Some(&moved), false, "edit"),
+        (false, Some(&moved), true, "edit"),
+        (true, None, false, "edit"),
+        (false, None, false, "edit"),
+        (true, Some(&moved), false, "aside"),
+        (false, Some(&moved), false, "aside"),
+        // Only the bytes differ, not what they say.
+        (true, Some(&moved), false, "space"),
+        (false, Some(&moved), false, "space"),
+        (false, Some(&moved), true, "space"),
     ] {
+        let (aside, space) = (change == "aside", change == "space");
         let (mut refused, mut published, mut kept) = (0, 0, 0);
         for at in 1.. {
             let dir = tempfile::tempdir().unwrap();
@@ -2069,6 +2074,10 @@ fn a_publication_keeps_what_another_program_writes_to_the_ledger() {
                     } else if away.exists() {
                         fs::rename(&away, &path).unwrap();
                     }
+                } else if reads == at && space {
+                    let raw = fs::read_to_string(&path).unwrap();
+                    fs::write(&path, raw + "\n ").unwrap();
+                    fire.set(true);
                 } else if reads == at {
                     let mut now: Value = match fs::read(&path) {
                         Ok(raw) => serde_json::from_slice(&raw).unwrap(),
@@ -2083,13 +2092,15 @@ fn a_publication_keeps_what_another_program_writes_to_the_ledger() {
             let reviewed = live.then_some(plan.fingerprint.as_str());
             let result = ws.calendar_sync(None, true, reviewed);
             ON_READ.set(None);
-            let what = format!("live {live}, dropped {dropped}, aside {aside}, reading {at}");
+            let what = format!("live {live}, dropped {dropped}, {change}, reading {at}");
             if back.exists() {
                 assert!(!file.exists(), "{what}");
                 fs::rename(&back, &file).unwrap();
             }
-            let now: Value = serde_json::from_slice(&fs::read(&file).unwrap()).unwrap();
-            assert_eq!(now["mark"] == "kept", fired.get() && !aside, "{what}");
+            let raw = fs::read_to_string(&file).unwrap();
+            let now: Value = serde_json::from_str(&raw).unwrap();
+            let edited = fired.get() && change == "edit";
+            assert_eq!(now["mark"] == "kept", edited, "{what}");
             if ledger.is_some() {
                 let far = &now["events"]["far"];
                 assert_eq!(far, &moved["events"]["far"], "{what}");
@@ -2107,10 +2118,11 @@ fn a_publication_keeps_what_another_program_writes_to_the_ledger() {
                     assert!(fired.get(), "{what}: {error}");
                     // The real client also refuses the plan of another ledger.
                     let late = error.starts_with("another program changed");
-                    assert!(
-                        late || live && error.contains("no longer the one"),
-                        "{error}"
-                    );
+                    let other = live && !space && error.contains("no longer the one");
+                    assert!(late || other, "{what}: {error}");
+                    if space {
+                        assert_eq!(raw, format!("{moved}\n "), "{what}");
+                    }
                     assert!(path != "tasks/active/a.md" && queued == 0, "{what}");
                     refused += usize::from(late);
                     kept += usize::from(late && records.iter().any(|r| r.id() == "d"));

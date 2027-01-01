@@ -286,4 +286,28 @@ mod tests {
         std::fs::write(tmp.path().join("tasks/a.md"), "").unwrap();
         assert!(ws.note_file("tasks/A.md").same(&ws.note_file("tasks/a.md")));
     }
+
+    /// "Checking for notes with two names" in docs/live-run.md says both.
+    #[test]
+    fn a_hard_link_is_a_note_of_its_own_until_a_write_parts_the_names() {
+        let tmp = tempfile::tempdir().unwrap();
+        for dir in [".maru", "tasks", "calendar"] {
+            std::fs::create_dir_all(tmp.path().join(dir)).unwrap();
+        }
+        let (a, b) = (
+            tmp.path().join("tasks/a.md"),
+            tmp.path().join("calendar/b.md"),
+        );
+        std::fs::write(&a, "old").unwrap();
+        std::fs::hard_link(&a, &b).unwrap();
+        let mut ws = Workspace::open(tmp.path()).unwrap();
+        assert!(
+            !ws.note_file("tasks/a.md")
+                .same(&ws.note_file("calendar/b.md"))
+        );
+        ws.write_note("tasks/a.md".into(), "old", "new".into(), "changed")
+            .unwrap();
+        assert_eq!(std::fs::read_to_string(&a).unwrap(), "new");
+        assert_eq!(std::fs::read_to_string(&b).unwrap(), "old");
+    }
 }
