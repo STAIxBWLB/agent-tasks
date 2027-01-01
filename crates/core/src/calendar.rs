@@ -3,7 +3,7 @@ use crate::{
     Workspace,
     outbox::{Claims, Holds, NOT_YET, Record, Replay, SEND_APPROVAL, Unsettled, settlement_failed},
     simulation::Simulation,
-    storage::atomic,
+    storage::{NoteFile, atomic},
     text,
 };
 use anyhow::{Context, Result, bail, ensure};
@@ -157,14 +157,14 @@ impl Ledger {
     }
 
     /// Whether the real client may delete the event of `r`. It says what is
-    /// allowed, and holds everything else. `links` has every link of every note.
-    /// Without it they are all read here.
+    /// allowed, and holds everything else. `scan` has every link of every note,
+    /// and every note. Without it they are all read here.
     fn check_delete(
         &self,
         ws: &Workspace,
         sim: &Simulation,
         r: &Value,
-        links: Option<&Links>,
+        scan: Option<(&Links, &[(String, NoteFile)])>,
     ) -> Result<()> {
         let id = r["googleTaskId"].as_str().unwrap();
         let path = r["taskPath"].as_str().unwrap();
@@ -178,8 +178,8 @@ impl Ledger {
             entry["calendarId"] == dest,
             "the ledger has no entry for event {id:?} on calendar {dest:?}"
         );
-        let linked = match links {
-            Some(links) => links.get(id).cloned().unwrap_or_default(),
+        let linked = match scan {
+            Some((links, _)) => links.get(id).cloned().unwrap_or_default(),
             None => (linked_notes(ws, id)?.into_iter())
                 .map(|(path, _)| path)
                 .collect(),
@@ -211,13 +211,18 @@ impl Ledger {
                 "this event is that of the note at {note:?}, now or after the waiting receipts, and that note is not cancelled. {LINKS_STAY}"
             );
         }
-        // ponytail: lists the notes again for each delete. Hand the list in if a
-        // plan with many deletes gets slow.
         let places = [ws.note_file(from), ws.note_file(path)];
-        for other in all_note_paths(ws)? {
-            let file = ws.note_file(&other);
+        let read;
+        let files = match scan {
+            Some((_, files)) => files,
+            None => {
+                read = note_files(ws)?;
+                &read
+            }
+        };
+        for (other, file) in files {
             ensure!(
-                linked.contains(&other) || !places.iter().any(|place| place.same(&file)),
+                linked.contains(other) || !places.iter().any(|place| place.same(file)),
                 "the scan found the note at {other:?} at the path of the event, now or after the waiting receipts, but not among the notes with this event, so the event may still belong to that note. {LINKS_STAY}"
             );
         }
@@ -847,6 +852,11 @@ fn wildcard(pattern: &str, text: &str) -> bool {
 }
 
 // Exclusions affect planning only. Link and deletion checks need every note.
+fn note_files(ws: &Workspace) -> Result<Vec<(String, NoteFile)>> {
+    let paths = all_note_paths(ws)?.into_iter();
+    Ok(paths.map(|p| (p.clone(), ws.note_file(&p))).collect())
+}
+
 pub(crate) fn all_note_paths(ws: &Workspace) -> Result<Vec<String>> {
     let mut paths = Vec::new();
     for name in ["tasks", "calendar"] {
@@ -1609,10 +1619,16 @@ fn plan_sync(
             ledger.check_only_event(ws, sim, path, destination, event)?;
             planned.check_only_event(&view, sim, path, destination, event)
         };
+        let files = match deletes.is_empty() {
+            true => vec![],
+            false => note_files(ws)?,
+        };
         for a in &deletes {
             let draft = a.draft(destination, "");
-            let checked = (ledger.check_delete(ws, sim, &draft, Some(&links)))
-                .and_then(|()| planned.check_delete(&view, sim, &draft, Some(&links_after)));
+            let checked =
+                (ledger.check_delete(ws, sim, &draft, Some((&links, &files)))).and_then(|()| {
+                    planned.check_delete(&view, sim, &draft, Some((&links_after, &files)))
+                });
             if let Err(error) = checked {
                 let key = format!("calendarDelete:{}", a.event_id.as_ref().unwrap());
                 let reason = holds.reasons.get_mut(&key).unwrap();

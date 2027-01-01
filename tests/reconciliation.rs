@@ -15264,9 +15264,16 @@ fn gws_says_what_holds_a_delete_besides_the_block() {
 #[cfg(unix)]
 #[test]
 fn gws_counts_the_event_of_a_gone_note_under_every_spelling() {
+    // A reason escapes a quote and an accent that is a character of its own.
+    const ESCAPED: &str = "tasks/active/DER \"GROSSE\" CAFÉ.md";
+    assert!(format!("{ESCAPED:?}").contains("\\u{"));
+    counts_a_gone_note("tasks/active/Größe.md", "tasks/active/GRÖSSE.md");
+    counts_a_gone_note("tasks/active/Der \"große\" Café.md", ESCAPED);
+}
+
+#[cfg(unix)]
+fn counts_a_gone_note(text: &str, spelled: &str) {
     use gws_stub::*;
-    const TEXT: &str = "tasks/active/Größe.md";
-    const SPELLED: &str = "tasks/active/GRÖSSE.md";
     let entry = |path: &str| {
         let mut entry = parse(TRACKED)["ledger"]["events"]["evt-a"].clone();
         entry["relPath"] = json!(path);
@@ -15278,17 +15285,17 @@ fn gws_counts_the_event_of_a_gone_note_under_every_spelling() {
             true,
             "calendarEvent:evt-own".to_owned(),
         ),
-        (TIMED.to_owned(), false, format!("calendarInsert:{TEXT}")),
+        (TIMED.to_owned(), false, format!("calendarInsert:{text}")),
     ] {
         // (the path of the other entry, whether it holds)
-        for (other, holds) in [(SPELLED, true), (TWO, false)] {
+        for (other, holds) in [(spelled, true), (TWO, false)] {
             let stub = Stub::new();
             let mut events = json!({"evt-gone": entry(other)});
             if own {
-                events["evt-own"] = entry(TEXT);
+                events["evt-own"] = entry(text);
             }
             let ledger = json!({"schema":1,"events":events});
-            let tmp = live(&json!({"notes":{(TEXT):note},"ledger":ledger}), &stub);
+            let tmp = live(&json!({"notes":{(text):note},"ledger":ledger}), &stub);
             let plan = shipped(tmp.path(), PREVIEW);
             let why = plan["held"][&key].as_str().unwrap_or_default();
             assert_eq!(why.contains("one event at most"), holds, "{plan}");
@@ -15297,8 +15304,8 @@ fn gws_counts_the_event_of_a_gone_note_under_every_spelling() {
             // The delete names the note by the other path. A claim on the note is
             // found under it, but not where each path has a file of its own.
             let root = tmp.path();
-            put(root, TEXT, &note.replacen("---\n", "---\ntaskId: t1\n", 1));
-            let claim = json!({"taskId":"t1","taskPath":TEXT,"lifecycle":"active"});
+            put(root, text, &note.replacen("---\n", "---\ntaskId: t1\n", 1));
+            let claim = json!({"taskId":"t1","taskPath":text,"lifecycle":"active"});
             save(root, ".maru/task-execution/t1.json", &claim);
             let claimed = || {
                 let plan = shipped(root, PREVIEW);
@@ -15312,6 +15319,18 @@ fn gws_counts_the_event_of_a_gone_note_under_every_spelling() {
             }
         }
     }
+    // So is one on the queued note of a record, when the file has the other path now.
+    let stub = Stub::new();
+    let tmp = live(&json!({"notes":{(spelled):TIMED}}), &stub);
+    let root = tmp.path();
+    shipped(root, &publish_reviewed(&shipped(root, PREVIEW)));
+    let id = shipped(root, STATUS)[0]["id"].as_str().unwrap().to_owned();
+    fs::remove_file(root.join(spelled)).unwrap();
+    put(root, text, &TIMED.replacen("---\n", "---\ntaskId: t1\n", 1));
+    let claim = json!({"taskId":"t1","taskPath":text,"lifecycle":"active"});
+    save(root, ".maru/task-execution/t1.json", &claim);
+    held(root, &id, "execution claim");
+    assert!(stub.calls().is_empty());
 }
 
 // Receipts of two files settle on their own, also if one of the files is gone and

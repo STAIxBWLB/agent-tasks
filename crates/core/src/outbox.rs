@@ -4,7 +4,7 @@ use crate::{
     calendar::{Ledger, NoteEdit, all_note_paths},
     provider::Called,
     simulation::Simulation,
-    storage::{atomic, folded},
+    storage::{NoteFile, atomic, folded},
     text,
 };
 use anyhow::{Context, Result, bail, ensure};
@@ -1492,7 +1492,7 @@ pub(crate) struct Holds {
 #[derive(Clone)]
 struct Claim {
     path: String,
-    note: PathBuf,
+    note: NoteFile,
     task: Option<String>,
     list: Option<String>,
     event: Option<String>,
@@ -1539,6 +1539,34 @@ impl Claim {
     }
 }
 
+/// Every text that `{:?}` put into a reason, as it was before. A quote can also
+/// stand alone, so each one may be the first of a pair.
+fn unquoted(reason: &str) -> Vec<String> {
+    let text = |(at, _)| {
+        let mut chars = reason[at + 1..].chars();
+        let mut text = String::new();
+        loop {
+            text.push(match chars.next()? {
+                '"' => return Some(text),
+                '\\' => match chars.next()? {
+                    'n' => '\n',
+                    'r' => '\r',
+                    't' => '\t',
+                    '0' => '\0',
+                    'u' => {
+                        let (code, rest) = chars.as_str().strip_prefix('{')?.split_once('}')?;
+                        chars = rest.chars();
+                        char::from_u32(u32::from_str_radix(code, 16).ok()?)?
+                    }
+                    other => other,
+                },
+                other => other,
+            });
+        }
+    };
+    reason.match_indices('"').filter_map(text).collect()
+}
+
 impl Claims {
     /// A note that cannot be read shows no claim here. The guide covers it.
     pub fn read(ws: &Workspace) -> Self {
@@ -1561,7 +1589,7 @@ impl Claims {
             let doc = Document::parse(&raw).ok()?;
             Some(Claim {
                 refusal: ws.ensure_unclaimed(&doc).err()?.to_string(),
-                note: ws.identity(&path),
+                note: ws.note_file(&path),
                 task: text(&doc, "googleTaskId"),
                 list: text(&doc, "googleTaskListId"),
                 event: crate::calendar::backref(&doc),
@@ -1576,8 +1604,6 @@ impl Claims {
     // Texts quote every note they name, so a claimed one is found in them too.
     // With the real client a reason can name a note that is gone by another
     // spelling of this path.
-    // ponytail: a spelling that `{:?}` escapes is only found literally. Hand the
-    // paths in beside the reason if that matters.
     fn first(
         &self,
         ws: &Workspace,
@@ -1585,13 +1611,14 @@ impl Claims {
         reason: &str,
         concerns: impl Fn(&Claim) -> bool,
     ) -> Option<String> {
+        let named = unquoted(reason);
         let named = |c: &Claim| {
-            reason.contains(&format!("{:?}", c.path))
-                || sim.live() && {
-                    let (note, folds) = (ws.note_file(&c.path), folded(&c.path));
-                    (reason.split('"'))
-                        .any(|path| folded(path) == folds && ws.note_file(path).same(&note))
-                }
+            named.iter().any(|path| {
+                *path == c.path
+                    || sim.live()
+                        && folded(path) == c.note.folded
+                        && ws.note_file(path).same(&c.note)
+            })
         };
         let mut claims = self.0.iter();
         claims
@@ -1621,7 +1648,7 @@ impl Claims {
             && !(record.calendar() && sim.has_receipt(record.id()))
             && ws.confirmable(sim, record, None).is_ok();
         // One scan found the links of every claimed note, so no record scans.
-        let note = record.data["taskPath"].as_str().map(|p| ws.identity(p));
+        let note = record.data["taskPath"].as_str().map(|p| ws.note_file(p));
         let list = record.data["googleTaskListId"].as_str();
         let items = record.items(sim);
         let calendar = record.data["calendarId"].as_str();
@@ -1629,7 +1656,7 @@ impl Claims {
             if confirmable {
                 return false;
             }
-            note.as_ref() == Some(&c.note)
+            (note.as_ref()).is_some_and(|n| n.file == c.note.file || sim.live() && n.same(&c.note))
                 || record.calendar() && items.iter().any(|id| c.links(sim, id, calendar))
                 || !record.calendar()
                     && c.task.as_ref().is_some_and(|id| items.contains(id))

@@ -25,10 +25,11 @@ pub struct Workspace {
 }
 
 /// A path as one note. See `Workspace::note_file`.
+#[derive(Clone)]
 pub(crate) struct NoteFile {
-    file: PathBuf,
+    pub(crate) file: PathBuf,
     there: bool,
-    folded: String,
+    pub(crate) folded: String,
 }
 
 impl NoteFile {
