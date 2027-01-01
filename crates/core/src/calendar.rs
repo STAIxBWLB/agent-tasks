@@ -3,7 +3,7 @@ use crate::{
     Workspace,
     outbox::{Claims, Holds, NOT_YET, Record, Replay, SEND_APPROVAL, Unsettled, settlement_failed},
     simulation::Simulation,
-    storage::{atomic, folded},
+    storage::atomic,
     text,
 };
 use anyhow::{Context, Result, bail, ensure};
@@ -178,41 +178,46 @@ impl Ledger {
             entry["calendarId"] == dest,
             "the ledger has no entry for event {id:?} on calendar {dest:?}"
         );
-        self.check_only_event(ws, sim, path, dest, Some(id))?;
-        let from = entry["relPath"].as_str().unwrap();
-        require_parent(ws, from)?;
-        require_parent(ws, path)?;
         let linked = match links {
             Some(links) => links.get(id).cloned().unwrap_or_default(),
             None => (linked_notes(ws, id)?.into_iter())
                 .map(|(path, _)| path)
                 .collect(),
         };
+        let docs =
+            (linked.iter().map(|note| read_replay_note(ws, note))).collect::<Result<Vec<_>>>()?;
+        // The same ID on another calendar is another event. The note is not named,
+        // so that a desktop claim on it does not replace this reason.
+        let mut named = docs.iter().filter_map(calendar);
+        if let Some(named) = named.find(|c| !sim.matches_calendar(c, dest)) {
+            bail!(
+                "a note has the same event ID and names calendar {named:?}, so the ID may mean another event there. {LINKS_STAY}"
+            );
+        }
+        // An ignored note is not in the plan, so its path can differ from both.
+        for note in linked.iter().map(String::as_str).chain([path]) {
+            self.check_only_event(ws, sim, note, dest, Some(id))?;
+        }
+        let from = entry["relPath"].as_str().unwrap();
+        require_parent(ws, from)?;
+        require_parent(ws, path)?;
         ensure!(
             linked.len() < 2,
-            "event {id:?} is linked by {linked:?}. {LINKS_STAY}"
+            "more than one note has this event, now or after the waiting receipts: {linked:?}. {LINKS_STAY}"
         );
-        for note in &linked {
-            let doc = read_replay_note(ws, note)?;
-            if let Some(named) = calendar(&doc).filter(|c| !sim.matches_calendar(c, dest)) {
-                bail!("the note at {note:?} links it and names calendar {named:?}. {LINKS_STAY}");
-            }
+        for (note, doc) in linked.iter().zip(&docs) {
             ensure!(
-                cancelled(&doc),
-                "the note at {note:?} links it and is not cancelled"
+                cancelled(doc),
+                "the note at {note:?} has this event and is not cancelled. {LINKS_STAY}"
             );
-            ws.ensure_unclaimed(&doc)?;
         }
         // ponytail: lists the notes again for each delete. Hand the list in if a
         // plan with many deletes gets slow.
+        let places = [ws.note_file(from), ws.note_file(path)];
         for other in all_note_paths(ws)? {
-            let here = |path: &str| {
-                other == path
-                    || (folded(&other) == folded(path)
-                        && ws.note_file(&other).same(&ws.note_file(path)))
-            };
+            let file = ws.note_file(&other);
             ensure!(
-                linked.contains(&other) || !(here(from) || here(path)),
+                linked.contains(&other) || !places.iter().any(|place| place.same(&file)),
                 "the note at {other:?} does not link it, so the event may still belong to that note. {LINKS_STAY}"
             );
         }
@@ -437,8 +442,10 @@ impl Ledger {
             );
             // A receipt gives no note a second event. One whose event the ledger
             // has for the note already adds none, whatever else is there.
-            let there = (entry["relPath"].as_str())
-                .is_some_and(|path| ws.note_file(path).same(&ws.note_file(&target)));
+            let there = entry["relPath"].as_str().is_some_and(|path| {
+                ws.identity(path) == ws.identity(&target)
+                    || sim.live() && ws.note_file(path).same(&ws.note_file(&target))
+            });
             if !there {
                 self.check_only_event(ws, sim, &target, dest, Some(id))?;
             }
