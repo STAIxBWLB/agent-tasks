@@ -13503,6 +13503,8 @@ mod gws_recovery {
                     assert!(error.contains(&id), "{at}: {error}");
                     let section = "A record file that is gone after its call";
                     assert!(error.contains(section), "{at}: {error}");
+                    // The guide has the person put a copy there.
+                    assert!(error.contains(other.to_str().unwrap()), "{at}: {error}");
                     // An outbox with this one record would hide the others.
                     assert!(!other.parent().unwrap().is_dir(), "{at}");
                 }

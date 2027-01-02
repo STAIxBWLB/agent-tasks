@@ -132,10 +132,14 @@ const ATTEMPT: &str = "attempt";
 /// The file of a record is there, but does not show whose record it is.
 struct Unreadable;
 
-/// The text of a file, `None` if the file is gone. Nothing but a regular file is
+/// The text of a file, `None` if the file is gone, also because its folder is no
+/// folder any more. Nothing but a regular file is
 /// opened: a pipe that nobody writes to would hold the drain and its lock.
 fn read_regular(path: &Path) -> Result<Option<Vec<u8>>, Unreadable> {
-    let gone = |error: &std::io::Error| error.kind() == std::io::ErrorKind::NotFound;
+    let gone = |error: &std::io::Error| {
+        use std::io::ErrorKind::{NotADirectory, NotFound};
+        matches!(error.kind(), NotFound | NotADirectory)
+    };
     match fs::symlink_metadata(path) {
         Err(error) if gone(&error) => return Ok(None),
         Ok(file) if file.is_file() => {}
@@ -369,13 +373,12 @@ impl Record {
                     path.display()
                 );
             }
-            // The whole outbox can be gone, or be no folder any more.
-            let gone = matches!(read_regular(&self.path), Ok(None))
-                || !self.path.parent().is_some_and(Path::is_dir);
-            let next = if gone {
-                GONE
+            // A copy goes to the place of the record, never to the one above.
+            let next = if matches!(read_regular(&self.path), Ok(None)) {
+                format!("The file of the record was {}. {GONE}", self.path.display())
             } else {
                 "Leave the file as it is and make no other call until you know what this one did"
+                    .into()
             };
             format!(
                 "the call of record {} may have been applied, but its file could not be read or written back after the call, and the attempt cannot be saved in {}. Check permissions. {next}",
@@ -4145,6 +4148,15 @@ fn one_reading_says_what_a_call_left() {
         assert_eq!(record.write_back(&ws, left), after);
         assert_eq!(fs::read_to_string(&path).ok().as_deref(), text);
     }
+    // A folder that became a file holds no record either.
+    fs::write(dir.path().join("outbox"), "").unwrap();
+    let inside = Record {
+        path: dir.path().join("outbox/a.json"),
+        data: record.data.clone(),
+    };
+    let left = inside.left(read_object(&inside.path), &before, true);
+    assert_eq!(left, Left::Gone);
+    assert!(matches!(inside.write_back(&ws, left), Left::Lost(_)));
     fs::remove_dir_all(dir.path()).unwrap();
     assert!(matches!(record.write_back(&ws, Left::Gone), Left::Lost(_)));
     assert!(!dir.path().exists());
@@ -4173,13 +4185,17 @@ fn an_attempt_that_is_there_is_not_called_unsaved() {
     let taken = record.save_apart().unwrap_err().to_string();
     fs::write(&record.path, "{").unwrap();
     let there = record.save_apart().unwrap_err().to_string();
+    // Nothing shows whether it is there, so nothing says that it is gone.
+    mode(0o000);
+    let hidden = record.save_apart().unwrap_err().to_string();
     mode(0o700);
     assert!(synced.contains("could not be synced"), "{synced}");
-    for (error, gone) in [(&taken, true), (&there, false)] {
+    assert!(taken.contains("a.json"), "{taken}");
+    for (error, gone) in [(&taken, true), (&there, false), (&hidden, false)] {
         assert!(error.contains("cannot be saved"), "{error}");
         assert_eq!(error.contains(GONE), gone, "{error}");
     }
-    for error in [synced, taken, there] {
+    for error in [synced, taken, there, hidden] {
         assert!(error.contains("record a may have been applied"), "{error}");
     }
 }
