@@ -13468,6 +13468,45 @@ mod gws_recovery {
         }
     }
 
+    // Only the last of two equal keys would count, and it could hide a receipt or
+    // a used approval.
+    #[test]
+    fn a_receipts_file_that_names_a_key_twice_is_refused() {
+        let stub = Stub::new();
+        let (tmp, _) = callable("calendar unbound", &stub);
+        let root = tmp.path();
+        let at = "2026-01-02T03:04:05+00:00";
+        let used = format!(r#""usedApprovals":{{"x":"{at}"}}"#);
+        let receipt = r#"{"intent":"i","result":"r"}"#;
+        let file = |rest: &str| {
+            let text = format!(r#"{{"schema":"atask.gws-receipts.v1",{rest}}}"#);
+            fs::write(root.join(RECEIPTS), text).unwrap();
+        };
+        // The same key in two objects is no repetition.
+        for rest in [
+            format!(r#""receipts":{{"x":{receipt},"y":{receipt}}},{used}"#),
+            format!(r#""receipts":{{}},{used},"more":[{{"k":1}},{{"k":1}}]"#),
+        ] {
+            file(&rest);
+            shipped(root, VIEW);
+        }
+        for rest in [
+            format!(r#""receipts":{{}},{used},"usedApprovals":{{}}"#),
+            format!(r#""receipts":{{}},{used},"used\u0041pprovals":{{}}"#),
+            format!(r#""receipts":{{}},"usedApprovals":{{"x":"{at}","x":"{at}"}}"#),
+            format!(r#""receipts":{{"x":{receipt}}},{used},"receipts":{{}}"#),
+            format!(r#""receipts":{{"x":{receipt}}},{used},"receipts":null"#),
+            format!(r#""receipts":{{}},{used},"schema":"atask.gws-receipts.v2""#),
+            format!(r#""receipts":{{"x":{receipt},"x":{receipt}}},{used}"#),
+            format!(r#""receipts":{{"x":{{"intent":"i","result":"r","result":"s"}}}},{used}"#),
+            format!(r#""receipts":{{}},{used},"more":[{{"k":1,"k":1}}]"#),
+        ] {
+            file(&rest);
+            shipped_refused(root, VIEW, "names a key twice");
+        }
+        assert!(stub.calls().is_empty());
+    }
+
     // What a changed file is for is not known, so the next record waits, whatever
     // came of the call. A file that is only as it was before the call is no change.
     #[test]

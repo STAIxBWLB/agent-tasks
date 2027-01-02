@@ -16,7 +16,7 @@ use serde::{
 };
 use serde_json::{Value, json};
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     fs,
     io::Read,
     path::PathBuf,
@@ -209,6 +209,10 @@ impl Gws {
                 let v: Value = serde_json::from_slice(&raw).context(
                     "invalid gws receipt file. Restore .maru/today/gws-receipts.json from backup before replay",
                 )?;
+                ensure!(
+                    !serde_json::from_slice::<Repeated>(&raw)?.any,
+                    "the gws receipt file names a key twice, and only the last one would count. Before replay, repair .maru/today/gws-receipts.json as \"Rules for every live drain\" in docs/live-run.md says"
+                );
                 ensure!(
                     v["schema"] == SCHEMA && v["receipts"].is_object(),
                     "unknown gws receipt schema. Restore .maru/today/gws-receipts.json before replay"
@@ -722,9 +726,14 @@ fn unknown(detail: String) -> Called {
     ))
 }
 
-/// Whether an object names a field that decides an outcome twice. `Value` keeps
-/// only the last one, which could hide a server error or a second result.
-struct Repeated(bool);
+/// Whether an object names a key twice, and whether that is a field that decides
+/// an outcome. `Value` keeps only the last one, which could hide a server error,
+/// a second result or the use of an approval.
+#[derive(Default)]
+struct Repeated {
+    any: bool,
+    outcome: bool,
+}
 
 impl<'de> Deserialize<'de> for Repeated {
     fn deserialize<D: Deserializer<'de>>(from: D) -> Result<Self, D::Error> {
@@ -745,45 +754,42 @@ impl<'de> Visitor<'de> for RepeatedVisitor {
         const OUTCOME: &[&str] = &[
             "error", "code", "reason", "errors", "details", "message", "id",
         ];
-        let (mut repeated, mut seen) = (false, Vec::new());
+        let (mut repeated, mut seen) = (Repeated::default(), BTreeSet::new());
         while let Some((key, value)) = map.next_entry::<String, Repeated>()? {
-            repeated |= value.0;
-            if OUTCOME.contains(&key.as_str()) {
-                if seen.contains(&key) {
-                    repeated = true;
-                } else {
-                    seen.push(key);
-                }
-            }
+            let outcome = OUTCOME.contains(&key.as_str());
+            let again = !seen.insert(key);
+            repeated.any |= value.any || again;
+            repeated.outcome |= value.outcome || (again && outcome);
         }
-        Ok(Repeated(repeated))
+        Ok(repeated)
     }
 
     fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Repeated, A::Error> {
-        let mut repeated = false;
+        let mut repeated = Repeated::default();
         while let Some(value) = seq.next_element::<Repeated>()? {
-            repeated |= value.0;
+            repeated.any |= value.any;
+            repeated.outcome |= value.outcome;
         }
-        Ok(Repeated(repeated))
+        Ok(repeated)
     }
 
     fn visit_unit<E>(self) -> Result<Repeated, E> {
-        Ok(Repeated(false))
+        Ok(Repeated::default())
     }
     fn visit_bool<E>(self, _: bool) -> Result<Repeated, E> {
-        Ok(Repeated(false))
+        Ok(Repeated::default())
     }
     fn visit_i64<E>(self, _: i64) -> Result<Repeated, E> {
-        Ok(Repeated(false))
+        Ok(Repeated::default())
     }
     fn visit_u64<E>(self, _: u64) -> Result<Repeated, E> {
-        Ok(Repeated(false))
+        Ok(Repeated::default())
     }
     fn visit_f64<E>(self, _: f64) -> Result<Repeated, E> {
-        Ok(Repeated(false))
+        Ok(Repeated::default())
     }
     fn visit_str<E>(self, _: &str) -> Result<Repeated, E> {
-        Ok(Repeated(false))
+        Ok(Repeated::default())
     }
 }
 
@@ -809,7 +815,8 @@ fn scan(out: &[u8]) -> (Vec<Value>, bool) {
         match stream.next() {
             Some(Ok(value)) => {
                 let end = at + stream.byte_offset();
-                broken |= serde_json::from_slice(&out[at..end]).map_or(true, |Repeated(r)| r);
+                broken |=
+                    serde_json::from_slice(&out[at..end]).map_or(true, |r: Repeated| r.outcome);
                 at = end;
                 found.push(value);
             }
