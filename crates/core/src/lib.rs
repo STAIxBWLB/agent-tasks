@@ -543,8 +543,13 @@ impl Workspace {
         doc.patch("title", Some(title.trim()))?;
         doc.patch("status", Some(status.name()))?;
         let row = Task::read(&path, &doc)?;
-        atomic(&self.checked(&path)?, doc.raw().as_bytes(), true).with_context(|| {
-            format!("cannot create task note {path:?}. Check directory permissions and run atask list before retrying")
+        atomic(&self.checked(&path)?, doc.raw().as_bytes(), true).map_err(|error| {
+            let said = if error.is::<storage::Unsynced>() {
+                format!("task note {path:?} was created, but it can be lost if the computer stops now. Check that note before you create another")
+            } else {
+                format!("cannot create task note {path:?}. Check directory permissions and run atask list before retrying")
+            };
+            error.context(said)
         })?;
         Ok(row)
     }

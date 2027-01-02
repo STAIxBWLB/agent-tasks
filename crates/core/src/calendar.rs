@@ -1911,6 +1911,11 @@ fn plan_sync(
         holds.reasons.remove(record.id());
     }
     (holds.claims).over_plan(&view, sim, records, destination, &mut holds.reasons);
+    // A preview also runs without the adapter, but no command of a reason does.
+    let first = sim.check_adapter().map_or_else(
+        |why| format!("{why}. No google drain or google retry runs until that is corrected. "),
+        |()| String::new(),
+    );
     let count = |kind: &str| actions.iter().filter(|a| a.action == kind).count();
     let counts = json!({
         "scanned": scanned, "unchanged": unchanged, "pending": count("pending"),
@@ -1935,7 +1940,7 @@ fn plan_sync(
         counts,
         superseded,
         held: (holds.reasons.into_iter())
-            .map(|(key, reason)| (key, reason.to_string()))
+            .map(|(key, reason)| (key, format!("{first}{reason}")))
             .collect(),
         ledger_changed: !moves.is_empty(),
         moves,

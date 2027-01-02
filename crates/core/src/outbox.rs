@@ -659,12 +659,7 @@ impl Record {
         ledger.unbound(r) || (r["op"] == "upsert" && !ws.task_linked(r))
     }
 
-    fn missing_calendar_note(
-        &self,
-        ws: &Workspace,
-        sim: &Simulation,
-        ledger: &Ledger,
-    ) -> Option<Reason> {
+    fn missing_calendar_note(&self, ws: &Workspace, sim: &Simulation) -> Option<Reason> {
         let path = self.data["taskPath"].as_str().unwrap();
         if self.data["op"] != "calendarUpsert" || ws.fixture_note(path).is_ok_and(|p| p.is_file()) {
             return None;
@@ -678,22 +673,9 @@ impl Record {
             return None;
         }
         let status = self.data["status"].as_str().unwrap();
-        // Without the adapter no command that could be named here runs.
-        let next = if let Err(why) = sim.check_adapter() {
-            format!("{why}. Correct that first, then put the note back at that path")
-        } else {
-            let drain = if !sim.live() && self.check_replay(ws, sim, ledger, false).is_ok() {
-                "google drain"
-            } else {
-                "google drain --dry-run, which shows what the record needs before a drain"
-            };
-            format!(
-                "Put the note back at that path and run {drain}. Move the note again only when the record is synced"
-            )
-        };
         Some(naming!(
             [path],
-            "{status} calendar upsert {} has no accessible note at {path:?}. {next}",
+            "{status} calendar upsert {} has no accessible note at {path:?}. Put the note back at that path and run google drain --dry-run, which shows what a drain then does with the record. Move the note again only when the record is synced or gone",
             self.id()
         ))
     }
@@ -2099,7 +2081,7 @@ impl Holds {
                 holds.block_kind(ws, sim, record, &reason);
                 continue;
             }
-            let mut missing = record.missing_calendar_note(ws, sim, ledger);
+            let mut missing = record.missing_calendar_note(ws, sim);
             if missing.is_some() && r["status"] == "prepared" {
                 // Nothing was sent for it, so only the record itself waits.
                 if web.is_some()
@@ -3132,7 +3114,7 @@ impl Workspace {
         // An explicit retry can release an empty-ID interruption, but
         // cannot erase the evidence of a saved ID awaiting its binding.
         if record.new_insert() && record.data["status"] == "syncing" {
-            if let Some(reason) = record.missing_calendar_note(self, sim, ledger) {
+            if let Some(reason) = record.missing_calendar_note(self, sim) {
                 bail!(reason);
             }
         } else if let Some(reason) = holds.reasons.get(record.id()) {
@@ -3469,7 +3451,7 @@ impl Workspace {
         }
         if record.calendar() {
             if receipt.is_none()
-                && let Some(reason) = record.missing_calendar_note(self, sim, ledger)
+                && let Some(reason) = record.missing_calendar_note(self, sim)
             {
                 bail!(reason);
             }

@@ -1729,19 +1729,23 @@ fn no_retry_is_offered_for_an_update_on_another_calendar_than_the_default() {
     }
 }
 
-// Issue #94: a drain holds a failed record also once its note is back, so the
-// text about the note names a drain only if that takes the record.
+// Issue #94: what a drain does with the record once its note is back depends on
+// more than the note, so the text leads to the view and not to a drain.
 #[test]
-fn a_moved_note_leads_to_a_drain_only_if_that_takes_its_record() {
-    const DRAINS: &str = "run google drain. Move the note again";
-    const LOOKS: &str = "run google drain --dry-run, which shows what the record needs";
+fn a_moved_note_leads_to_the_view_of_its_record() {
+    const LOOKS: &str = "run google drain --dry-run, which shows what a drain then does";
     const FAILED: &str = "simulated failure. Run google retry with this id";
-    for (status, error, saved, drains) in [
-        ("ready", None, "", true),
-        ("retryNeeded", Some(FAILED), "", false),
-        ("retryNeeded", Some("an unrecognized value"), "", false),
+    for (status, error, saved, next) in [
+        ("ready", None, "", None),
+        ("retryNeeded", Some(FAILED), "", Some("google retry a")),
+        (
+            "retryNeeded",
+            Some("an unrecognized value"),
+            "",
+            Some("google retry a"),
+        ),
         // Nothing shows whether the event of this one is that of the note.
-        ("ready", None, "evt-a", false),
+        ("ready", None, "evt-a", Some("receipt")),
     ] {
         let tmp = fixture(&json!({"notes":{(MOVED):TIMED}}));
         let root = tmp.path();
@@ -1753,41 +1757,18 @@ fn a_moved_note_leads_to_a_drain_only_if_that_takes_its_record() {
             record["lastError"] = json!(error);
         }
         save(root, &record_path("a"), &record);
-        let why = || {
-            let view = ok(root, VIEW);
-            view["records"][0]["reason"].as_str().unwrap().to_owned()
-        };
-        assert!(
-            why().contains(if drains { DRAINS } else { LOOKS }),
-            "{}",
-            why()
-        );
-        held(root, "a", if drains { DRAINS } else { LOOKS });
+        held(root, "a", LOOKS);
         let plan = ok(root, PREVIEW)["held"]["a"].to_string();
-        assert!(plan.contains(if drains { DRAINS } else { LOOKS }), "{plan}");
+        assert!(plan.contains(LOOKS), "{plan}");
         if error == Some(FAILED) {
             let shown = ok(root, STATUS)[0]["lastError"].to_string();
             assert!(shown.contains(LOOKS), "{shown}");
         }
-        // Without the adapter neither command runs, so the plan names none.
-        put(root, "workspace.config.yaml", CONFIG);
-        let plan = ok(root, PREVIEW)["held"]["a"].to_string();
-        assert!(plan.contains("offline writes require"), "{plan}");
-        assert!(!plan.contains("google drain"), "{plan}");
-        config(root, CONFIG);
 
         fs::create_dir_all(root.join(ONE).parent().unwrap()).unwrap();
         fs::rename(root.join(MOVED), root.join(ONE)).unwrap();
-        if !drains {
-            held(
-                root,
-                "a",
-                if saved.is_empty() {
-                    "google retry a"
-                } else {
-                    "receipt"
-                },
-            );
+        if let Some(next) = next {
+            held(root, "a", next);
         }
         if !saved.is_empty() {
             continue;
@@ -1800,6 +1781,35 @@ fn a_moved_note_leads_to_a_drain_only_if_that_takes_its_record() {
         assert_eq!(viewed_drain(root, &[])["synced"], json!(["a"]));
         fs::rename(root.join(ONE), root.join(MOVED)).unwrap();
         assert_eq!(viewed_drain(root, &[])["held"], json!({}));
+    }
+}
+
+// Issue #94: `calendar sync --dry-run` also runs without the adapter, and no
+// command that a hold can name does.
+#[test]
+fn a_plan_without_the_adapter_names_the_setting_before_any_command() {
+    for at in [ONE, MOVED] {
+        let tmp = fixture(&json!({"notes":{(at):TIMED}}));
+        let root = tmp.path();
+        let mut record = insert_record(true, "a", ONE);
+        record["status"] = json!("retryNeeded");
+        record["attempts"] = json!(1);
+        save(root, &record_path("a"), &record);
+        let why = || {
+            let plan = ok(root, PREVIEW);
+            plan["held"]["a"].as_str().unwrap().to_owned()
+        };
+        let with = why();
+        assert!(with.contains("google "), "{with}");
+        assert!(!with.contains("fake-gws"), "{with}");
+        put(root, "workspace.config.yaml", CONFIG);
+        for command in [VIEW, &["google", "retry", "a"]] {
+            refused(root, command, "gws_binary: fake-gws");
+        }
+        let without = why();
+        let setting = without.find("gws_binary: fake-gws").unwrap();
+        assert!(setting < without.find("google ").unwrap(), "{without}");
+        assert!(without.ends_with(&with), "{without}");
     }
 }
 

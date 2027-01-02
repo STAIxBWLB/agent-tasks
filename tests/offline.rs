@@ -780,6 +780,28 @@ fn saved_transition_does_not_call_a_saved_snapshot_unchanged() {
     assert_eq!(today["yesterday"][0]["status"], "done");
 }
 
+// Only the sync of its folder fails, so the note is there.
+#[cfg(unix)]
+#[test]
+fn a_created_note_is_not_called_missing() {
+    use std::os::unix::fs::PermissionsExt;
+    let tmp = warning_fixture();
+    let bucket = tmp.path().join("tasks/active");
+    let mode = |mode| fs::set_permissions(&bucket, fs::Permissions::from_mode(mode)).unwrap();
+    let before = fs::read_dir(&bucket).unwrap().count();
+    mode(0o300);
+    if fs::read_dir(&bucket).is_ok() {
+        return; // root opens every folder
+    }
+    let output = cli(tmp.path(), &["create", "New"]).output().unwrap();
+    mode(0o700);
+    assert!(!output.status.success());
+    let error = String::from_utf8(output.stderr).unwrap();
+    assert!(error.contains("was created"), "{error}");
+    assert!(!error.contains("cannot create"), "{error}");
+    assert_eq!(fs::read_dir(&bucket).unwrap().count(), before + 1);
+}
+
 #[test]
 fn saved_transition_warns_when_today_snapshot_is_stale() {
     let tmp = warning_fixture();
