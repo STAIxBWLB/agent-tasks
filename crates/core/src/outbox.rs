@@ -1399,19 +1399,16 @@ impl Record {
                 "record {id} cannot be retried in state {status}. Check google status and reconcile its last error"
             );
         } else if status != "ready" && !self.due() {
-            self.check_offer(ws, sim, ledger)?;
+            if self.calendar() {
+                ledger.authorize(ws, sim, r, None)?;
+            }
             // With its note put back or linked again, the outbox is another one.
             let in_place = match r["op"].as_str() {
-                Some("upsert" | "calendarUpsert") => {
-                    let path = r["taskPath"].as_str().unwrap();
-                    ws.fixture_note(path).is_ok_and(|p| p.is_file())
-                        && (self.calendar()
-                            || self.new_insert()
-                            || ws.task_note(path).is_ok_and(|doc| links_task(&doc, r)))
-                }
+                Some("upsert" | "calendarUpsert") => self.note_in_place(ws)?,
                 _ => true,
             };
             let next = if in_place {
+                self.check_offer(ws, sim)?;
                 format!("run {} and google drain", self.retry_command())
             } else {
                 VIEW_NEXT.to_owned()
@@ -1424,12 +1421,43 @@ impl Record {
         Ok(None)
     }
 
-    /// What `google retry` refuses for the calendar or the ledger, so that no
-    /// retry is offered for it. Only for the fixture.
-    fn check_offer(&self, ws: &Workspace, sim: &Simulation, ledger: &Ledger) -> Result<()> {
-        if self.calendar() {
-            ledger.authorize(ws, sim, &self.data, None)?;
+    /// Whether the note of an upsert is at its path, with the task if the record
+    /// has one. A note that cannot be read is an error, not a missing one.
+    fn note_in_place(&self, ws: &Workspace) -> Result<bool> {
+        let path = self.data["taskPath"].as_str().unwrap();
+        let found = || {
+            Ok(ws.fixture_note(path)?.is_file()
+                && (self.calendar() || {
+                    let doc = ws.task_note(path)?;
+                    self.new_insert() || links_task(&doc, &self.data)
+                }))
+        };
+        found().map_err(|error: anyhow::Error| {
+            anyhow::Error::new(naming!(
+                [path],
+                "the note of record {} at {path:?} cannot be checked. Repair the cause and {VIEW_NEXT}. Cause: {error:#}",
+                self.id()
+            ))
+        })
+    }
+
+    /// A preview has settled and sent the other records on its copies, while
+    /// `google retry` reads what is on disk. So no retry is offered that the
+    /// command would refuse until a drain has run. Only for the fixture.
+    fn check_offer(&self, ws: &Workspace, sim: &Simulation) -> Result<()> {
+        if !ws.preview {
+            return Ok(());
         }
+        // ponytail: reads the outbox again for each failed record. Keep the
+        // holds of the disk in the preview if a fixture has many of them.
+        let disk = ws.replay(false);
+        let (ledger, records) = (Ledger::load(&disk)?, disk.records()?);
+        let holds = Holds::inspect(&disk, sim, &ledger, &records, &BTreeMap::new());
+        ensure!(
+            disk.check_release(sim, &ledger, &holds, self).is_ok(),
+            "record {} waits for what a drain writes for another record, so google retry would refuse it now. If what google drain --dry-run shows for the other records is what you want, a delete of an event included, run the same google drain without --dry-run. Then run google drain --dry-run without names, which shows the next step",
+            self.id()
+        );
         Ok(())
     }
 }
@@ -2144,11 +2172,12 @@ impl Holds {
                     && !record.awaits_confirmation(sim)
                     && !sim.has_receipt(id)
                 {
-                    naming!(
+                    let unread = record.note_in_place(ws).err();
+                    unread.map(|error| Reason::of(&error)).unwrap_or_else(|| naming!(
                         [path],
                         "saved task ID {} has no live link or receipt. Restore the matching receipt and {VIEW_NEXT}. Without one, find the original note and put it back at {path:?} if it moved. If it has no googleTaskId, names no list or the record's (@default when that has none) and no other note carries this ID, put the ID back on it, with the record's googleTaskListId if it has one, and {VIEW_NEXT}. If it has a different ID or list, or another note carries this one or is at that path, stop: keep the record held and reconcile both",
                         r["googleTaskId"]
-                    )
+                    ))
                 } else {
                     match record.check_replay(ws, sim, ledger, false) {
                         Err(error) => Reason::of(&error).map(|_| error.to_string()),

@@ -235,6 +235,8 @@ fn no_live_sends(root: &Path, report: &Value) {
         no_live_send(root, text);
     }
 }
+const DRAIN_FIRST: &str =
+    "run the same google drain without --dry-run. Then run google drain --dry-run without names";
 const NEXT: &str = "run google drain --dry-run, which shows the next step";
 #[cfg(unix)]
 const NO_RETRY: &str = "google retry releases no record with provider: gws";
@@ -3812,7 +3814,26 @@ fn a_failed_record_without_its_note_or_link_leads_to_the_view() {
             assert!(why().contains(NEXT), "{}", why());
             assert!(!why().contains("google retry"), "{}", why());
             fs::remove_file(root.join(MOVED)).unwrap();
+            // The link is right, but the note cannot be read.
+            let merged = whole.replacen("---\n", "---\n<<: {tags: [x]}\n", 1);
+            put(root, ONE, &merged);
+            // The same for an interrupted one.
+            for status in ["syncing", "retryNeeded"] {
+                a["status"] = json!(status);
+                save(root, &record_path("a"), &a);
+                assert!(why().contains("Expand the YAML merge"), "{}", why());
+                assert!(why().contains(NEXT), "{}", why());
+            }
+            #[cfg(unix)]
+            {
+                fs::remove_file(root.join(ONE)).unwrap();
+                std::os::unix::fs::symlink(root.join(TWO), root.join(ONE)).unwrap();
+                assert!(why().contains("unsafe workspace path"), "{}", why());
+                fs::remove_file(root.join(ONE)).unwrap();
+            }
         }
+        put(root, ONE, "---\n<<: {tags: [x]}\n---\n");
+        assert!(why().contains("Expand the YAML merge"), "{}", why());
         put(root, ONE, whole);
         save(root, &record_path("b"), &insert_record(false, "b", TWO));
         let retry = "run google retry a and google drain";
@@ -4106,7 +4127,11 @@ fn malformed_links_cannot_release_an_interrupted_task_insert() {
     );
     let before = snapshot(root);
     held(root, "new", "pending");
-    refused(root, &["google", "retry", "pending"], "no live link");
+    refused(
+        root,
+        &["google", "retry", "pending"],
+        "invalid googleTaskListId",
+    );
     assert_eq!(snapshot(root), before);
 }
 
@@ -15078,7 +15103,10 @@ fn a_synced_event_is_held_while_its_note_is_all_day() {
         if ignored {
             put(root, ".maruignore", ONE);
         }
-        assert!(ok(root, PREVIEW)["held"][&event].is_string());
+        let plan = ok(root, PREVIEW);
+        let reason = plan["held"][&event].as_str().unwrap();
+        let delete = "If that shows no delete of a cancelled event";
+        assert!(reason.contains(delete), "{plan}");
         held(root, &queued, ONE);
         assert_eq!(get(root, STATE), state);
         // The printed way to delete the event works.
@@ -15087,7 +15115,9 @@ fn a_synced_event_is_held_while_its_note_is_all_day() {
             ONE,
             &all_day.replacen("---\n", "---\nstatus: cancelled\n", 1),
         );
-        assert_eq!(ok(root, DRAIN)["synced"], json!([queued]));
+        // The delete that waits is in the view of the drain, not in this one.
+        assert_eq!(ok(root, PREVIEW)["counts"]["deletes"], 0);
+        assert_eq!(viewed_drain(root, &[])["synced"], json!([queued]));
         assert_eq!(get(root, LEDGER)["events"], json!({}));
     }
 }
@@ -15503,6 +15533,102 @@ fn preview_reads_the_links_a_receipt_will_write() {
     assert_eq!(report["synced"], json!(["aa"]), "{report}");
     assert_eq!(report["held"]["cc"], why);
     assert_eq!(call_count(root), calls);
+}
+
+// Issue #99: the view settles the receipt of "aa" on copies, and the retry of "bb"
+// reads the disk.
+#[test]
+fn a_retry_that_needs_a_waiting_receipt_is_offered_after_the_drain() {
+    for calendar in [true, false] {
+        let note = if calendar {
+            TIMED
+        } else {
+            "---\ntitle: T\n---\n"
+        };
+        let tmp = fixture(&json!({"notes":{(ONE):note}}));
+        let root = tmp.path();
+        let insert = insert_record(calendar, "aa", ONE);
+        save(root, &record_path("aa"), &insert);
+        ok(root, DRAIN);
+        let item = get(root, STATE)["receipts"]["aa"]["result"].clone();
+        // Lose what the receipt wrote. An update of the item has failed.
+        put(root, ONE, note);
+        if calendar {
+            fs::remove_file(root.join(LEDGER)).unwrap();
+        }
+        save(root, &record_path("aa"), &insert);
+        let mut update = insert_record(calendar, "bb", ONE);
+        update["googleTaskId"] = item;
+        update["attempts"] = json!(1);
+        update["status"] = json!(if calendar { "retryNeeded" } else { "syncing" });
+        if calendar {
+            update["lastError"] = json!("simulated failure. Run google retry with this id");
+        }
+        save(root, &record_path("bb"), &update);
+
+        let retry = &["google", "retry", "bb"];
+        let why = if calendar {
+            "no matching receipt"
+        } else {
+            "no live link"
+        };
+        refused(root, retry, why);
+        let view = ok(root, VIEW);
+        let reason = view["records"][1]["reason"].as_str().unwrap();
+        assert!(reason.contains(DRAIN_FIRST), "{reason}");
+        assert!(!reason.contains("run google retry"), "{reason}");
+        if calendar {
+            let plan = ok(root, PREVIEW);
+            let reason = plan["held"]["bb"].as_str().unwrap();
+            assert!(reason.contains(DRAIN_FIRST), "{plan}");
+            assert!(!reason.contains("run google retry"), "{plan}");
+        }
+        // The drain settles the receipt, and then the retry is what is left.
+        let calls = call_count(root);
+        let report = run(root, DRAIN);
+        assert_eq!(report["synced"], json!(["aa"]), "{report}");
+        assert_eq!(call_count(root), calls);
+        let reason = report["held"]["bb"].as_str().unwrap();
+        assert!(reason.contains("run google retry bb"), "{report}");
+        let view = ok(root, VIEW)["records"].to_string();
+        assert!(view.contains("run google retry bb"), "{view}");
+        assert!(!view.contains(DRAIN_FIRST), "{view}");
+        ok(root, retry);
+        assert_eq!(ok(root, DRAIN)["synced"], json!(["bb"]));
+    }
+}
+
+// Here the drain has to send the delete before the path is free for the insert.
+#[test]
+fn a_retry_that_needs_a_waiting_delete_is_offered_after_the_drain() {
+    let tmp = fixture(&json!({"notes":{(ONE):TIMED}}));
+    let root = tmp.path();
+    save(root, &record_path("old"), &insert_record(true, "old", ONE));
+    ok(root, DRAIN);
+    let mut delete = insert_record(true, "aa", ONE);
+    delete["op"] = json!("calendarDelete");
+    delete["googleTaskId"] = get(root, STATE)["receipts"]["old"]["result"].clone();
+    save(root, &record_path("aa"), &delete);
+    put(root, ONE, TIMED);
+    let mut insert = insert_record(true, "bb", ONE);
+    insert["attempts"] = json!(1);
+    insert["status"] = json!("retryNeeded");
+    insert["lastError"] = json!("simulated failure. Run google retry with this id");
+    save(root, &record_path("bb"), &insert);
+
+    let retry = &["google", "retry", "bb"];
+    assert!(!cli(root, retry).output().unwrap().status.success());
+    let view = ok(root, VIEW);
+    let reason = view["records"][1]["reason"].as_str().unwrap();
+    assert!(reason.contains(DRAIN_FIRST), "{view}");
+    let calls = call_count(root);
+    let report = run(root, DRAIN);
+    assert_eq!(report["synced"], json!(["aa"]), "{report}");
+    assert_eq!(call_count(root), calls + 1);
+    let reason = report["held"]["bb"].as_str().unwrap();
+    assert!(reason.contains("run google retry bb"), "{report}");
+    ok(root, retry);
+    assert_eq!(ok(root, DRAIN)["synced"], json!(["bb"]));
 }
 
 const WEB: &str = "8a3c5f0e-7a51-4c0b-9b1e-2f6d0c4b9a17";
