@@ -210,7 +210,7 @@ impl Gws {
                     "invalid gws receipt file. Restore .maru/today/gws-receipts.json from backup before replay",
                 )?;
                 ensure!(
-                    !serde_json::from_slice::<Repeated>(&raw)?.any,
+                    !names_a_key_twice(&raw)?,
                     "the gws receipt file names a key twice, and only the last one would count. Before replay, repair .maru/today/gws-receipts.json as \"Rules for every live drain\" in docs/live-run.md says"
                 );
                 ensure!(
@@ -724,6 +724,11 @@ fn unknown(detail: String) -> Called {
     blocked(format!(
         "{UNKNOWN} {detail}. Check the provider for this record before replay"
     ))
+}
+
+/// Whether an object in this JSON names a key twice, at any depth.
+pub(crate) fn names_a_key_twice(raw: &[u8]) -> serde_json::Result<bool> {
+    Ok(serde_json::from_slice::<Repeated>(raw)?.any)
 }
 
 /// Whether an object names a key twice, and whether that is a field that decides
