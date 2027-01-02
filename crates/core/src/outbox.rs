@@ -1236,17 +1236,24 @@ impl Record {
 
     // Clearing the ID leaves an ordinary retryNeeded insert, so name the
     // retry step when drain alone would hold it again.
-    /// The steps end in a retry, which needs the note at its path.
-    fn link_retry_reason(&self, ws: &Workspace, sim: &Simulation) -> Reason {
-        self.missing_calendar_note(ws, sim).unwrap_or_else(|| {
-            let note = self.data["taskPath"].as_str().unwrap();
-            naming!(
-                [note],
-                "saved event ID on {} at {note:?} has no ledger entry or verified receipt. {}",
-                self.id(),
-                self.link_retry_guidance()
-            )
-        })
+    /// The steps end in a retry of the record without its saved ID, so what
+    /// refuses that one comes first.
+    fn link_retry_reason(&self, ws: &Workspace, sim: &Simulation, ledger: &Ledger) -> Reason {
+        if let Some(reason) = self.missing_calendar_note(ws, sim) {
+            return reason;
+        }
+        let mut insert = self.data.clone();
+        insert["googleTaskId"] = json!("");
+        if let Err(error) = ledger.authorize(ws, sim, &insert, None) {
+            return Reason::of(&error);
+        }
+        let note = self.data["taskPath"].as_str().unwrap();
+        naming!(
+            [note],
+            "saved event ID on {} at {note:?} has no ledger entry or verified receipt. {}",
+            self.id(),
+            self.link_retry_guidance()
+        )
     }
 
     fn link_retry_guidance(&self) -> String {
@@ -1350,8 +1357,11 @@ impl Record {
             Ledger::called(sim, r)?;
         }
         if self.link_retry(sim, ledger) {
-            Ledger::called(sim, r)?;
-            bail!(self.link_retry_reason(ws, sim));
+            ensure!(
+                ledger.confirmed_owner(ws, sim, r).is_err(),
+                "a note links the saved event of record {id}, so a drain can update that event and google retry does not apply. Run google drain --dry-run, which shows what a drain does with the record"
+            );
+            bail!(self.link_retry_reason(ws, sim, ledger));
         }
         // A calendar approval follows a comparison with the event as it is now,
         // which holds whether or not an earlier call was applied. The one of a
@@ -3345,7 +3355,7 @@ impl Workspace {
             Ledger::called(sim, data)?;
             let owner = ledger
                 .confirmed_owner(self, sim, data)
-                .map_err(|error| record.link_retry_reason(self, sim).around(error))?;
+                .map_err(|error| record.link_retry_reason(self, sim, ledger).around(error))?;
             ensure!(
                 data["nextRetryAt"].is_null()
                     || data["nextRetryAt"]
@@ -4192,8 +4202,8 @@ fn an_attempt_that_is_there_is_not_called_unsaved() {
         return; // root opens every folder
     }
     let synced = record.save_apart().unwrap_err().to_string();
-    // Now there is a file in the place, with other content.
-    fs::write(folder.join("a.attempt"), "{}").unwrap();
+    // Now there is a file in the place. Its content is the same, but this write
+    // did not save it.
     let taken = record.save_apart().unwrap_err().to_string();
     fs::write(&record.path, "{").unwrap();
     let there = record.save_apart().unwrap_err().to_string();

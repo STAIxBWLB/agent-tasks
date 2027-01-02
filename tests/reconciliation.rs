@@ -2841,6 +2841,50 @@ fn moved_persisted_insert_prevents_publication_and_drain_until_restored() {
 }
 
 #[test]
+fn a_retry_leaves_the_update_of_a_linked_event_to_the_drain() {
+    let tmp = pair();
+    let root = tmp.path();
+    let id = persisted_insert(root, "retryNeeded")["id"].to_string();
+    let id = id.trim_matches('"');
+    move_one(root);
+    put(root, MOVED, &linked(TIMED, "desktop-event"));
+    let retry = &["google", "retry", id];
+    refused(
+        root,
+        retry,
+        "google retry does not apply. Run google drain --dry-run",
+    );
+    let report = viewed_drain(root, &[]);
+    assert!(
+        report["synced"].as_array().unwrap().contains(&json!(id)),
+        "{report}"
+    );
+}
+
+// Issue #94: without its saved ID the record is an insert, and the ledger has
+// another event for its note.
+#[test]
+fn no_repair_of_a_saved_event_is_offered_for_a_note_with_another_one() {
+    let tmp = fixture(&json!({"notes":{(ONE):TIMED}}));
+    let root = tmp.path();
+    let mut record = insert_record(true, "a", ONE);
+    record["googleTaskId"] = json!("unowned");
+    record["status"] = json!("retryNeeded");
+    record["attempts"] = json!(1);
+    save(root, &record_path("a"), &record);
+    let entry = json!({"calendarId":DEFAULT,"relPath":ONE,"payload":{},
+        "syncedAt":"2026-07-20T00:00:00Z"});
+    save(root, LEDGER, &json!({"schema":1,"events":{"other":entry}}));
+    let why = "already has event \"other\"";
+    let report = held(root, "a", why);
+    let reason = report["held"]["a"].as_str().unwrap();
+    assert!(!reason.contains("google retry"), "{reason}");
+    record["googleTaskId"] = json!("");
+    save(root, &record_path("a"), &record);
+    refused(root, &["google", "retry", "a"], why);
+}
+
+#[test]
 fn delete_rechecks_backrefs_even_when_the_original_note_is_gone() {
     let mut entry = parse(TRACKED)["ledger"]["events"]["evt-a"].clone();
     entry["relPath"] = json!(ONE);
