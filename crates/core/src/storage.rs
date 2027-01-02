@@ -222,10 +222,18 @@ impl Workspace {
 }
 
 pub(crate) fn atomic(path: &Path, bytes: &[u8], new: bool) -> Result<()> {
-    let parent = path
-        .parent()
-        .context("invalid file path. Choose a file inside a workspace directory")?;
-    fs::create_dir_all(parent)?;
+    fs::create_dir_all(parent(path)?)?;
+    atomic_within(path, bytes, new)
+}
+
+fn parent(path: &Path) -> Result<&Path> {
+    path.parent()
+        .context("invalid file path. Choose a file inside a workspace directory")
+}
+
+/// As `atomic`, but only in a directory that is there.
+pub(crate) fn atomic_within(path: &Path, bytes: &[u8], new: bool) -> Result<()> {
+    let parent = parent(path)?;
     let mut temp = NamedTempFile::new_in(parent)?;
     if !new {
         let meta = fs::symlink_metadata(path)?;

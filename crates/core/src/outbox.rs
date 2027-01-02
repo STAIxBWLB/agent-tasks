@@ -5,7 +5,7 @@ use crate::{
     provider::Called,
     reason::{Reason, naming},
     simulation::Simulation,
-    storage::{NoteFile, atomic, folded},
+    storage::{NoteFile, atomic, atomic_within, folded},
     text,
 };
 use anyhow::{Context, Result, bail, ensure};
@@ -232,22 +232,78 @@ impl Record {
         })
     }
 
+    /// The record that the text of the file at `path` holds.
+    fn parse(path: PathBuf, text: &[u8]) -> Result<Record> {
+        let data: Value = serde_json::from_slice(text)
+            .with_context(|| format!("repair malformed outbox record {}", path.display()))?;
+        let id = data["id"]
+            .as_str()
+            .context("missing outbox id. Restore the record")?;
+        ensure!(
+            !id.is_empty()
+                && id
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b"-_".contains(&b))
+                && path.file_stem().unwrap() == id,
+            "outbox id mismatch. Restore matching record and filename"
+        );
+        ensure!(
+            matches!(
+                data["op"].as_str(),
+                Some(
+                    "complete"
+                        | "reopen"
+                        | "upsert"
+                        | "delete"
+                        | "calendarUpsert"
+                        | "calendarDelete"
+                )
+            ) && matches!(
+                data["status"].as_str(),
+                Some("prepared" | "ready" | "syncing" | "synced" | "authBlocked" | "retryNeeded")
+            ) && data["taskPath"].is_string()
+                && data["googleTaskId"].is_string(),
+            "unsupported outbox record {id}. Check its operation, status, taskPath and googleTaskId"
+        );
+        check_destination(&data, &path)?;
+        Ok(Record { path, data })
+    }
+
+    /// Whether this is what `save_apart` leaves, going by its content.
+    fn saved_attempt(&self) -> bool {
+        self.effect_unrecorded()
+            && self.data["status"] != "prepared"
+            && self.data[SEND_APPROVAL].is_null()
+    }
+
     fn save(&self, ws: &Workspace) -> Result<()> {
         self.check_writable()?;
         if ws.preview {
             return Ok(());
         }
-        atomic(&self.path, &serde_json::to_vec_pretty(&self.data)?, false)
+        atomic_within(&self.path, &serde_json::to_vec_pretty(&self.data)?, false)
             .context("cannot save outbox status. Check permissions and inspect google status before retrying")
     }
 
     /// Save after a call, which is evidence also if the file is gone by then.
     fn save_result(&self, ws: &Workspace) -> Result<()> {
-        if ws.preview || self.path.try_exists()? {
-            return self.save(ws);
+        if !ws.preview && matches!(self.reread(), Ok(None)) {
+            return self.restore();
         }
-        atomic(&self.path, &serde_json::to_vec_pretty(&self.data)?, true)
-            .context("the file of this record was removed while its call ran and cannot be written back. Check permissions and inspect google status before retrying")
+        self.save(ws)
+    }
+
+    /// Write back the file of this record, which was gone after its call. One
+    /// that another program put there since then is not written over, and an
+    /// outbox that is gone itself is not made again for this one record.
+    fn restore(&self) -> Result<()> {
+        atomic_within(&self.path, &serde_json::to_vec_pretty(&self.data)?, true).with_context(|| {
+            format!(
+                "the call of record {} may have been applied, but its file was removed while the call ran and cannot be written back to {}. Check that the outbox is there and its permissions, and make no other call until you know what this one did",
+                self.id(),
+                self.path.display()
+            )
+        })
     }
 
     /// Save beside the file of this record, which another program left so that
@@ -255,7 +311,7 @@ impl Record {
     /// outbox until a person has settled that.
     fn save_apart(&self) -> Result<()> {
         let path = self.path.with_extension(ATTEMPT);
-        atomic(&path, &serde_json::to_vec_pretty(&self.data)?, true).with_context(|| {
+        atomic_within(&path, &serde_json::to_vec_pretty(&self.data)?, true).with_context(|| {
             format!(
                 "the call of record {} may have been applied, but its file cannot be read after the call, and the attempt cannot be saved in {}. Check permissions, leave the file as it is and make no other call until you know what this one did",
                 self.id(),
@@ -272,17 +328,20 @@ impl Record {
         if self.unchanged() {
             return true;
         }
-        let ours = match self.reread() {
+        let kept = match self.reread() {
             Ok(Some(now)) => {
                 let same = || {
                     crate::simulation::intent(&now.data) == crate::simulation::intent(&self.data)
                 };
-                now.text() == before || made && same() && !now.web_action()
+                if now.text() != before && !(made && same() && !now.web_action()) {
+                    return false;
+                }
+                self.save(ws)
             }
-            Ok(None) => true,
-            Err(Unreadable) => false,
+            Ok(None) => self.restore(),
+            Err(Unreadable) => return false,
         };
-        ours && self.save_result(ws).is_ok()
+        kept.is_ok()
     }
 
     /// The call used the approval up, also if this newer file still has it. No
@@ -2070,15 +2129,18 @@ impl Workspace {
             .collect::<std::io::Result<Vec<_>>>()
             .context("cannot read outbox directory entry. Check fixture permissions")?;
         // Before any record is read: its own may still be unreadable.
-        for path in entries.iter().map(|entry| entry.path()) {
+        for entry in &entries {
+            let path = entry.path();
             if path.extension().is_none_or(|e| e != ATTEMPT) {
                 continue;
             }
             let id = path.file_stem().unwrap_or_default().to_string_lossy();
             // Another program can have put a file there, and then none was saved.
-            let saved = read_object(&path).ok().flatten().is_some_and(|saved| {
-                saved["id"].as_str() == Some(&*id) && saved["lastError"].is_string()
-            });
+            let saved = entry.file_type()?.is_file()
+                && fs::read(&path).is_ok_and(|text| {
+                    Record::parse(path.with_extension("json"), &text)
+                        .is_ok_and(|saved| saved.saved_attempt())
+                });
             let found = if saved {
                 format!(
                     "the call of record {id} may have been applied, but its file could not be read after the call. atask left that file as it was and saved the attempt in {}",
@@ -2103,46 +2165,13 @@ impl Workspace {
                 entry.file_type()?.is_file(),
                 "invalid outbox entry. Use only regular JSON files"
             );
-            let data: Value = serde_json::from_slice(&fs::read(&path).with_context(|| {
+            let text = fs::read(&path).with_context(|| {
                 format!(
                     "cannot read outbox entry. Check permissions on {}",
                     path.display()
                 )
-            })?)
-            .with_context(|| format!("repair malformed outbox record {}", path.display()))?;
-            let id = data["id"]
-                .as_str()
-                .context("missing outbox id. Restore the record")?;
-            ensure!(
-                !id.is_empty()
-                    && id
-                        .bytes()
-                        .all(|b| b.is_ascii_alphanumeric() || b"-_".contains(&b))
-                    && path.file_stem().unwrap() == id,
-                "outbox id mismatch. Restore matching record and filename"
-            );
-            ensure!(
-                matches!(
-                    data["op"].as_str(),
-                    Some(
-                        "complete"
-                            | "reopen"
-                            | "upsert"
-                            | "delete"
-                            | "calendarUpsert"
-                            | "calendarDelete"
-                    )
-                ) && matches!(
-                    data["status"].as_str(),
-                    Some(
-                        "prepared" | "ready" | "syncing" | "synced" | "authBlocked" | "retryNeeded"
-                    )
-                ) && data["taskPath"].is_string()
-                    && data["googleTaskId"].is_string(),
-                "unsupported outbox record {id}. Check its operation, status, taskPath and googleTaskId"
-            );
-            check_destination(&data, &path)?;
-            records.push(Record { path, data });
+            })?;
+            records.push(Record::parse(path, &text)?);
         }
         records.sort_by(|a, b| a.id().cmp(b.id()));
         Ok(records)
@@ -3695,9 +3724,20 @@ impl Workspace {
                         // one, the change could be sent twice. atask never sends
                         // or writes a record of the desktop.
                         let error = record.data["lastError"].as_str().unwrap_or_default();
-                        let now = if replaced { record.reread() } else { Ok(None) };
+                        let mut now = if replaced { record.reread() } else { Ok(None) };
+                        let refused = crate::provider::refused(error);
+                        if replaced && !refused && matches!(now, Ok(None)) {
+                            let Err(error) = record.restore() else {
+                                continue;
+                            };
+                            // Another program can have put a file there since.
+                            now = record.reread();
+                            if matches!(now, Ok(None)) {
+                                return Err(error);
+                            }
+                        }
                         let web = matches!(&now, Ok(Some(now)) if now.web_action());
-                        if replaced && (crate::provider::refused(error) || web) {
+                        if replaced && (refused || web) {
                             let reason = format!(
                                 "{error}. The file of record {id} changed while the call ran, so its new state was kept"
                             );

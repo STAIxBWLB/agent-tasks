@@ -13413,17 +13413,37 @@ mod gws_recovery {
                     other.with_extension("attempt").to_str().unwrap(),
                 );
 
-                // Nor can it be saved if the whole outbox cannot be reached.
-                let (_outer, lost) = copy(root);
-                let other = lost.join(record_path(&id));
-                write("path", other.to_str().unwrap());
-                let taken = format!("d=${{1%/*}}; mv \"$d\" \"$d.away\"; : > \"$d\"{UNKNOWN}");
-                write("during", &taken);
-                let out = cli(&lost, &drain).output().unwrap();
+                // Nor is one that is no record of an unknown outcome.
+                let mut odd = json!({"id": id, "lastError": "provider_outcome_unknown: x"});
+                let place = other.with_extension("attempt");
+                for _ in 0..2 {
+                    fs::write(&place, odd.to_string()).unwrap();
+                    shipped_refused(&full, STATUS, "does not hold the attempt of a call");
+                    odd = old.clone();
+                }
+                // One that nothing writes to is not waited for.
+                fs::remove_file(&place).unwrap();
+                let pipe = Command::new("mkfifo").arg(&place).status();
+                assert!(pipe.unwrap().success());
+                let out = shipped_cli(&full, STATUS).output().unwrap();
                 let error = String::from_utf8_lossy(&out.stderr);
-                assert!(!out.status.success(), "{at}: {error}");
-                assert!(error.contains("may have been applied"), "{at}: {error}");
-                assert!(error.contains(&id), "{at}: {error}");
+                assert!(error.contains("does not hold the attempt"), "{at}: {error}");
+
+                // Nor can it be saved if the whole outbox cannot be reached.
+                for instead in ["; : > \"$d\"", ""] {
+                    let (_outer, lost) = copy(root);
+                    let other = lost.join(record_path(&id));
+                    write("path", other.to_str().unwrap());
+                    let taken = format!("d=${{1%/*}}; mv \"$d\" \"$d.away\"{instead}{UNKNOWN}");
+                    write("during", &taken);
+                    let out = cli(&lost, &drain).output().unwrap();
+                    let error = String::from_utf8_lossy(&out.stderr);
+                    assert!(!out.status.success(), "{at}: {error}");
+                    assert!(error.contains("may have been applied"), "{at}: {error}");
+                    assert!(error.contains(&id), "{at}: {error}");
+                    // An outbox with this one record would hide the others.
+                    assert!(!other.parent().unwrap().is_dir(), "{at}");
+                }
                 write("path", file.to_str().unwrap());
                 write("during", &format!("cp \"$2\" \"$1\"{UNKNOWN}"));
 
@@ -13496,7 +13516,9 @@ mod gws_recovery {
                 let apart = app.join(record_path(&id)).with_extension("attempt");
                 fs::rename(apart, ended.join(format!("{id}.attempt"))).unwrap();
                 stays(&app, &id, "web action");
+                assert_eq!(get(&app, &record_path(&id)), web, "{at}");
                 // It was the record of this call, which can still be ended.
+                save(root, &record_path(&id), &fresh);
                 let ended = root.join(".maru/today/outbox-ended");
                 fs::create_dir_all(&ended).unwrap();
                 fs::rename(&file, ended.join(format!("{id}.unread"))).unwrap();
@@ -13554,7 +13576,7 @@ mod gws_recovery {
             }
             stub.mode("during");
             let report = std::thread::scope(|scope| {
-                scope.spawn(|| {
+                let writer = scope.spawn(|| {
                     for (n, text) in readings.iter().enumerate() {
                         // Opens once the pipe is read, which ends after the next
                         // file is in its place.
@@ -13568,14 +13590,14 @@ mod gws_recovery {
                         std::io::Write::write_all(&mut pipe.unwrap(), text.as_bytes()).unwrap();
                     }
                 });
-                let out = cli(root, &[DRAIN, &["--", &name]].concat())
-                    .output()
-                    .unwrap();
-                // Take what the drain did not read.
-                while !fs::symlink_metadata(&file).unwrap().is_file() {
-                    fs::read(&file).unwrap();
-                }
-                out
+                let out = cli(root, &[DRAIN, &["--", &name]].concat()).output();
+                // The writer does not wait for a reading that never came.
+                let _open: Vec<_> = (0..readings.len())
+                    .map(|n| dir.join(format!("pipe{n}")))
+                    .map(|pipe| fs::File::options().read(true).write(true).open(pipe))
+                    .collect();
+                writer.join().unwrap();
+                out.unwrap()
             });
             let error = String::from_utf8_lossy(&report.stderr);
             assert!(report.status.success(), "{at}: {error}");
