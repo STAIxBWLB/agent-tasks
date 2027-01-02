@@ -1427,9 +1427,10 @@ impl Record {
         let path = self.data["taskPath"].as_str().unwrap();
         let found = || {
             Ok(ws.fixture_note(path)?.is_file()
-                && (self.calendar()
-                    || self.new_insert()
-                    || links_task(&ws.task_note(path)?, &self.data)))
+                && (self.calendar() || {
+                    let doc = ws.task_note(path)?;
+                    self.new_insert() || links_task(&doc, &self.data)
+                }))
         };
         found().map_err(|error: anyhow::Error| {
             anyhow::Error::new(naming!(
@@ -1440,7 +1441,7 @@ impl Record {
         })
     }
 
-    /// A preview has settled the waiting receipts on its copies, while
+    /// A preview has settled and sent the other records on its copies, while
     /// `google retry` reads what is on disk. So no retry is offered that the
     /// command would refuse until a drain has run. Only for the fixture.
     fn check_offer(&self, ws: &Workspace, sim: &Simulation) -> Result<()> {
@@ -1454,7 +1455,7 @@ impl Record {
         let holds = Holds::inspect(&disk, sim, &ledger, &records, &BTreeMap::new());
         ensure!(
             disk.check_release(sim, &ledger, &holds, self).is_ok(),
-            "record {} needs what a drain has yet to write for another record, so google retry would refuse it now. Run google drain --settle-only, which makes no call, then google drain --dry-run, which shows the next step",
+            "record {} waits for what a drain writes for another record, so google retry would refuse it now. Look at google drain --dry-run, run the same google drain without --dry-run, then look at it again, which shows the next step",
             self.id()
         );
         Ok(())
