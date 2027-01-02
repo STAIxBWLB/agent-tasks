@@ -822,6 +822,13 @@ fn payload(doc: &Document, path: &str, sim: &Simulation) -> Result<Option<Value>
 /// What a person reviewed is what a planned change sends: its note still has to
 /// give the queued values, by the function that made the plan.
 pub(crate) fn check_values(ws: &Workspace, sim: &Simulation, r: &Value) -> Result<()> {
+    let id = r["googleTaskId"].as_str().unwrap();
+    // Only an insert has none. A plan lists no other ID, but the file can be from
+    // an older version or can have changed since.
+    ensure!(
+        id.is_empty() || crate::provider::google_id(id),
+        "the record holds {id:?} as its event, which cannot be a Google ID"
+    );
     let path = r["taskPath"].as_str().unwrap();
     let doc = read_replay_note(ws, path)?;
     ensure!(

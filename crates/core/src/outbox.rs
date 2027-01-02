@@ -4189,13 +4189,23 @@ fn an_attempt_that_is_there_is_not_called_unsaved() {
     mode(0o000);
     let hidden = record.save_apart().unwrap_err().to_string();
     mode(0o700);
+    // Nor does anything if the folder above cannot be searched.
+    let above = |mode| fs::set_permissions(dir.path(), fs::Permissions::from_mode(mode)).unwrap();
+    above(0o000);
+    let closed = record.save_apart().unwrap_err().to_string();
+    above(0o700);
     assert!(synced.contains("could not be synced"), "{synced}");
     assert!(taken.contains("a.json"), "{taken}");
-    for (error, gone) in [(&taken, true), (&there, false), (&hidden, false)] {
+    for (error, gone) in [
+        (&taken, true),
+        (&there, false),
+        (&hidden, false),
+        (&closed, false),
+    ] {
         assert!(error.contains("cannot be saved"), "{error}");
         assert_eq!(error.contains(GONE), gone, "{error}");
     }
-    for error in [synced, taken, there, hidden] {
+    for error in [synced, taken, there, hidden, closed] {
         assert!(error.contains("record a may have been applied"), "{error}");
     }
 }
