@@ -1,7 +1,9 @@
 //! Plan from a complete synthetic note scan. Only simulation enqueues work.
 use crate::{
     Workspace,
-    outbox::{Claims, Holds, Record, Replay, SEND_APPROVAL, Unsettled, settlement_failed},
+    outbox::{
+        Claims, Holds, Record, Replay, SEND_APPROVAL, Unsettled, VIEW_NEXT, settlement_failed,
+    },
     reason::{Reason, naming},
     simulation::Simulation,
     storage::{NoteFile, atomic},
@@ -764,12 +766,11 @@ fn all_day_hold(id: &str, path: &str, live: bool, delete: Option<&str>) -> Reaso
         format!("event {id} is synced")
     };
     let next = match live {
-        true if delete.is_some() => delete.unwrap_or_default(),
-        true => LINKS_STAY,
-        false if id.is_empty() => "Restore a time in calendarStart",
-        false => {
-            "Restore a time in calendarStart. To delete the event instead, set status: cancelled and keep the note at this path until google drain has sent any queued update, then run calendar sync --simulate and google drain"
-        }
+        true => delete.unwrap_or(LINKS_STAY).to_owned(),
+        false if id.is_empty() => format!("Restore a time in calendarStart, then {VIEW_NEXT}"),
+        false => format!(
+            "Restore a time in calendarStart. To delete the event instead, set status: cancelled and keep the note at this path. After either change {VIEW_NEXT}. Once no update of the event waits, calendar sync --dry-run shows the deletion of a cancelled one"
+        ),
     };
     naming!(
         [path],

@@ -15321,6 +15321,28 @@ fn removing_the_link_releases_the_event_even_from_an_all_day_note() {
     }
 }
 
+// Issue #94: with the list corrected the receipt settles and "b" is no longer held.
+#[test]
+fn a_note_on_another_list_than_its_receipt_leads_to_the_view() {
+    let tmp = pair();
+    let root = tmp.path();
+    let a = insert_record(false, "a", ONE);
+    save(root, &record_path("a"), &a);
+    assert_eq!(ok(root, DRAIN)["synced"], json!(["a"]));
+    // The call is done, but its result never reached the record and the note.
+    let listed = "---\ntitle: T\ngoogleTaskListId: elsewhere\n---\n";
+    put(root, ONE, listed);
+    save(root, &record_path("a"), &a);
+    save(root, &record_path("b"), &insert_record(false, "b", TWO));
+    let view = ok(root, VIEW).to_string();
+    assert!(view.contains("names task list"), "{view}");
+    assert!(view.contains(NEXT), "{view}");
+    assert!(!view.contains("same command again"), "{view}");
+    let list = a["googleTaskListId"].as_str().unwrap_or("@default");
+    put(root, ONE, &listed.replace("elsewhere", list));
+    assert_eq!(viewed_drain(root, &[])["synced"], json!(["a", "b"]));
+}
+
 #[test]
 fn cancelling_an_all_day_note_sends_the_queued_update_and_then_deletes() {
     let tmp = fixture(&json!({"notes":{(ONE):TIMED}}));
@@ -15336,7 +15358,7 @@ fn cancelling_an_all_day_note_sends_the_queued_update_and_then_deletes() {
     held(
         root,
         &queued,
-        "set status: cancelled and keep the note at this path until google drain has sent any queued update, then run calendar sync --simulate and google drain",
+        "set status: cancelled and keep the note at this path. After either change run google drain --dry-run, which shows the next step",
     );
     put(
         root,

@@ -197,7 +197,7 @@ const GONE: &str = "Follow \"A record file that is gone after its call\" in docs
 const SETTLE_AFTER: &str = "then google drain --dry-run --settle-only and google drain --settle-only with the name it shows for";
 
 /// After a person edited a record or its note, only the view knows what comes next.
-const VIEW_NEXT: &str = "run google drain --dry-run, which shows the next step";
+pub(crate) const VIEW_NEXT: &str = "run google drain --dry-run, which shows the next step";
 
 /// After a repair that the text before it names, with the real client. Until
 /// that is done, `google approve` would refuse the record.
@@ -2554,8 +2554,13 @@ impl Workspace {
         {
             bail!(naming!(
                 [path],
-                "the note at {path:?} names task list {noted:?}, but the call was made on {:?}. If the task is still there, set the note's googleTaskListId to that list and run the same command again. If it was moved or its place is unclear, leave the note and the record as they are and reconcile both",
-                task_list(list)
+                "the note at {path:?} names task list {noted:?}, but the call was made on {:?}. If the task is still there, set the note's googleTaskListId to that list and {}. If it was moved or its place is unclear, leave the note and the record as they are and reconcile both",
+                task_list(list),
+                if sim.live() {
+                    "run the same command again"
+                } else {
+                    VIEW_NEXT
+                }
             ));
         }
         if bind {
