@@ -1,7 +1,11 @@
 //! Durable provider intent comes before the local edit. Promote it before
 //! moving the note, while desktop recovery can still resolve its old path.
 use crate::{
-    Clock, Status, Task, Workspace, outbox::check_destination, revision, storage::atomic, text,
+    Clock, Status, Task, Workspace,
+    outbox::check_destination,
+    revision,
+    storage::{Unsynced, atomic},
+    text,
 };
 use anyhow::{Result, ensure};
 use atask_frontmatter::Document;
@@ -109,10 +113,18 @@ impl Workspace {
             );
         }
         if let Err(e) = self.snapshot(&before.task_id, status, clock) {
+            let (what, next) = if e.is::<Unsynced>() {
+                let what = format!(
+                    "Today snapshot saved, but it can be lost if the computer stops now: {e:#}"
+                );
+                (what, "Check the permissions of .maru/today.")
+            } else {
+                let what = format!("Today snapshot unchanged: {e}");
+                (what, "Verify the logical day and refresh Today.")
+            };
             eprintln!(
-                "warning: task saved, Today snapshot unchanged: {e}. \
-                 Run atask show with the returned path in the same workspace. \
-                 Verify the logical day and refresh Today."
+                "warning: task saved, {what}. \
+                 Run atask show with the returned path in the same workspace. {next}"
             );
         }
     }

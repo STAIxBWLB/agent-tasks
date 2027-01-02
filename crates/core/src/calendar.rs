@@ -1,7 +1,9 @@
 //! Plan from a complete synthetic note scan. Only simulation enqueues work.
 use crate::{
     Workspace,
-    outbox::{Claims, Holds, Record, Replay, SEND_APPROVAL, Unsettled, settlement_failed},
+    outbox::{
+        Claims, Holds, Record, Replay, SEND_APPROVAL, Unsettled, VIEW_NEXT, settlement_failed,
+    },
     reason::{Reason, naming},
     simulation::Simulation,
     storage::{NoteFile, atomic},
@@ -764,12 +766,11 @@ fn all_day_hold(id: &str, path: &str, live: bool, delete: Option<&str>) -> Reaso
         format!("event {id} is synced")
     };
     let next = match live {
-        true if delete.is_some() => delete.unwrap_or_default(),
-        true => LINKS_STAY,
-        false if id.is_empty() => "Restore a time in calendarStart",
-        false => {
-            "Restore a time in calendarStart. To delete the event instead, set status: cancelled and keep the note at this path until google drain has sent any queued update, then run calendar sync --simulate and google drain"
-        }
+        true => delete.unwrap_or(LINKS_STAY).to_owned(),
+        false if id.is_empty() => format!("Restore a time in calendarStart, then {VIEW_NEXT}"),
+        false => format!(
+            "Restore a time in calendarStart. To delete the event instead, set status: cancelled and keep the note at this path. After either change {VIEW_NEXT}. Once no update of the event waits, calendar sync --dry-run shows the deletion of a cancelled one"
+        ),
     };
     naming!(
         [path],
@@ -1911,6 +1912,11 @@ fn plan_sync(
         holds.reasons.remove(record.id());
     }
     (holds.claims).over_plan(&view, sim, records, destination, &mut holds.reasons);
+    // A preview also runs without the adapter, but no command of a reason does.
+    let first = sim.check_adapter().map_or_else(
+        |why| format!("{why}. No google drain or google retry runs until that is corrected. "),
+        |()| String::new(),
+    );
     let count = |kind: &str| actions.iter().filter(|a| a.action == kind).count();
     let counts = json!({
         "scanned": scanned, "unchanged": unchanged, "pending": count("pending"),
@@ -1935,7 +1941,7 @@ fn plan_sync(
         counts,
         superseded,
         held: (holds.reasons.into_iter())
-            .map(|(key, reason)| (key, reason.to_string()))
+            .map(|(key, reason)| (key, format!("{first}{reason}")))
             .collect(),
         ledger_changed: !moves.is_empty(),
         moves,
@@ -2230,7 +2236,9 @@ fn a_claim_is_found_under_the_short_name_of_its_note() {
     let note = "---\ntaskId: t1\ntitle: T\ncalendarStart: '2026-07-21T10:00:00Z'\ncalendarEventId: kept\n---\n";
     fs::write(notes.join("a-rather-long-name.md"), note).unwrap();
     let out = std::process::Command::new("cmd")
-        .args(["/C", "for", "%I", "in", "(*.md)", "do", "@echo", "%~snxI"])
+        .args([
+            "/D", "/C", "for", "%I", "in", "(*.md)", "do", "@echo", "%~snxI",
+        ])
         .current_dir(&notes)
         .output()
         .unwrap();

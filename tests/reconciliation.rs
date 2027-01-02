@@ -235,6 +235,7 @@ fn no_live_sends(root: &Path, report: &Value) {
         no_live_send(root, text);
     }
 }
+const NEXT: &str = "run google drain --dry-run, which shows the next step";
 #[cfg(unix)]
 const NO_RETRY: &str = "google retry releases no record with provider: gws";
 // The end of every text for a live record whose way out would send it.
@@ -1386,7 +1387,8 @@ fn missing_upserts_are_held_with_or_without_the_parent_directory() {
                 assert!(
                     reason.contains(old)
                         && reason.contains("google drain")
-                        && reason.contains("move")
+                        && reason.contains("Move the note again only when"),
+                    "{reason}"
                 );
                 assert_eq!(plan["superseded"], json!([]));
                 assert_eq!(plan["counts"]["inserts"], 0);
@@ -1643,7 +1645,10 @@ fn no_retry_is_offered_for_an_insert_that_names_its_calendar_by_a_key() {
         let retry = &["google", "retry", "a"];
         let view = ok(root, VIEW);
         let why = view["records"][0]["reason"].as_str().unwrap();
-        assert!(why.contains("google retry"), "{why}");
+        // An unrecognized error is checked and cleared before any retry.
+        let known = error.starts_with("simulated failure");
+        let next = if known { "google retry a" } else { NEXT };
+        assert!(why.contains(next), "{why}");
         let shown = || {
             ok(root, STATUS)[0]["lastError"]
                 .as_str()
@@ -1663,6 +1668,11 @@ fn no_retry_is_offered_for_an_insert_that_names_its_calendar_by_a_key() {
             let why = "offline writes require task_management.gws_binary: fake-gws";
             assert!(shown().contains(why), "{}", shown());
             refused(root, retry, why);
+            // Both name the setting first, also if the ledger cannot be read.
+            put(root, LEDGER, "{");
+            assert!(shown().contains(why), "{}", shown());
+            refused(root, retry, why);
+            fs::remove_file(root.join(LEDGER)).unwrap();
             config(root, &renamed(CONFIG));
         }
         let report = held(root, "a", "names its calendar by the key");
@@ -1671,6 +1681,137 @@ fn no_retry_is_offered_for_an_insert_that_names_its_calendar_by_a_key() {
         refused(root, retry, "names its calendar by the key");
         assert_eq!(get(root, &record_path("a")), record);
         assert_eq!(call_count(root), 0);
+    }
+}
+
+// Issue #94: the retry of an update is refused as long as its calendar is not the
+// default one, so the view names that first.
+#[test]
+fn no_retry_is_offered_for_an_update_on_another_calendar_than_the_default() {
+    for error in [
+        "simulated failure. Run google retry with this id",
+        "an unrecognized value",
+    ] {
+        let tmp = fixture(&json!({"notes":{(ONE):linked(TIMED, "evt-a")}}));
+        let root = tmp.path();
+        let mut record = insert_record(true, "a", ONE);
+        record["googleTaskId"] = json!("evt-a");
+        record["status"] = json!("retryNeeded");
+        record["attempts"] = json!(1);
+        record["lastError"] = json!(error);
+        save(root, &record_path("a"), &record);
+        let entry = json!({"calendarId":DEFAULT,"relPath":ONE,"payload":{},
+            "syncedAt":"2026-07-20T00:00:00Z"});
+        save(root, LEDGER, &json!({"schema":1,"events":{"evt-a":entry}}));
+        let reason = || {
+            let view = ok(root, VIEW);
+            view["records"][0]["reason"].as_str().unwrap().to_owned()
+        };
+        if error == "an unrecognized value" {
+            // Its step is to check that nothing was applied and to clear it.
+            held(root, "a", NEXT);
+            assert!(!reason().contains("google retry"), "{}", reason());
+            refused(root, &["google", "retry", "a"], "lastError");
+            record["lastError"] = json!(null);
+            save(root, &record_path("a"), &record);
+        }
+        assert!(reason().contains("google retry a"), "{}", reason());
+        let other = CONFIG.replace("default_calendar: team", "default_calendar: other");
+        assert_ne!(other, CONFIG);
+        config(root, &other);
+        let why = "calendar_destination_";
+        assert!(reason().contains(why), "{}", reason());
+        assert!(!reason().contains("google retry"), "{}", reason());
+        held(root, "a", why);
+        let retry = &["google", "retry", "a"];
+        refused(root, retry, why);
+        config(root, CONFIG);
+        assert!(reason().contains("google retry a"), "{}", reason());
+        assert_eq!(get(root, &record_path("a")), record);
+        assert_eq!(call_count(root), 0);
+        ok(root, retry);
+        assert_eq!(viewed_drain(root, &[])["synced"], json!(["a"]));
+        assert_eq!(call_count(root), 1);
+    }
+}
+
+// Issue #94: what a drain does with the record once its note is back depends on
+// more than the note, so the text leads to the view and not to a drain.
+#[test]
+fn a_moved_note_leads_to_the_view_of_its_record() {
+    const LOOKS: &str = "run google drain --dry-run, which shows what a drain then does";
+    const FAILED: &str = "simulated failure. Run google retry with this id";
+    for (status, error, saved, next) in [
+        ("ready", None, "", None),
+        ("retryNeeded", Some(FAILED), "", Some("google retry a")),
+        ("retryNeeded", Some("an unrecognized value"), "", Some(NEXT)),
+        // Nothing shows whether the event of this one is that of the note.
+        ("ready", None, "evt-a", Some("receipt")),
+    ] {
+        let tmp = fixture(&json!({"notes":{(MOVED):TIMED}}));
+        let root = tmp.path();
+        let mut record = insert_record(true, "a", ONE);
+        record["status"] = json!(status);
+        record["googleTaskId"] = json!(saved);
+        if let Some(error) = error {
+            record["attempts"] = json!(1);
+            record["lastError"] = json!(error);
+        }
+        save(root, &record_path("a"), &record);
+        held(root, "a", LOOKS);
+        let plan = ok(root, PREVIEW)["held"]["a"].to_string();
+        assert!(plan.contains(LOOKS), "{plan}");
+        if error == Some(FAILED) {
+            let shown = ok(root, STATUS)[0]["lastError"].to_string();
+            assert!(shown.contains(LOOKS), "{shown}");
+        }
+
+        fs::create_dir_all(root.join(ONE).parent().unwrap()).unwrap();
+        fs::rename(root.join(MOVED), root.join(ONE)).unwrap();
+        if let Some(next) = next {
+            held(root, "a", next);
+        }
+        if !saved.is_empty() {
+            continue;
+        }
+        if error.is_some() {
+            record["lastError"] = json!(null);
+            save(root, &record_path("a"), &record);
+            held(root, "a", "google retry a");
+            ok(root, &["google", "retry", "a"]);
+        }
+        assert_eq!(viewed_drain(root, &[])["synced"], json!(["a"]));
+        fs::rename(root.join(ONE), root.join(MOVED)).unwrap();
+        assert_eq!(viewed_drain(root, &[])["held"], json!({}));
+    }
+}
+
+// Issue #94: `calendar sync --dry-run` also runs without the adapter, and no
+// command that a hold can name does.
+#[test]
+fn a_plan_without_the_adapter_names_the_setting_before_any_command() {
+    for at in [ONE, MOVED] {
+        let tmp = fixture(&json!({"notes":{(at):TIMED}}));
+        let root = tmp.path();
+        let mut record = insert_record(true, "a", ONE);
+        record["status"] = json!("retryNeeded");
+        record["attempts"] = json!(1);
+        save(root, &record_path("a"), &record);
+        let why = || {
+            let plan = ok(root, PREVIEW);
+            plan["held"]["a"].as_str().unwrap().to_owned()
+        };
+        let with = why();
+        assert!(with.contains("google "), "{with}");
+        assert!(!with.contains("fake-gws"), "{with}");
+        put(root, "workspace.config.yaml", CONFIG);
+        for command in [VIEW, &["google", "retry", "a"]] {
+            refused(root, command, "gws_binary: fake-gws");
+        }
+        let without = why();
+        let setting = without.find("gws_binary: fake-gws").unwrap();
+        assert!(setting < without.find("google ").unwrap(), "{without}");
+        assert!(without.ends_with(&with), "{without}");
     }
 }
 
@@ -2551,17 +2692,30 @@ fn following_q1_guidance_sends_a_not_due_insert_once() {
                 record["nextRetryAt"] = json!(at);
             }
             save(root, &file, &record);
-            held(
-                root,
-                &id,
-                &format!("run google retry {id}, then google drain"),
-            );
+            // What comes after the repair depends on the repaired record.
+            let report = held(root, &id, &format!("After either change {NEXT}"));
+            let said = report["held"][&id].as_str().unwrap();
+            assert!(!said.contains("google retry"), "{said}");
 
             // The fixture has never created an event. Model the verified
             // repair, then run exactly the steps the hold names.
             record["googleTaskId"] = json!("");
             record.as_object_mut().unwrap().remove("lastError");
             save(root, &file, &record);
+            // On another calendar that view names the calendar and no retry.
+            let other = CONFIG.replace("default_calendar: team", "default_calendar: other");
+            config(root, &other);
+            let why = "calendar_destination_not_default";
+            let report = held(root, &id, why);
+            let said = report["held"][&id].as_str().unwrap();
+            assert!(!said.contains("google retry"), "{said}");
+            refused(root, &["google", "retry", &id], why);
+            config(root, CONFIG);
+            held(
+                root,
+                &id,
+                &format!("run google retry {id} and google drain"),
+            );
             ok(root, &["google", "retry", &id]);
             let report = ok(root, DRAIN);
             assert_eq!(report["synced"], json!([id]), "{error:?} {retry_at:?}");
@@ -2675,7 +2829,9 @@ fn moved_persisted_insert_prevents_publication_and_drain_until_restored() {
             assert!(plan["held"][id].as_str().unwrap().contains(ONE));
             assert_eq!(plan["superseded"], json!([]));
         }
-        let report = held(root, id, "google drain");
+        let report = held(root, id, "google drain --dry-run, which shows");
+        let reason = report["held"][id].as_str().unwrap();
+        assert!(!reason.contains("google retry"), "{reason}");
         assert_eq!(report["held"].as_object().unwrap().len(), 2);
         assert_eq!(snapshot(root), before);
         fs::rename(root.join(MOVED), root.join(ONE)).unwrap();
@@ -2684,6 +2840,64 @@ fn moved_persisted_insert_prevents_publication_and_drain_until_restored() {
         // Restoring the path alone does not account for the saved event ID.
         assert_eq!(get(root, STATE)["calls"], json!([]));
     }
+}
+
+#[test]
+fn a_retry_leaves_the_update_of_a_linked_event_to_the_drain() {
+    let tmp = pair();
+    let root = tmp.path();
+    let id = persisted_insert(root, "retryNeeded")["id"].to_string();
+    let id = id.trim_matches('"');
+    move_one(root);
+    put(root, MOVED, &linked(TIMED, "desktop-event"));
+    let retry = &["google", "retry", id];
+    refused(
+        root,
+        retry,
+        "google retry does not apply. Run google drain --dry-run",
+    );
+    let report = viewed_drain(root, &[]);
+    assert!(
+        report["synced"].as_array().unwrap().contains(&json!(id)),
+        "{report}"
+    );
+}
+
+// Issue #94: without its saved ID the record is an insert. Only the view of that
+// record can tell what refuses it.
+#[test]
+fn after_the_repair_of_a_saved_event_the_view_names_what_refuses_the_insert() {
+    let tmp = fixture(&json!({"notes":{(ONE):TIMED}}));
+    let root = tmp.path();
+    let mut record = insert_record(true, "a", ONE);
+    record["googleTaskId"] = json!("unowned");
+    record["status"] = json!("retryNeeded");
+    record["attempts"] = json!(1);
+    save(root, &record_path("a"), &record);
+    let entry = json!({"calendarId":DEFAULT,"relPath":ONE,"payload":{},
+        "syncedAt":"2026-07-20T00:00:00Z"});
+    save(root, LEDGER, &json!({"schema":1,"events":{"other":entry}}));
+    let without_retry = |why: &str| {
+        let report = held(root, "a", why);
+        let reason = report["held"]["a"].as_str().unwrap();
+        assert!(!reason.contains("google retry"), "{reason}");
+    };
+    without_retry(NEXT);
+    record["googleTaskId"] = json!("");
+    save(root, &record_path("a"), &record);
+    let why = "already has event \"other\"";
+    without_retry(why);
+    refused(root, &["google", "retry", "a"], why);
+
+    save(root, LEDGER, &json!({"schema":1,"events":{}}));
+    save(root, &record_path("b"), &insert_record(true, "b", ONE));
+    without_retry("duplicate");
+    refused(root, &["google", "retry", "a"], "duplicate");
+    fs::remove_file(root.join(record_path("b"))).unwrap();
+
+    move_one(root);
+    without_retry("has no accessible note");
+    refused(root, &["google", "retry", "a"], "has no accessible note");
 }
 
 #[test]
@@ -3024,13 +3238,11 @@ fn unrecognized_errors_require_verification_before_manual_retry() {
             reason.contains("google status") && !reason.contains("fixture detail"),
             "{reason}"
         );
-        let next = if status == "ready" {
-            "Verify nothing was applied for this record, then check that its original note is at the record's taskPath (put it back if it moved; if another note is there, keep the record held), clear lastError and run google drain"
-        } else {
-            "Verify nothing was applied for this record, then check that its original note is at the record's taskPath (put it back if it moved; if another note is there, keep the record held), clear lastError and run google retry pending"
-        };
-        assert!(reason.contains(next), "{reason}");
-        refused(root, &["google", "retry", "pending"], next);
+        let next = format!(
+            "Verify nothing was applied for this record, then check that its original note is at the record's taskPath (put it back if it moved; if another note is there, keep the record held), clear lastError and {NEXT}"
+        );
+        assert!(reason.contains(&next), "{reason}");
+        refused(root, &["google", "retry", "pending"], &next);
         assert_eq!(snapshot(root), before);
         assert_eq!(get(root, STATE)["calls"], json!([]));
 
@@ -3541,7 +3753,7 @@ fn task_retry_requires_a_link_for_an_interrupted_saved_id() {
     save(root, &record_path("a"), &a);
     save(root, &record_path("b"), &insert_record(false, "b", TWO));
     refused(root, &["google", "retry", "a"], "no live link");
-    held(root, "b", "google retry a");
+    held(root, "b", NEXT);
     // The advice never replaces a newer link.
     put(root, ONE, "---\ngoogleTaskId: newer\n---\n");
     held(root, "a", "If it has a different ID");
@@ -3550,6 +3762,12 @@ fn task_retry_requires_a_link_for_an_interrupted_saved_id() {
     refused(root, &["google", "retry", "a"], "no live link");
     let linked = "---\ngoogleTaskId: saved\ngoogleTaskListId: resolved\n---\n";
     put(root, ONE, linked);
+    // The view names the retry now. A drain would send the other insert.
+    let view = ok(root, VIEW)["records"].to_string();
+    assert!(
+        view.contains("run google retry a and google drain"),
+        "{view}"
+    );
     ok(root, &["google", "retry", "a"]);
     save(
         root,
@@ -3559,6 +3777,49 @@ fn task_retry_requires_a_link_for_an_interrupted_saved_id() {
     let report = held(root, "stray", "googleTaskId");
     assert_eq!(report["synced"], json!(["a", "b"]));
     assert_eq!(get(root, STATE)["tasks"].as_object().unwrap().len(), 2);
+}
+
+// Issue #94: with the link back "b" is no longer held, so the next drain would send
+// it too. The view has to show that first.
+#[test]
+fn a_failed_record_without_its_note_or_link_leads_to_the_view() {
+    for saved in ["saved", ""] {
+        let tmp = pair();
+        let root = tmp.path();
+        let whole = if saved.is_empty() {
+            "---\ntitle: T\n---\n"
+        } else {
+            "---\ngoogleTaskId: saved\ngoogleTaskListId: resolved\n---\n"
+        };
+        put(root, ONE, "---\ntitle: T\n---\n");
+        if saved.is_empty() {
+            fs::remove_file(root.join(ONE)).unwrap();
+        }
+        let mut a = insert_record(false, "a", ONE);
+        a["status"] = json!("retryNeeded");
+        a["attempts"] = json!(1);
+        a["googleTaskId"] = json!(saved);
+        save(root, &record_path("a"), &a);
+        let why = || {
+            let view = ok(root, VIEW);
+            view["records"][0]["reason"].as_str().unwrap().to_owned()
+        };
+        assert!(why().contains(NEXT), "{}", why());
+        assert!(!why().contains("google retry"), "{}", why());
+        if !saved.is_empty() {
+            // Linked, but not at the path to which the step sends the person.
+            put(root, MOVED, whole);
+            assert!(why().contains(NEXT), "{}", why());
+            assert!(!why().contains("google retry"), "{}", why());
+            fs::remove_file(root.join(MOVED)).unwrap();
+        }
+        put(root, ONE, whole);
+        save(root, &record_path("b"), &insert_record(false, "b", TWO));
+        let retry = "run google retry a and google drain";
+        assert!(why().contains(retry), "{}", why());
+        ok(root, &["google", "retry", "a"]);
+        assert_eq!(viewed_drain(root, &[])["synced"], json!(["a", "b"]));
+    }
 }
 
 #[test]
@@ -4044,7 +4305,7 @@ fn assert_prepared_hold(reason: &str, cause: &str) {
             && reason.contains("Reconcile the original note with the outbox")
             && reason.contains("Reset attempts to 0 and clear")
             && reason.contains("only after verifying the change was never sent")
-            && reason.contains("run google drain again")
+            && reason.contains(NEXT)
             && !reason.contains("instead of retry"),
         "{reason}"
     );
@@ -4292,7 +4553,7 @@ fn recovery_case(row: [&str; 11]) {
                             "clear both the record's ID and the write_back_failed: marker"
                         )
                         && reason.contains("remove lastError")
-                        && reason.contains("run google drain again")
+                        && reason.contains(NEXT)
                         && reason.contains("creates a new event"),
                     "{reason}"
                 );
@@ -15060,6 +15321,28 @@ fn removing_the_link_releases_the_event_even_from_an_all_day_note() {
     }
 }
 
+// Issue #94: with the list corrected the receipt settles and "b" is no longer held.
+#[test]
+fn a_note_on_another_list_than_its_receipt_leads_to_the_view() {
+    let tmp = pair();
+    let root = tmp.path();
+    let a = insert_record(false, "a", ONE);
+    save(root, &record_path("a"), &a);
+    assert_eq!(ok(root, DRAIN)["synced"], json!(["a"]));
+    // The call is done, but its result never reached the record and the note.
+    let listed = "---\ntitle: T\ngoogleTaskListId: elsewhere\n---\n";
+    put(root, ONE, listed);
+    save(root, &record_path("a"), &a);
+    save(root, &record_path("b"), &insert_record(false, "b", TWO));
+    let view = ok(root, VIEW).to_string();
+    assert!(view.contains("names task list"), "{view}");
+    assert!(view.contains(NEXT), "{view}");
+    assert!(!view.contains("same command again"), "{view}");
+    let list = a["googleTaskListId"].as_str().unwrap_or("@default");
+    put(root, ONE, &listed.replace("elsewhere", list));
+    assert_eq!(viewed_drain(root, &[])["synced"], json!(["a", "b"]));
+}
+
 #[test]
 fn cancelling_an_all_day_note_sends_the_queued_update_and_then_deletes() {
     let tmp = fixture(&json!({"notes":{(ONE):TIMED}}));
@@ -15075,7 +15358,7 @@ fn cancelling_an_all_day_note_sends_the_queued_update_and_then_deletes() {
     held(
         root,
         &queued,
-        "set status: cancelled and keep the note at this path until google drain has sent any queued update, then run calendar sync --simulate and google drain",
+        "set status: cancelled and keep the note at this path. After either change run google drain --dry-run, which shows the next step",
     );
     put(
         root,

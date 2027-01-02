@@ -760,6 +760,69 @@ fn saved_transition_warns_when_event_log_is_unavailable() {
     assert_eq!(today["yesterday"][0]["status"], "done");
 }
 
+// The folder can be written but not opened, so only its sync fails.
+#[cfg(unix)]
+#[test]
+fn saved_transition_does_not_call_a_saved_snapshot_unchanged() {
+    use std::os::unix::fs::PermissionsExt;
+    let tmp = warning_fixture();
+    let today = tmp.path().join(".maru/today");
+    let mode = |mode| fs::set_permissions(&today, fs::Permissions::from_mode(mode)).unwrap();
+    mode(0o300);
+    if fs::read_dir(&today).is_ok() {
+        return; // root opens every folder
+    }
+    let warning = saved_warning(tmp.path(), "complete", ACTIVE, ARCHIVE, "done");
+    mode(0o700);
+    assert!(warning.contains("Today snapshot saved"), "{warning}");
+    assert!(!warning.contains("unchanged"), "{warning}");
+    for part in ["Permission denied", "permissions of .maru/today"] {
+        assert!(warning.contains(part), "{warning}");
+    }
+    let today: Value = serde_json::from_str(&get(tmp.path(), TODAY)).unwrap();
+    assert_eq!(today["yesterday"][0]["status"], "done");
+}
+
+// Only the sync of its folder fails, so the note is there.
+#[cfg(unix)]
+#[test]
+fn a_written_note_is_not_called_missing_or_unchanged() {
+    use std::os::unix::fs::PermissionsExt;
+    let tmp = warning_fixture();
+    let bucket = tmp.path().join("tasks/active");
+    let mode = |mode| fs::set_permissions(&bucket, fs::Permissions::from_mode(mode)).unwrap();
+    let before = fs::read_dir(&bucket).unwrap().count();
+    mode(0o300);
+    if fs::read_dir(&bucket).is_ok() {
+        return; // root opens every folder
+    }
+    let output = cli(tmp.path(), &["create", "New"]).output().unwrap();
+    mode(0o700);
+    assert!(!output.status.success());
+    let error = String::from_utf8(output.stderr).unwrap();
+    assert!(error.contains("was created"), "{error}");
+    assert!(!error.contains("cannot create"), "{error}");
+    assert_eq!(fs::read_dir(&bucket).unwrap().count(), before + 1);
+
+    let revision = hash(&get(tmp.path(), ACTIVE));
+    let args = [
+        "update",
+        ACTIVE,
+        "--expected-revision",
+        &revision,
+        "--title",
+        "Changed",
+    ];
+    mode(0o300);
+    let output = cli(tmp.path(), &args).output().unwrap();
+    mode(0o700);
+    assert!(!output.status.success());
+    let error = String::from_utf8(output.stderr).unwrap();
+    assert!(error.contains("already has the change"), "{error}");
+    assert!(!error.contains("cannot write"), "{error}");
+    assert!(get(tmp.path(), ACTIVE).contains("title: Changed"));
+}
+
 #[test]
 fn saved_transition_warns_when_today_snapshot_is_stale() {
     let tmp = warning_fixture();

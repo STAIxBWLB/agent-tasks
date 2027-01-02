@@ -5,7 +5,7 @@ use crate::{
     provider::{Called, names_a_key_twice},
     reason::{Reason, naming},
     simulation::Simulation,
-    storage::{NoteFile, atomic, atomic_within},
+    storage::{NoteFile, Unsynced, atomic, atomic_within},
     text,
 };
 use anyhow::{Context, Result, bail, ensure};
@@ -196,6 +196,9 @@ const GONE: &str = "Follow \"A record file that is gone after its call\" in docs
 /// After `google confirm`, with the ID of the record.
 const SETTLE_AFTER: &str = "then google drain --dry-run --settle-only and google drain --settle-only with the name it shows for";
 
+/// After a person edited a record or its note, only the view knows what comes next.
+pub(crate) const VIEW_NEXT: &str = "run google drain --dry-run, which shows the next step";
+
 /// After a repair that the text before it names, with the real client. Until
 /// that is done, `google approve` would refuse the record.
 const SHOW_NEXT: &str = "Then run google drain --dry-run again, which shows the next step. To give this change up instead, follow \"Ending a record\" in docs/live-run.md";
@@ -364,14 +367,14 @@ impl Record {
     fn save_apart(&self) -> Result<()> {
         let path = self.path.with_extension(ATTEMPT);
         let text = serde_json::to_vec_pretty(&self.data)?;
-        atomic_within(&path, &text, true).with_context(|| {
-            // Only the sync of the folder can fail after the file is there.
-            if read_regular(&path).is_ok_and(|now| now.as_ref() == Some(&text)) {
-                return format!(
+        atomic_within(&path, &text, true).map_err(|error| {
+            if error.is::<Unsynced>() {
+                let said = format!(
                     "the call of record {} may have been applied, but its file could not be read or written back after the call. The attempt is in {}, but the outbox folder could not be synced, so that file can be lost if the computer stops now. Check permissions, leave both files as they are and make no other call until you have followed \"A record file that could not be read after its call\" in docs/live-run.md",
                     self.id(),
                     path.display()
                 );
+                return error.context(said);
             }
             // A copy goes to the place of the record, never to the one above.
             let next = if matches!(read_regular(&self.path), Ok(None)) {
@@ -380,11 +383,11 @@ impl Record {
                 "Leave the file as it is and make no other call until you know what this one did"
                     .into()
             };
-            format!(
+            error.context(format!(
                 "the call of record {} may have been applied, but its file could not be read or written back after the call, and the attempt cannot be saved in {}. Check permissions. {next}",
                 self.id(),
                 path.display()
-            )
+            ))
         })
     }
 
@@ -672,10 +675,10 @@ impl Record {
         {
             return None;
         }
+        let status = self.data["status"].as_str().unwrap();
         Some(naming!(
             [path],
-            "{} calendar upsert {} has no accessible note at {path:?}. Put the note back at that path, run google drain, then move it again",
-            self.data["status"].as_str().unwrap(),
+            "{status} calendar upsert {} has no accessible note at {path:?}. Put the note back at that path and run google drain --dry-run, which shows what a drain then does with the record. Move the note again only when the record is synced or gone",
             self.id()
         ))
     }
@@ -1234,25 +1237,19 @@ impl Record {
         Ok(())
     }
 
-    // Clearing the ID leaves an ordinary retryNeeded insert, so name the
-    // retry step when drain alone would hold it again.
-    fn link_retry_guidance(&self) -> String {
-        let next = if self.due() {
-            "google drain again".to_owned()
-        } else {
-            format!("{}, then google drain", self.retry_command())
-        };
+    /// What the next command is depends on the record as the person leaves it,
+    /// so the steps end in the view and name neither a retry nor a drain.
+    fn link_retry_reason(&self) -> Reason {
+        let note = self.data["taskPath"].as_str().unwrap();
         let unowned = if self.data["lastError"].is_null() {
-            format!(
-                "Only clear the record's ID if the event does not belong to that note, because replay then creates a new event. After clearing it, run {next}"
-            )
+            "Only clear the record's ID if the event does not belong to that note, because replay then creates a new event"
         } else {
-            format!(
-                "If the event does not belong to that note, verify the provider has no event created for this note. Then clear both the record's ID and the write_back_failed: marker (empty googleTaskId and remove lastError) and run {next}. Replay creates a new event"
-            )
+            "If the event does not belong to that note, verify the provider has no event created for this note. Then clear both the record's ID and the write_back_failed: marker (empty googleTaskId and remove lastError). Replay then creates a new event"
         };
-        format!(
-            "If the note already carries another calendarEventId, stop: keep the record held and reconcile both events by hand, never replacing that link. Otherwise compare the queued calendar fields with the event and the note as they are now, because the drain sends them. If the note no longer asks for them or a difference is unexplained, keep the hold and leave the note unlinked. If they still apply, confirm the event belongs to the note, then link it on exactly one live note with calendarEventId and run google drain again. {unowned}"
+        naming!(
+            [note],
+            "saved event ID on {} at {note:?} has no ledger entry or verified receipt. If the note already carries another calendarEventId, stop: keep the record held and reconcile both events by hand, never replacing that link. Otherwise compare the queued calendar fields with the event and the note as they are now, because the drain sends them. If the note no longer asks for them or a difference is unexplained, keep the hold and leave the note unlinked. If they still apply, confirm the event belongs to the note, then link it on exactly one live note with calendarEventId. {unowned}. After either change {VIEW_NEXT}",
+            self.id()
         )
     }
 
@@ -1307,7 +1304,7 @@ impl Record {
                         if sim.live() {
                             SHOW_NEXT
                         } else {
-                            "Then run google drain again"
+                            "Then run google drain --dry-run, which shows the next step"
                         }
                     )
                 }
@@ -1337,10 +1334,12 @@ impl Record {
             Ledger::called(sim, r)?;
         }
         if self.link_retry(sim, ledger) {
-            bail!(
-                "saved event ID on {id} has no ledger entry or verified receipt. {}",
-                self.link_retry_guidance()
-            );
+            match ledger.confirmed_owner(ws, sim, r) {
+                Ok(_) => bail!(
+                    "a note links the saved event of record {id}, so a drain can update that event and google retry does not apply. Run google drain --dry-run, which shows what a drain does with the record"
+                ),
+                Err(error) => return Err(self.link_retry_reason().around(error)),
+            }
         }
         // A calendar approval follows a comparison with the event as it is now,
         // which holds whether or not an earlier call was applied. The one of a
@@ -1367,16 +1366,11 @@ impl Record {
         } else if self.uncertain(sim) {
             if self.effect_unrecorded() {
                 bail!(
-                    "uncertain or interrupted record {id} has no matching receipt. Reconcile the original fixture and restore its receipt before running google drain"
+                    "uncertain or interrupted record {id} has no matching receipt. Reconcile the original fixture and restore its receipt, then {VIEW_NEXT}"
                 );
             }
             // Provider output can contain private details. Point to the field
             // on the record instead of copying it into other inserts' holds.
-            let next = if status == "ready" {
-                "google drain".to_owned()
-            } else {
-                format!("{}, then google drain", self.retry_command())
-            };
             if !self.new_insert() && ledger.unbound(r) {
                 bail!(
                     "record {id} has an unrecognized lastError and an uncertain outcome. Inspect it with google status. Its saved ID has no ledger binding, so retry cannot release it. Keep lastError in {} and reconcile ownership as docs/outbox-recovery.md Q1 describes before any replay",
@@ -1384,13 +1378,13 @@ impl Record {
                 );
             }
             bail!(
-                "record {id} has an unrecognized lastError and an uncertain outcome. Inspect it with google status. Verify nothing was applied for this record, then {}clear lastError and run {next}. If you cannot verify that, keep the record held",
+                "record {id} has an unrecognized lastError and an uncertain outcome. Inspect it with google status. Verify nothing was applied for this record, then {}clear lastError and {VIEW_NEXT}. If you cannot verify that, keep the record held",
                 self.note_check()
             );
         }
         ensure!(
             !ledger.unbound(r),
-            "saved event ID on {id} has no matching receipt. Reconcile the event and restore its fixture receipt before running google drain"
+            "saved event ID on {id} has no matching receipt. Reconcile the event and restore its fixture receipt, then {VIEW_NEXT}"
         );
         ensure!(
             status != "syncing" || error.is_empty(),
@@ -1404,19 +1398,47 @@ impl Record {
                 matches!(status, "retryNeeded" | "authBlocked" | "syncing"),
                 "record {id} cannot be retried in state {status}. Check google status and reconcile its last error"
             );
-        } else {
-            ensure!(
-                status == "ready" || self.due(),
-                "record {id} is {status} and has no receipt. Inspect it with google status. {}",
-                format_args!(
-                    "Verify no effect was committed, then {}run {} and google drain",
-                    self.note_check(),
-                    self.retry_command()
-                )
+        } else if status != "ready" && !self.due() {
+            self.check_offer(ws, sim, ledger)?;
+            // With its note put back or linked again, the outbox is another one.
+            let in_place = match r["op"].as_str() {
+                Some("upsert" | "calendarUpsert") => {
+                    let path = r["taskPath"].as_str().unwrap();
+                    ws.fixture_note(path).is_ok_and(|p| p.is_file())
+                        && (self.calendar()
+                            || self.new_insert()
+                            || ws.task_note(path).is_ok_and(|doc| links_task(&doc, r)))
+                }
+                _ => true,
+            };
+            let next = if in_place {
+                format!("run {} and google drain", self.retry_command())
+            } else {
+                VIEW_NEXT.to_owned()
+            };
+            bail!(
+                "record {id} is {status} and has no receipt. Inspect it with google status. Verify no effect was committed, then {}{next}",
+                self.note_check()
             );
         }
         Ok(None)
     }
+
+    /// What `google retry` refuses for the calendar or the ledger, so that no
+    /// retry is offered for it. Only for the fixture.
+    fn check_offer(&self, ws: &Workspace, sim: &Simulation, ledger: &Ledger) -> Result<()> {
+        if self.calendar() {
+            ledger.authorize(ws, sim, &self.data, None)?;
+        }
+        Ok(())
+    }
+}
+
+/// Whether this note has the task of the record.
+fn links_task(doc: &Document, record: &Value) -> bool {
+    let (id, list) = (&record["googleTaskId"], &record["googleTaskListId"]);
+    text(doc, "googleTaskId").as_deref() == id.as_str()
+        && task_list(text(doc, "googleTaskListId").as_deref()) == task_list(list.as_str())
 }
 
 /// Whether this can be an ID of Google. A quoted one is malformed.
@@ -2067,7 +2089,7 @@ impl Holds {
                 // blocked until the binding is durable, in either ID order.
                 let reason = match ws.preflight(sim, ledger, record) {
                     Ok(_) => Reason::plain(format!(
-                        "Run google drain again after the event on {id} is bound"
+                        "Run google drain --dry-run again after the event on {id} is bound"
                     )),
                     Err(error) => {
                         let reason = Reason::of(&error);
@@ -2124,9 +2146,8 @@ impl Holds {
                 {
                     naming!(
                         [path],
-                        "saved task ID {} has no live link or receipt. Restore the matching receipt and run google drain. Without one, find the original note and put it back at {path:?} if it moved. If it has no googleTaskId, names no list or the record's (@default when that has none) and no other note carries this ID, put the ID back on it, with the record's googleTaskListId if it has one, and run {}. If it has a different ID or list, or another note carries this one or is at that path, stop: keep the record held and reconcile both",
-                        r["googleTaskId"],
-                        record.retry_command()
+                        "saved task ID {} has no live link or receipt. Restore the matching receipt and {VIEW_NEXT}. Without one, find the original note and put it back at {path:?} if it moved. If it has no googleTaskId, names no list or the record's (@default when that has none) and no other note carries this ID, put the ID back on it, with the record's googleTaskListId if it has one, and {VIEW_NEXT}. If it has a different ID or list, or another note carries this one or is at that path, stop: keep the record held and reconcile both",
+                        r["googleTaskId"]
                     )
                 } else {
                     match record.check_replay(ws, sim, ledger, false) {
@@ -2138,7 +2159,7 @@ impl Holds {
                         },
                         Ok(None) => ws.next_step(sim, ledger, record).unwrap_or_else(|| naming!(
                             [path],
-                            "Check the saved task link at {path:?} and rerun google drain after binding"
+                            "Check the saved task link at {path:?} and run google drain --dry-run again after binding"
                         )),
                     }
                 };
@@ -2274,17 +2295,17 @@ impl Workspace {
         // refuses shows why instead.
         let mut refusals = BTreeMap::new();
         if !sim.live() && records.iter().any(|r| r.data["lastError"] == FAILED) {
-            let ledger = Ledger::load(self);
-            let holds = (ledger.as_ref().ok())
-                .map(|ledger| Holds::inspect(self, &sim, ledger, &records, &BTreeMap::new()));
+            // In the order of `google retry`, which needs the setting first.
+            let ledger = sim.check_adapter().and_then(|()| Ledger::load(self));
+            let checked = ledger.as_ref().map(|ledger| {
+                let holds = Holds::inspect(self, &sim, ledger, &records, &BTreeMap::new());
+                (ledger, holds)
+            });
             for r in records.iter().filter(|r| r.data["lastError"] == FAILED) {
-                let why = match (&ledger, &holds) {
-                    (Ok(ledger), Some(holds)) => (sim.check_adapter())
-                        .and_then(|()| self.check_release(&sim, ledger, holds, r))
-                        .err()
+                let why = match &checked {
+                    Ok((ledger, holds)) => (self.check_release(&sim, ledger, holds, r).err())
                         .map(|e| (holds.claims).reason(self, &sim, r, Reason::of(&e))),
-                    (Err(error), _) => Some(Reason::of(error)),
-                    _ => None,
+                    Err(error) => Some(Reason::of(error)),
                 };
                 if let Some(why) = why {
                     refusals.insert(r.id().to_owned(), format!("simulated failure. {why}"));
@@ -2385,11 +2406,7 @@ impl Workspace {
     // ID names one task only within its list, and no list is the default one, as
     // in `validate_task`.
     fn task_linked(&self, record: &Value) -> bool {
-        let (id, list) = (&record["googleTaskId"], &record["googleTaskListId"]);
-        let links = |doc: &Document| {
-            text(doc, "googleTaskId").as_deref() == id.as_str()
-                && task_list(text(doc, "googleTaskListId").as_deref()) == task_list(list.as_str())
-        };
+        let links = |doc: &Document| links_task(doc, record);
         if self.nested {
             let notes = (self.on_disk.tasks).get_or_init(|| self.task_notes());
             let mut docs = notes
@@ -2537,8 +2554,13 @@ impl Workspace {
         {
             bail!(naming!(
                 [path],
-                "the note at {path:?} names task list {noted:?}, but the call was made on {:?}. If the task is still there, set the note's googleTaskListId to that list and run the same command again. If it was moved or its place is unclear, leave the note and the record as they are and reconcile both",
-                task_list(list)
+                "the note at {path:?} names task list {noted:?}, but the call was made on {:?}. If the task is still there, set the note's googleTaskListId to that list and {}. If it was moved or its place is unclear, leave the note and the record as they are and reconcile both",
+                task_list(list),
+                if sim.live() {
+                    "run the same command again"
+                } else {
+                    VIEW_NEXT
+                }
             ));
         }
         if bind {
@@ -3328,24 +3350,16 @@ impl Workspace {
         }
         if record.link_retry(sim, ledger) {
             self.fixture_note(note)?;
-            let reason = || {
-                naming!(
-                    [note],
-                    "saved event ID on {} at {note:?} has no ledger entry or verified receipt. {}",
-                    record.id(),
-                    record.link_retry_guidance()
-                )
-            };
             let owner = ledger
                 .confirmed_owner(self, sim, data)
-                .map_err(|error| reason().around(error))?;
+                .map_err(|error| record.link_retry_reason().around(error))?;
             ensure!(
                 data["nextRetryAt"].is_null()
                     || data["nextRetryAt"]
                         .as_str()
                         .and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok())
                         .is_some_and(|t| t <= Utc::now()),
-                "confirmed update is not due or has an invalid retry time. Check nextRetryAt and run google drain when due"
+                "confirmed update is not due or has an invalid retry time. Check nextRetryAt and {VIEW_NEXT}"
             );
             return Ok(Replay::LinkedPatch(owner));
         }
@@ -4185,8 +4199,8 @@ fn an_attempt_that_is_there_is_not_called_unsaved() {
         return; // root opens every folder
     }
     let synced = record.save_apart().unwrap_err().to_string();
-    // Now there is a file in the place, with other content.
-    fs::write(folder.join("a.attempt"), "{}").unwrap();
+    // Now there is a file in the place. Its content is the same, but this write
+    // did not save it.
     let taken = record.save_apart().unwrap_err().to_string();
     fs::write(&record.path, "{").unwrap();
     let there = record.save_apart().unwrap_err().to_string();
@@ -4209,6 +4223,8 @@ fn an_attempt_that_is_there_is_not_called_unsaved() {
     ] {
         assert!(error.contains("cannot be saved"), "{error}");
         assert_eq!(error.contains(GONE), gone, "{error}");
+        let stays = "Leave the file as it is and make no other call";
+        assert_eq!(error.contains(stays), !gone, "{error}");
     }
     for error in [synced, taken, there, hidden, closed] {
         assert!(error.contains("record a may have been applied"), "{error}");
