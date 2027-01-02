@@ -1386,7 +1386,8 @@ fn missing_upserts_are_held_with_or_without_the_parent_directory() {
                 assert!(
                     reason.contains(old)
                         && reason.contains("google drain")
-                        && reason.contains("move")
+                        && reason.contains("Move the note again only when"),
+                    "{reason}"
                 );
                 assert_eq!(plan["superseded"], json!([]));
                 assert_eq!(plan["counts"]["inserts"], 0);
@@ -1710,50 +1711,95 @@ fn no_retry_is_offered_for_an_update_on_another_calendar_than_the_default() {
         assert!(reason().contains(why), "{}", reason());
         assert!(!reason().contains("google retry"), "{}", reason());
         held(root, "a", why);
+        let retry = &["google", "retry", "a"];
+        refused(root, retry, why);
         config(root, CONFIG);
         assert!(reason().contains("google retry a"), "{}", reason());
+        if error == "an unrecognized value" {
+            // The step that the view gives, once nothing was found applied.
+            refused(root, retry, "lastError");
+            record["lastError"] = json!(null);
+            save(root, &record_path("a"), &record);
+        }
         assert_eq!(get(root, &record_path("a")), record);
         assert_eq!(call_count(root), 0);
+        ok(root, retry);
+        assert_eq!(viewed_drain(root, &[])["synced"], json!(["a"]));
+        assert_eq!(call_count(root), 1);
     }
 }
 
 // Issue #94: a drain holds a failed record also once its note is back, so the
-// record is released first.
+// text about the note names a drain only if that takes the record.
 #[test]
-fn a_failed_record_of_a_moved_note_is_released_before_the_drain() {
-    for (status, released) in [("ready", true), ("retryNeeded", false)] {
+fn a_moved_note_leads_to_a_drain_only_if_that_takes_its_record() {
+    const DRAINS: &str = "run google drain. Move the note again";
+    const LOOKS: &str = "run google drain --dry-run, which shows what the record needs";
+    const FAILED: &str = "simulated failure. Run google retry with this id";
+    for (status, error, saved, drains) in [
+        ("ready", None, "", true),
+        ("retryNeeded", Some(FAILED), "", false),
+        ("retryNeeded", Some("an unrecognized value"), "", false),
+        // Nothing shows whether the event of this one is that of the note.
+        ("ready", None, "evt-a", false),
+    ] {
         let tmp = fixture(&json!({"notes":{(MOVED):TIMED}}));
         let root = tmp.path();
         let mut record = insert_record(true, "a", ONE);
         record["status"] = json!(status);
-        if !released {
+        record["googleTaskId"] = json!(saved);
+        if let Some(error) = error {
             record["attempts"] = json!(1);
-            record["lastError"] = json!("simulated failure. Run google retry with this id");
+            record["lastError"] = json!(error);
         }
         save(root, &record_path("a"), &record);
-        let why = |root: &Path| {
+        let why = || {
             let view = ok(root, VIEW);
             view["records"][0]["reason"].as_str().unwrap().to_owned()
         };
-        let first = "run google drain --dry-run, which shows how to release the record";
-        assert_eq!(!why(root).contains(first), released, "{}", why(root));
-        assert_eq!(
-            why(root).contains("run google drain, then move it again"),
-            released
+        assert!(
+            why().contains(if drains { DRAINS } else { LOOKS }),
+            "{}",
+            why()
         );
-        if !released {
+        held(root, "a", if drains { DRAINS } else { LOOKS });
+        let plan = ok(root, PREVIEW)["held"]["a"].to_string();
+        assert!(plan.contains(if drains { DRAINS } else { LOOKS }), "{plan}");
+        if error == Some(FAILED) {
             let shown = ok(root, STATUS)[0]["lastError"].to_string();
-            assert!(shown.contains(first), "{shown}");
+            assert!(shown.contains(LOOKS), "{shown}");
         }
+        // Without the adapter neither command runs, so the plan names none.
+        put(root, "workspace.config.yaml", CONFIG);
+        let plan = ok(root, PREVIEW)["held"]["a"].to_string();
+        assert!(plan.contains("offline writes require"), "{plan}");
+        assert!(!plan.contains("google drain"), "{plan}");
+        config(root, CONFIG);
+
         fs::create_dir_all(root.join(ONE).parent().unwrap()).unwrap();
         fs::rename(root.join(MOVED), root.join(ONE)).unwrap();
-        if !released {
-            assert!(why(root).contains("google retry a"), "{}", why(root));
+        if !drains {
+            held(
+                root,
+                "a",
+                if saved.is_empty() {
+                    "google retry a"
+                } else {
+                    "receipt"
+                },
+            );
+        }
+        if !saved.is_empty() {
+            continue;
+        }
+        if error.is_some() {
+            record["lastError"] = json!(null);
+            save(root, &record_path("a"), &record);
             ok(root, &["google", "retry", "a"]);
         }
         assert_eq!(viewed_drain(root, &[])["synced"], json!(["a"]));
         fs::rename(root.join(ONE), root.join(MOVED)).unwrap();
-        assert_eq!(get(root, &record_path("a"))["status"], "synced");
+        assert_eq!(viewed_drain(root, &[])["held"], json!({}));
     }
 }
 
@@ -2640,11 +2686,22 @@ fn following_q1_guidance_sends_a_not_due_insert_once() {
                 &format!("run google retry {id}, then google drain"),
             );
 
+            // On another calendar the retry after the repair is refused, so the
+            // calendar comes first and no retry is named.
+            let other = CONFIG.replace("default_calendar: team", "default_calendar: other");
+            config(root, &other);
+            let why = "calendar_destination_not_default";
+            let report = held(root, &id, why);
+            let said = report["held"][&id].as_str().unwrap();
+            assert!(!said.contains("google retry"), "{said}");
+
             // The fixture has never created an event. Model the verified
             // repair, then run exactly the steps the hold names.
             record["googleTaskId"] = json!("");
             record.as_object_mut().unwrap().remove("lastError");
             save(root, &file, &record);
+            refused(root, &["google", "retry", &id], why);
+            config(root, CONFIG);
             ok(root, &["google", "retry", &id]);
             let report = ok(root, DRAIN);
             assert_eq!(report["synced"], json!([id]), "{error:?} {retry_at:?}");

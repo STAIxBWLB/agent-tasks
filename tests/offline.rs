@@ -760,6 +760,26 @@ fn saved_transition_warns_when_event_log_is_unavailable() {
     assert_eq!(today["yesterday"][0]["status"], "done");
 }
 
+// The folder can be written but not opened, so only its sync fails.
+#[cfg(unix)]
+#[test]
+fn saved_transition_does_not_call_a_saved_snapshot_unchanged() {
+    use std::os::unix::fs::PermissionsExt;
+    let tmp = warning_fixture();
+    let today = tmp.path().join(".maru/today");
+    let mode = |mode| fs::set_permissions(&today, fs::Permissions::from_mode(mode)).unwrap();
+    mode(0o300);
+    if fs::read_dir(&today).is_ok() {
+        return; // root opens every folder
+    }
+    let warning = saved_warning(tmp.path(), "complete", ACTIVE, ARCHIVE, "done");
+    mode(0o700);
+    assert!(warning.contains("Today snapshot saved"), "{warning}");
+    assert!(!warning.contains("unchanged"), "{warning}");
+    let today: Value = serde_json::from_str(&get(tmp.path(), TODAY)).unwrap();
+    assert_eq!(today["yesterday"][0]["status"], "done");
+}
+
 #[test]
 fn saved_transition_warns_when_today_snapshot_is_stale() {
     let tmp = warning_fixture();

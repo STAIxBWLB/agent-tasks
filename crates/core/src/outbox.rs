@@ -659,7 +659,12 @@ impl Record {
         ledger.unbound(r) || (r["op"] == "upsert" && !ws.task_linked(r))
     }
 
-    fn missing_calendar_note(&self, ws: &Workspace, sim: &Simulation) -> Option<Reason> {
+    fn missing_calendar_note(
+        &self,
+        ws: &Workspace,
+        sim: &Simulation,
+        ledger: &Ledger,
+    ) -> Option<Reason> {
         let path = self.data["taskPath"].as_str().unwrap();
         if self.data["op"] != "calendarUpsert" || ws.fixture_note(path).is_ok_and(|p| p.is_file()) {
             return None;
@@ -673,12 +678,18 @@ impl Record {
             return None;
         }
         let status = self.data["status"].as_str().unwrap();
-        let goes = (status == "ready" || self.due()) && !self.uncertain(sim);
-        // A drain holds any other record until it is released.
-        let next = if status == "prepared" || goes {
-            "Put the note back at that path, run google drain, then move it again"
+        // Without the adapter no command that could be named here runs.
+        let next = if let Err(why) = sim.check_adapter() {
+            format!("{why}. Correct that first, then put the note back at that path")
         } else {
-            "Put the note back at that path and run google drain --dry-run, which shows how to release the record before a drain. Move the note again only when the record is synced"
+            let drain = if !sim.live() && self.check_replay(ws, sim, ledger, false).is_ok() {
+                "google drain"
+            } else {
+                "google drain --dry-run, which shows what the record needs before a drain"
+            };
+            format!(
+                "Put the note back at that path and run {drain}. Move the note again only when the record is synced"
+            )
         };
         Some(naming!(
             [path],
@@ -1344,6 +1355,7 @@ impl Record {
             Ledger::called(sim, r)?;
         }
         if self.link_retry(sim, ledger) {
+            Ledger::called(sim, r)?;
             bail!(
                 "saved event ID on {id} has no ledger entry or verified receipt. {}",
                 self.link_retry_guidance()
@@ -2087,7 +2099,7 @@ impl Holds {
                 holds.block_kind(ws, sim, record, &reason);
                 continue;
             }
-            let mut missing = record.missing_calendar_note(ws, sim);
+            let mut missing = record.missing_calendar_note(ws, sim, ledger);
             if missing.is_some() && r["status"] == "prepared" {
                 // Nothing was sent for it, so only the record itself waits.
                 if web.is_some()
@@ -2283,18 +2295,17 @@ impl Workspace {
         // refuses shows why instead.
         let mut refusals = BTreeMap::new();
         if !sim.live() && records.iter().any(|r| r.data["lastError"] == FAILED) {
-            let ledger = Ledger::load(self);
-            let holds = (ledger.as_ref().ok())
-                .map(|ledger| Holds::inspect(self, &sim, ledger, &records, &BTreeMap::new()));
+            // In the order of `google retry`, which needs the setting first.
+            let ledger = sim.check_adapter().and_then(|()| Ledger::load(self));
+            let checked = ledger.as_ref().map(|ledger| {
+                let holds = Holds::inspect(self, &sim, ledger, &records, &BTreeMap::new());
+                (ledger, holds)
+            });
             for r in records.iter().filter(|r| r.data["lastError"] == FAILED) {
-                // In the order of `google retry`, which needs the setting first.
-                let why = match (sim.check_adapter(), &ledger, &holds) {
-                    (Err(error), ..) => Some(Reason::of(&error)),
-                    (_, Ok(ledger), Some(holds)) => (self.check_release(&sim, ledger, holds, r))
-                        .err()
+                let why = match &checked {
+                    Ok((ledger, holds)) => (self.check_release(&sim, ledger, holds, r).err())
                         .map(|e| (holds.claims).reason(self, &sim, r, Reason::of(&e))),
-                    (_, Err(error), _) => Some(Reason::of(error)),
-                    _ => None,
+                    Err(error) => Some(Reason::of(error)),
                 };
                 if let Some(why) = why {
                     refusals.insert(r.id().to_owned(), format!("simulated failure. {why}"));
@@ -3121,7 +3132,7 @@ impl Workspace {
         // An explicit retry can release an empty-ID interruption, but
         // cannot erase the evidence of a saved ID awaiting its binding.
         if record.new_insert() && record.data["status"] == "syncing" {
-            if let Some(reason) = record.missing_calendar_note(self, sim) {
+            if let Some(reason) = record.missing_calendar_note(self, sim, ledger) {
                 bail!(reason);
             }
         } else if let Some(reason) = holds.reasons.get(record.id()) {
@@ -3338,6 +3349,8 @@ impl Workspace {
         }
         if record.link_retry(sim, ledger) {
             self.fixture_note(note)?;
+            // The guidance below ends in a retry, which refuses another calendar.
+            Ledger::called(sim, data)?;
             let reason = || {
                 naming!(
                     [note],
@@ -3456,7 +3469,7 @@ impl Workspace {
         }
         if record.calendar() {
             if receipt.is_none()
-                && let Some(reason) = record.missing_calendar_note(self, sim)
+                && let Some(reason) = record.missing_calendar_note(self, sim, ledger)
             {
                 bail!(reason);
             }
