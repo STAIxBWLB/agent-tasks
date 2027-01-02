@@ -58,9 +58,6 @@ const OUTBOX: &str = ".maru/today/outbox";
 /// Neither atask nor the desktop app reads it.
 const ENDED: &str = ".maru/today/outbox-ended";
 pub(crate) const FAILED: &str = "simulated failure. Run google retry with this id";
-/// The same failure of a record that `google retry` refuses as it is now.
-const NO_RETRY: &str =
-    "simulated failure. Run google drain --dry-run, which shows the next step of this record";
 const RELEASED_DELETE: &str = "previous outcome not recorded. Check the fixture before replay";
 
 /// That a person approved sending this record as it is: its intent, the time and
@@ -2254,16 +2251,26 @@ impl Workspace {
     pub fn status(&self) -> Result<Vec<Value>> {
         let sim = Simulation::open(self, false)?;
         let records = self.records()?;
-        // The fixture's own failure names a retry, which not every record takes.
-        let failed = |r: &&Record| !sim.live() && r.data["lastError"] == FAILED;
-        let mut retried = BTreeSet::new();
-        if records.iter().any(|r| failed(&r))
-            && let Ok(ledger) = Ledger::load(self)
-        {
-            let holds = Holds::inspect(self, &sim, &ledger, &records, &BTreeMap::new());
-            let taken = (records.iter().filter(failed))
-                .filter(|r| self.check_release(&sim, &ledger, &holds, r).is_ok());
-            retried.extend(taken.map(|r| r.id().to_owned()));
+        // The fixture's own failure names a retry. A record that `google retry`
+        // refuses shows why instead.
+        let mut refusals = BTreeMap::new();
+        if !sim.live() && records.iter().any(|r| r.data["lastError"] == FAILED) {
+            let ledger = Ledger::load(self);
+            let holds = (ledger.as_ref().ok())
+                .map(|ledger| Holds::inspect(self, &sim, ledger, &records, &BTreeMap::new()));
+            for r in records.iter().filter(|r| r.data["lastError"] == FAILED) {
+                let why = match (&ledger, &holds) {
+                    (Ok(ledger), Some(holds)) => (sim.check_adapter())
+                        .and_then(|()| self.check_release(&sim, ledger, holds, r))
+                        .err()
+                        .map(|e| (holds.claims).reason(self, &sim, r, Reason::of(&e))),
+                    (Err(error), _) => Some(Reason::of(error)),
+                    _ => None,
+                };
+                if let Some(why) = why {
+                    refusals.insert(r.id().to_owned(), format!("simulated failure. {why}"));
+                }
+            }
         }
         Ok(records
             .into_iter()
@@ -2277,14 +2284,14 @@ impl Workspace {
                         r.sends_when(&sim)
                     }
                 });
-                let retry = retried.contains(r.id());
+                let refusal = refusals.remove(r.id());
                 let v = r.data;
                 // The present wording, so that no live record tells its reader
                 // to retry. The two texts of a fixture run keep their cause.
                 let saved = &v["lastError"];
                 let error = saved.as_str().map(|e| match e {
                     FAILED | RELEASED_DELETE if sim.live() => e.split_once(". ").unwrap().0,
-                    FAILED if !retry => NO_RETRY,
+                    FAILED => refusal.as_deref().unwrap_or(FAILED),
                     _ => crate::provider::present_wording(e),
                 });
                 // A cause that names a retry gives no way on for a calendar change.
@@ -3764,8 +3771,9 @@ impl Workspace {
                             ". The file of the record was removed while the call ran and could not be written back to {}: {error}. No view shows this record now. Follow \"A record file that is gone after its call\" in docs/live-run.md before any other call",
                             record.path.display()
                         ),
-                        Left::Other(_) if !made && !refused => {
-                            ". The file of the record changed while the call ran, and the failure was written into its new state".into()
+                        // Written over below, see there.
+                        Left::Other(_) if !refused && matches!(called, Ok(Called::Failed { .. })) => {
+                            ". The file of the record changed while the call ran, and what was there was replaced by the record that was sent, with its failure. Find out whether the other change is still wanted".into()
                         }
                         _ => ". The file of the record changed while the call ran, so its new state was kept".into(),
                     };
@@ -3866,7 +3874,10 @@ impl Workspace {
                         record.save(self)?;
                     }
                     if !self.preview {
-                        sim.save()?;
+                        // Only this error is left to name a record that is gone.
+                        sim.save().with_context(|| {
+                            format!("the call of record {id} was made, and its result is not settled{file}")
+                        })?;
                     }
                     record.data["attempts"] = json!(
                         record.data["attempts"]
