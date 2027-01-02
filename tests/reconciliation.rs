@@ -13403,7 +13403,27 @@ mod gws_recovery {
                 let error = String::from_utf8_lossy(&out.stderr);
                 assert!(!out.status.success(), "{at}: {error}");
                 assert!(error.contains("may have been applied"), "{at}: {error}");
+                assert!(error.contains(&id), "{at}: {error}");
                 assert_eq!(fs::read_to_string(&other).unwrap(), broken, "{at}");
+                // The file in that place is not taken for the attempt.
+                shipped_refused(&full, STATUS, "does not hold the attempt of a call");
+                shipped_refused(
+                    &full,
+                    STATUS,
+                    other.with_extension("attempt").to_str().unwrap(),
+                );
+
+                // Nor can it be saved if the whole outbox cannot be reached.
+                let (_outer, lost) = copy(root);
+                let other = lost.join(record_path(&id));
+                write("path", other.to_str().unwrap());
+                let taken = format!("d=${{1%/*}}; mv \"$d\" \"$d.away\"; : > \"$d\"{UNKNOWN}");
+                write("during", &taken);
+                let out = cli(&lost, &drain).output().unwrap();
+                let error = String::from_utf8_lossy(&out.stderr);
+                assert!(!out.status.success(), "{at}: {error}");
+                assert!(error.contains("may have been applied"), "{at}: {error}");
+                assert!(error.contains(&id), "{at}: {error}");
                 write("path", file.to_str().unwrap());
                 write("during", &format!("cp \"$2\" \"$1\"{UNKNOWN}"));
 
@@ -13426,7 +13446,7 @@ mod gws_recovery {
 
                 // Also once the file can be read, and is approved, again.
                 let mut fresh = old.clone();
-                fresh["sendApproval"]["approvedAt"] = json!("2100-01-01T00:00:00Z");
+                fresh["sendApproval"]["approvedAt"] = json!(chrono::Utc::now().to_rfc3339());
                 let mut web = old.clone();
                 web["webActionId"] = json!("a-web-action");
                 let intent = name.split_once('=').unwrap().1;
@@ -13459,6 +13479,16 @@ mod gws_recovery {
                 }
                 stub.mode("ok");
 
+                // Only the attempt keeps the approved one from being sent.
+                let (_outer, control) = copy(root);
+                save(&control, &record_path(&id), &fresh);
+                fs::remove_file(control.join(record_path(&id)).with_extension("attempt")).unwrap();
+                let sent = call_count(&control);
+                let report = shipped(&control, &drain);
+                assert_eq!(report["synced"], json!([id]), "{at}: {report}");
+                assert_eq!(call_count(&control), sent + 1, "{at}");
+                let calls = call_count(root);
+
                 // The file proved to be one of the desktop app.
                 let (_outer, app) = copy(root);
                 let ended = app.join(".maru/today/outbox-ended");
@@ -13474,8 +13504,84 @@ mod gws_recovery {
                 stays(root, &id, "may or may not have been applied");
                 end_refused(root, &id, false, "");
                 ends(root, &id, true);
-                assert_eq!(call_count(root), calls + 1, "{at}");
+                assert_eq!(call_count(root), calls, "{at}");
             }
+        }
+    }
+
+    // Another program can write the file between two readings of it. Each text
+    // here is what one reading finds, and the record of the desktop is there
+    // after the last of them.
+    #[test]
+    fn a_record_of_the_desktop_that_appears_between_two_readings_is_kept() {
+        const UNKNOWN: &str = "; echo '{\"error\":{\"code\":500}}' >&2; exit 1";
+        for (end, readings) in [
+            (UNKNOWN, &["{"][..]),
+            (UNKNOWN, &["{", "{"]),
+            (UNKNOWN, &["{", "{", "{"]),
+            ("", &["{", "web", "{"]),
+        ] {
+            let at = format!("{end:?}, {readings:?}");
+            let stub = Stub::new();
+            let (tmp, id) = callable("task complete", &stub);
+            let root = tmp.path();
+            let name = approved(root, &id, &[]);
+            let file = root.join(record_path(&id));
+            let mut web = get(root, &record_path(&id));
+            web["webActionId"] = json!("a-web-action");
+            let web = web.to_string();
+            let dir = stub.dir.path();
+            for (name, text) in [
+                (
+                    "say",
+                    if end.is_empty() {
+                        json!({"id": parse(&web)["googleTaskId"]}).to_string()
+                    } else {
+                        String::new()
+                    },
+                ),
+                ("path", file.to_str().unwrap().to_owned()),
+                ("during", format!("ln -f \"${{2%/*}}/pipe0\" \"$1\"{end}")),
+                (&format!("pipe{}", readings.len()), web.clone()),
+            ] {
+                fs::write(dir.join(name), text).unwrap();
+            }
+            for n in 0..readings.len() {
+                let made = Command::new("mkfifo")
+                    .arg(dir.join(format!("pipe{n}")))
+                    .status();
+                assert!(made.unwrap().success());
+            }
+            stub.mode("during");
+            let report = std::thread::scope(|scope| {
+                scope.spawn(|| {
+                    for (n, text) in readings.iter().enumerate() {
+                        // Opens once the pipe is read, which ends after the next
+                        // file is in its place.
+                        let pipe = fs::File::options()
+                            .write(true)
+                            .open(dir.join(format!("pipe{n}")));
+                        let next = dir.join("next");
+                        fs::hard_link(dir.join(format!("pipe{}", n + 1)), &next).unwrap();
+                        fs::rename(next, &file).unwrap();
+                        let text = if *text == "web" { &web } else { *text };
+                        std::io::Write::write_all(&mut pipe.unwrap(), text.as_bytes()).unwrap();
+                    }
+                });
+                let out = cli(root, &[DRAIN, &["--", &name]].concat())
+                    .output()
+                    .unwrap();
+                // Take what the drain did not read.
+                while !fs::symlink_metadata(&file).unwrap().is_file() {
+                    fs::read(&file).unwrap();
+                }
+                out
+            });
+            let error = String::from_utf8_lossy(&report.stderr);
+            assert!(report.status.success(), "{at}: {error}");
+            let report = parse(&String::from_utf8_lossy(&report.stdout));
+            assert!(report["held"][&id].is_string(), "{at}: {report}");
+            assert_eq!(fs::read_to_string(&file).unwrap(), web, "{at}: {report}");
         }
     }
 

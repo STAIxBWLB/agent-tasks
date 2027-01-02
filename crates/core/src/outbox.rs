@@ -129,6 +129,23 @@ const OLD_FAILURE: &str = "previous attempt failed";
 /// The extension of a saved attempt whose record file could not be read.
 const ATTEMPT: &str = "attempt";
 
+/// The file of a record is there, but does not show whose record it is.
+struct Unreadable;
+
+/// The JSON object in a file, `None` if the file is gone. Another program can
+/// write it between two readings, so whose record it is and whether it can be
+/// read have to come from the same one.
+fn read_object(path: &Path) -> Result<Option<Value>, Unreadable> {
+    let text = match fs::read(path) {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        text => text.map_err(|_| Unreadable)?,
+    };
+    (serde_json::from_slice(&text).ok())
+        .filter(Value::is_object)
+        .map(Some)
+        .ok_or(Unreadable)
+}
+
 /// After `google confirm`, with the ID of the record.
 const SETTLE_AFTER: &str = "then google drain --dry-run --settle-only and google drain --settle-only with the name it shows for";
 
@@ -255,41 +272,28 @@ impl Record {
         if self.unchanged() {
             return true;
         }
-        let ours = match self.on_disk() {
-            Some(data) => {
-                let same =
-                    || crate::simulation::intent(&data) == crate::simulation::intent(&self.data);
-                let text = data.to_string();
-                text == before || made && same() && !self.taken_over()
+        let ours = match self.reread() {
+            Ok(Some(now)) => {
+                let same = || {
+                    crate::simulation::intent(&now.data) == crate::simulation::intent(&self.data)
+                };
+                now.text() == before || made && same() && !now.web_action()
             }
-            None => self.path.try_exists().is_ok_and(|exists| !exists),
+            Ok(None) => true,
+            Err(Unreadable) => false,
         };
         ours && self.save_result(ws).is_ok()
     }
 
-    /// The call used the approval up, also if the newer file still has it. No
+    /// The call used the approval up, also if this newer file still has it. No
     /// other can have been given: the drain holds the lock that `google approve`
     /// needs.
-    fn use_up(&self, ws: &Workspace) -> Result<()> {
-        let Some(mut data) = self.on_disk().filter(|_| !self.taken_over()) else {
-            return Ok(());
-        };
-        if (data.as_object_mut())
-            .and_then(|r| r.remove(SEND_APPROVAL))
-            .is_none()
-        {
+    fn use_up(mut self, ws: &Workspace) -> Result<()> {
+        let fields = self.data.as_object_mut().unwrap();
+        if fields.remove(SEND_APPROVAL).is_none() {
             return Ok(());
         }
-        let path = self.path.clone();
-        Record { path, data }.save(ws)
-    }
-
-    /// Whether the file has become the record of a desktop web action.
-    fn taken_over(&self) -> bool {
-        self.on_disk().is_some_and(|data| {
-            let path = self.path.clone();
-            Record { path, data }.web_action()
-        })
+        self.save(ws)
     }
 
     /// Refuses a record whose change is recorded as applied, also one that no
@@ -638,16 +642,21 @@ impl Record {
         }
     }
 
-    fn on_disk(&self) -> Option<Value> {
-        (fs::read(&self.path).ok())
-            .and_then(|text| serde_json::from_slice(&text).ok())
-            .filter(Value::is_object)
+    /// Two values are equal in any key order, and the intent is not, so states of
+    /// a record are compared by this.
+    fn text(&self) -> String {
+        self.data.to_string()
     }
 
-    /// Whether the file still holds this record. Two values are equal in any key
-    /// order, and the intent is not, so this compares their text.
+    /// The file as it is now, see `read_object`.
+    fn reread(&self) -> Result<Option<Record>, Unreadable> {
+        let path = self.path.clone();
+        Ok(read_object(&path)?.map(|data| Record { path, data }))
+    }
+
+    /// Whether the file still holds this record.
     fn unchanged(&self) -> bool {
-        self.on_disk().map(|now| now.to_string()) == Some(self.data.to_string())
+        matches!(self.reread(), Ok(Some(now)) if now.text() == self.text())
     }
 
     /// Why no confirmation is offered. The refusal can be one that a person can
@@ -2062,11 +2071,27 @@ impl Workspace {
             .context("cannot read outbox directory entry. Check fixture permissions")?;
         // Before any record is read: its own may still be unreadable.
         for path in entries.iter().map(|entry| entry.path()) {
-            ensure!(
-                path.extension().is_none_or(|e| e != ATTEMPT),
-                "the call of record {} may have been applied, but its file could not be read after the call. atask left that file as it was and saved the attempt in {}. Every google command and calendar sync are refused until you have followed \"A record file that could not be read after its call\" in docs/live-run.md",
-                path.file_stem().unwrap_or_default().display(),
-                path.display()
+            if path.extension().is_none_or(|e| e != ATTEMPT) {
+                continue;
+            }
+            let id = path.file_stem().unwrap_or_default().to_string_lossy();
+            // Another program can have put a file there, and then none was saved.
+            let saved = read_object(&path).ok().flatten().is_some_and(|saved| {
+                saved["id"].as_str() == Some(&*id) && saved["lastError"].is_string()
+            });
+            let found = if saved {
+                format!(
+                    "the call of record {id} may have been applied, but its file could not be read after the call. atask left that file as it was and saved the attempt in {}",
+                    path.display()
+                )
+            } else {
+                format!(
+                    "{} does not hold the attempt of a call, so atask cannot tell whether a call of record {id} may have been applied. Leave that file and the one of the record as they are",
+                    path.display()
+                )
+            };
+            bail!(
+                "{found}. Every google command and calendar sync are refused until you have followed \"A record file that could not be read after its call\" in docs/live-run.md"
             );
         }
         for entry in entries {
@@ -3670,17 +3695,20 @@ impl Workspace {
                         // one, the change could be sent twice. atask never sends
                         // or writes a record of the desktop.
                         let error = record.data["lastError"].as_str().unwrap_or_default();
-                        if replaced && (crate::provider::refused(error) || record.taken_over()) {
+                        let now = if replaced { record.reread() } else { Ok(None) };
+                        let web = matches!(&now, Ok(Some(now)) if now.web_action());
+                        if replaced && (crate::provider::refused(error) || web) {
                             let reason = format!(
                                 "{error}. The file of record {id} changed while the call ran, so its new state was kept"
                             );
-                            record.use_up(self)?;
+                            if let Ok(Some(now)) = now
+                                && !web
+                            {
+                                now.use_up(self)?;
+                            }
                             report.failed.retain(|failed| *failed != id);
                             report.held.insert(id, Reason::plain(reason));
-                        } else if replaced
-                            && record.on_disk().is_none()
-                            && record.path.try_exists()?
-                        {
+                        } else if now.is_err() {
                             // It may be one of the desktop.
                             record.save_apart()?;
                             if let Some(known) = report.called.get_mut(&id) {
