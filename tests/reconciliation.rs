@@ -3806,6 +3806,13 @@ fn a_failed_record_without_its_note_or_link_leads_to_the_view() {
         };
         assert!(why().contains(NEXT), "{}", why());
         assert!(!why().contains("google retry"), "{}", why());
+        if !saved.is_empty() {
+            // Linked, but not at the path to which the step sends the person.
+            put(root, MOVED, whole);
+            assert!(why().contains(NEXT), "{}", why());
+            assert!(!why().contains("google retry"), "{}", why());
+            fs::remove_file(root.join(MOVED)).unwrap();
+        }
         put(root, ONE, whole);
         save(root, &record_path("b"), &insert_record(false, "b", TWO));
         let retry = "run google retry a and google drain";
@@ -4298,7 +4305,7 @@ fn assert_prepared_hold(reason: &str, cause: &str) {
             && reason.contains("Reconcile the original note with the outbox")
             && reason.contains("Reset attempts to 0 and clear")
             && reason.contains("only after verifying the change was never sent")
-            && reason.contains("run google drain again")
+            && reason.contains(NEXT)
             && !reason.contains("instead of retry"),
         "{reason}"
     );

@@ -1304,7 +1304,7 @@ impl Record {
                         if sim.live() {
                             SHOW_NEXT
                         } else {
-                            "Then run google drain again"
+                            "Then run google drain --dry-run, which shows the next step"
                         }
                     )
                 }
@@ -1334,11 +1334,12 @@ impl Record {
             Ledger::called(sim, r)?;
         }
         if self.link_retry(sim, ledger) {
-            ensure!(
-                ledger.confirmed_owner(ws, sim, r).is_err(),
-                "a note links the saved event of record {id}, so a drain can update that event and google retry does not apply. Run google drain --dry-run, which shows what a drain does with the record"
-            );
-            bail!(self.link_retry_reason());
+            match ledger.confirmed_owner(ws, sim, r) {
+                Ok(_) => bail!(
+                    "a note links the saved event of record {id}, so a drain can update that event and google retry does not apply. Run google drain --dry-run, which shows what a drain does with the record"
+                ),
+                Err(error) => return Err(self.link_retry_reason().around(error)),
+            }
         }
         // A calendar approval follows a comparison with the event as it is now,
         // which holds whether or not an earlier call was applied. The one of a
@@ -1365,7 +1366,7 @@ impl Record {
         } else if self.uncertain(sim) {
             if self.effect_unrecorded() {
                 bail!(
-                    "uncertain or interrupted record {id} has no matching receipt. Reconcile the original fixture and restore its receipt before running google drain"
+                    "uncertain or interrupted record {id} has no matching receipt. Reconcile the original fixture and restore its receipt, then {VIEW_NEXT}"
                 );
             }
             // Provider output can contain private details. Point to the field
@@ -1383,7 +1384,7 @@ impl Record {
         }
         ensure!(
             !ledger.unbound(r),
-            "saved event ID on {id} has no matching receipt. Reconcile the event and restore its fixture receipt before running google drain"
+            "saved event ID on {id} has no matching receipt. Reconcile the event and restore its fixture receipt, then {VIEW_NEXT}"
         );
         ensure!(
             status != "syncing" || error.is_empty(),
@@ -1401,10 +1402,12 @@ impl Record {
             self.check_offer(ws, sim, ledger)?;
             // With its note put back or linked again, the outbox is another one.
             let in_place = match r["op"].as_str() {
-                Some("upsert") if !self.new_insert() => ws.task_linked(r),
                 Some("upsert" | "calendarUpsert") => {
                     let path = r["taskPath"].as_str().unwrap();
                     ws.fixture_note(path).is_ok_and(|p| p.is_file())
+                        && (self.calendar()
+                            || self.new_insert()
+                            || ws.task_note(path).is_ok_and(|doc| links_task(&doc, r)))
                 }
                 _ => true,
             };
@@ -1429,6 +1432,13 @@ impl Record {
         }
         Ok(())
     }
+}
+
+/// Whether this note has the task of the record.
+fn links_task(doc: &Document, record: &Value) -> bool {
+    let (id, list) = (&record["googleTaskId"], &record["googleTaskListId"]);
+    text(doc, "googleTaskId").as_deref() == id.as_str()
+        && task_list(text(doc, "googleTaskListId").as_deref()) == task_list(list.as_str())
 }
 
 /// Whether this can be an ID of Google. A quoted one is malformed.
@@ -2079,7 +2089,7 @@ impl Holds {
                 // blocked until the binding is durable, in either ID order.
                 let reason = match ws.preflight(sim, ledger, record) {
                     Ok(_) => Reason::plain(format!(
-                        "Run google drain again after the event on {id} is bound"
+                        "Run google drain --dry-run again after the event on {id} is bound"
                     )),
                     Err(error) => {
                         let reason = Reason::of(&error);
@@ -2136,7 +2146,7 @@ impl Holds {
                 {
                     naming!(
                         [path],
-                        "saved task ID {} has no live link or receipt. Restore the matching receipt and run google drain. Without one, find the original note and put it back at {path:?} if it moved. If it has no googleTaskId, names no list or the record's (@default when that has none) and no other note carries this ID, put the ID back on it, with the record's googleTaskListId if it has one, and {VIEW_NEXT}. If it has a different ID or list, or another note carries this one or is at that path, stop: keep the record held and reconcile both",
+                        "saved task ID {} has no live link or receipt. Restore the matching receipt and {VIEW_NEXT}. Without one, find the original note and put it back at {path:?} if it moved. If it has no googleTaskId, names no list or the record's (@default when that has none) and no other note carries this ID, put the ID back on it, with the record's googleTaskListId if it has one, and {VIEW_NEXT}. If it has a different ID or list, or another note carries this one or is at that path, stop: keep the record held and reconcile both",
                         r["googleTaskId"]
                     )
                 } else {
@@ -2149,7 +2159,7 @@ impl Holds {
                         },
                         Ok(None) => ws.next_step(sim, ledger, record).unwrap_or_else(|| naming!(
                             [path],
-                            "Check the saved task link at {path:?} and rerun google drain after binding"
+                            "Check the saved task link at {path:?} and run google drain --dry-run again after binding"
                         )),
                     }
                 };
@@ -2396,11 +2406,7 @@ impl Workspace {
     // ID names one task only within its list, and no list is the default one, as
     // in `validate_task`.
     fn task_linked(&self, record: &Value) -> bool {
-        let (id, list) = (&record["googleTaskId"], &record["googleTaskListId"]);
-        let links = |doc: &Document| {
-            text(doc, "googleTaskId").as_deref() == id.as_str()
-                && task_list(text(doc, "googleTaskListId").as_deref()) == task_list(list.as_str())
-        };
+        let links = |doc: &Document| links_task(doc, record);
         if self.nested {
             let notes = (self.on_disk.tasks).get_or_init(|| self.task_notes());
             let mut docs = notes
@@ -3348,7 +3354,7 @@ impl Workspace {
                         .as_str()
                         .and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok())
                         .is_some_and(|t| t <= Utc::now()),
-                "confirmed update is not due or has an invalid retry time. Check nextRetryAt and run google drain when due"
+                "confirmed update is not due or has an invalid retry time. Check nextRetryAt and {VIEW_NEXT}"
             );
             return Ok(Replay::LinkedPatch(owner));
         }
