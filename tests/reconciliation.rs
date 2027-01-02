@@ -13483,10 +13483,13 @@ mod gws_recovery {
             fs::write(root.join(RECEIPTS), text).unwrap();
         };
         // The same key in two objects is no repetition.
-        file(&format!(
-            r#""receipts":{{"x":{receipt},"y":{receipt}}},{used}"#
-        ));
-        shipped(root, VIEW);
+        for rest in [
+            format!(r#""receipts":{{"x":{receipt},"y":{receipt}}},{used}"#),
+            format!(r#""receipts":{{}},{used},"more":[{{"k":1}},{{"k":1}}]"#),
+        ] {
+            file(&rest);
+            shipped(root, VIEW);
+        }
         for rest in [
             format!(r#""receipts":{{}},{used},"usedApprovals":{{}}"#),
             format!(r#""receipts":{{}},{used},"used\u0041pprovals":{{}}"#),
@@ -13494,6 +13497,7 @@ mod gws_recovery {
             format!(r#""receipts":{{"x":{receipt}}},{used},"receipts":{{}}"#),
             format!(r#""receipts":{{"x":{receipt},"x":{receipt}}},{used}"#),
             format!(r#""receipts":{{"x":{{"intent":"i","result":"r","result":"s"}}}},{used}"#),
+            format!(r#""receipts":{{}},{used},"more":[{{"k":1,"k":1}}]"#),
         ] {
             file(&rest);
             shipped_refused(root, VIEW, "names a key twice");
