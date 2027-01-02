@@ -13495,6 +13495,8 @@ mod gws_recovery {
             format!(r#""receipts":{{}},{used},"used\u0041pprovals":{{}}"#),
             format!(r#""receipts":{{}},"usedApprovals":{{"x":"{at}","x":"{at}"}}"#),
             format!(r#""receipts":{{"x":{receipt}}},{used},"receipts":{{}}"#),
+            format!(r#""receipts":{{"x":{receipt}}},{used},"receipts":null"#),
+            format!(r#""receipts":{{}},{used},"schema":"atask.gws-receipts.v2""#),
             format!(r#""receipts":{{"x":{receipt},"x":{receipt}}},{used}"#),
             format!(r#""receipts":{{"x":{{"intent":"i","result":"r","result":"s"}}}},{used}"#),
             format!(r#""receipts":{{}},{used},"more":[{{"k":1,"k":1}}]"#),

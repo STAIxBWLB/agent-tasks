@@ -210,12 +210,12 @@ impl Gws {
                     "invalid gws receipt file. Restore .maru/today/gws-receipts.json from backup before replay",
                 )?;
                 ensure!(
-                    v["schema"] == SCHEMA && v["receipts"].is_object(),
-                    "unknown gws receipt schema. Restore .maru/today/gws-receipts.json before replay"
-                );
-                ensure!(
                     !serde_json::from_slice::<Repeated>(&raw)?.any,
                     "the gws receipt file names a key twice, and only the last one would count. Before replay, repair .maru/today/gws-receipts.json as \"Rules for every live drain\" in docs/live-run.md says"
+                );
+                ensure!(
+                    v["schema"] == SCHEMA && v["receipts"].is_object(),
+                    "unknown gws receipt schema. Restore .maru/today/gws-receipts.json before replay"
                 );
                 // Only older versions leave no such key. One that cannot be read
                 // must not let an approval count twice.
