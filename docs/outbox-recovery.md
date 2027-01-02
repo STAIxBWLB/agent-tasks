@@ -266,7 +266,7 @@ before the ledger is saved. Both windows must converge on the same ID.
 | S01 | calendarUpsert | ready | - | - | U | timed, unlinked | held | 0 | same | Offline, no owner or receipt |
 | S02 | calendarUpsert | syncing | - | - | U | timed, unlinked | held | 0 | same | Offline, legacy interruption |
 | S03 | calendarUpsert | authBlocked | - | - | U | timed, unlinked | held | 0 | same | Attempt, no release or receipt |
-| S04 | calendarUpsert | retryNeeded | - | - | U | timed, unlinked, no retry time | held | 0 | same | **Q1**, link U on the owner to reach S33. If U belongs elsewhere, clear the ID, then run `google retry` and `google drain` because the record is not due |
+| S04 | calendarUpsert | retryNeeded | - | - | U | timed, unlinked, no retry time | held | 0 | same | **Q1**, link U on the owner to reach S33. If U belongs elsewhere, clear the ID and look at `google drain --dry-run`, which names `google retry` if nothing else holds the record |
 | S05 | calendarUpsert | retryNeeded | writeback | - | U | timed, unlinked, due | held | 0 | same | **Q1**, link U to reach S13. If U belongs elsewhere, verify the provider has no event for this note before clearing both the ID and marker |
 | S06 | calendarUpsert | syncing | unknown | - | U | timed, unlinked | held | 0 | same | Attempt, marker precedes dispatch |
 | S07 | calendarUpsert | authBlocked | unknown | - | U | timed, unlinked | held | 0 | same | Attempt, recovered unknown outcome |

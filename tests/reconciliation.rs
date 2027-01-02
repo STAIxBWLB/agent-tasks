@@ -3779,6 +3779,42 @@ fn task_retry_requires_a_link_for_an_interrupted_saved_id() {
     assert_eq!(get(root, STATE)["tasks"].as_object().unwrap().len(), 2);
 }
 
+// Issue #94: with the link back "b" is no longer held, so the next drain would send
+// it too. The view has to show that first.
+#[test]
+fn a_failed_record_without_its_note_or_link_leads_to_the_view() {
+    for saved in ["saved", ""] {
+        let tmp = pair();
+        let root = tmp.path();
+        let whole = if saved.is_empty() {
+            "---\ntitle: T\n---\n"
+        } else {
+            "---\ngoogleTaskId: saved\ngoogleTaskListId: resolved\n---\n"
+        };
+        put(root, ONE, "---\ntitle: T\n---\n");
+        if saved.is_empty() {
+            fs::remove_file(root.join(ONE)).unwrap();
+        }
+        let mut a = insert_record(false, "a", ONE);
+        a["status"] = json!("retryNeeded");
+        a["attempts"] = json!(1);
+        a["googleTaskId"] = json!(saved);
+        save(root, &record_path("a"), &a);
+        let why = || {
+            let view = ok(root, VIEW);
+            view["records"][0]["reason"].as_str().unwrap().to_owned()
+        };
+        assert!(why().contains(NEXT), "{}", why());
+        assert!(!why().contains("google retry"), "{}", why());
+        put(root, ONE, whole);
+        save(root, &record_path("b"), &insert_record(false, "b", TWO));
+        let retry = "run google retry a and google drain";
+        assert!(why().contains(retry), "{}", why());
+        ok(root, &["google", "retry", "a"]);
+        assert_eq!(viewed_drain(root, &[])["synced"], json!(["a", "b"]));
+    }
+}
+
 #[test]
 fn unfinished_inserts_do_not_block_other_kinds_updates_or_deletes() {
     for calendar in [false, true] {

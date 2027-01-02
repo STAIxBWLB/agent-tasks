@@ -1399,10 +1399,23 @@ impl Record {
             );
         } else if status != "ready" && !self.due() {
             self.check_offer(ws, sim, ledger)?;
+            // With its note put back or linked again, the outbox is another one.
+            let in_place = match r["op"].as_str() {
+                Some("upsert") if !self.new_insert() => ws.task_linked(r),
+                Some("upsert" | "calendarUpsert") => {
+                    let path = r["taskPath"].as_str().unwrap();
+                    ws.fixture_note(path).is_ok_and(|p| p.is_file())
+                }
+                _ => true,
+            };
+            let next = if in_place {
+                format!("run {} and google drain", self.retry_command())
+            } else {
+                VIEW_NEXT.to_owned()
+            };
             bail!(
-                "record {id} is {status} and has no receipt. Inspect it with google status. Verify no effect was committed, then {}run {} and google drain",
-                self.note_check(),
-                self.retry_command()
+                "record {id} is {status} and has no receipt. Inspect it with google status. Verify no effect was committed, then {}{next}",
+                self.note_check()
             );
         }
         Ok(None)
