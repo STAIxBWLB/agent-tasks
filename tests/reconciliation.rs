@@ -1644,7 +1644,17 @@ fn no_retry_is_offered_for_an_insert_that_names_its_calendar_by_a_key() {
         let view = ok(root, VIEW);
         let why = view["records"][0]["reason"].as_str().unwrap();
         assert!(why.contains("google retry"), "{why}");
+        let shown = || {
+            ok(root, STATUS)[0]["lastError"]
+                .as_str()
+                .unwrap()
+                .to_owned()
+        };
+        assert_eq!(shown(), error);
         config(root, &renamed(CONFIG));
+        assert!(!shown().contains("google retry"), "{}", shown());
+        let cause = error.split(". ").next().unwrap();
+        assert!(shown().starts_with(cause), "{}", shown());
         let report = held(root, "a", "names its calendar by the key");
         let why = report["held"]["a"].as_str().unwrap();
         assert!(!why.contains("google retry"), "{why}");
@@ -12636,6 +12646,22 @@ mod gws_recovery {
             save(&root, &record_path(&id), &before);
             not_approved(&root, &id, &[], why);
         }
+        // Each note and its calendar, not only those of the first one.
+        let (_outer, root) = copy(template);
+        let calendar = "calendarId: other";
+        assert!(foreign.contains(calendar), "{foreign}");
+        put(&root, ONE, &foreign);
+        put(&root, TWO, &foreign.replace(calendar, "calendarId: third"));
+        let whys = [(ONE, "other"), (TWO, "third")].map(|(path, on)| {
+            format!("at {path:?} targets another calendar: the note names {on:?}")
+        });
+        for why in &whys {
+            stays(&root, &id, why);
+        }
+        save(&root, &record_path(&id), &before);
+        for why in &whys {
+            not_approved(&root, &id, &[], why);
+        }
         // Neither does another event of the path.
         let (_outer, root) = copy(template);
         put(&root, ONE, &foreign);
@@ -13231,7 +13257,9 @@ mod gws_recovery {
                         assert_eq!(after, kept, "{at}");
                         assert_eq!(report["failed"], json!([]), "{at}: {report}");
                         let why = report["held"][&id].as_str().unwrap();
-                        assert!(why.contains("changed while the call ran"), "{at}: {why}");
+                        // "Sending one record" in docs/live-run.md goes by these words.
+                        let kept = "changed while the call ran, so its new state was kept";
+                        assert!(why.contains(kept), "{at}: {why}");
                         assert_eq!(why.contains("rejected"), end == REFUSED, "{at}: {why}");
                     } else {
                         // What is left is the result, and nothing allows a call.
@@ -13426,7 +13454,15 @@ mod gws_recovery {
                 synced["status"] = json!("synced");
                 synced["lastError"] = json!(marker);
                 let place = other.with_extension("attempt");
-                for odd in [&json!({"id": id, "lastError": marker}), &old, &synced] {
+                let mut foreign = synced.clone();
+                foreign["status"] = json!("authBlocked");
+                foreign["webActionId"] = json!("a-web-action");
+                for odd in [
+                    &json!({"id": id, "lastError": marker}),
+                    &old,
+                    &synced,
+                    &foreign,
+                ] {
                     fs::write(&place, odd.to_string()).unwrap();
                     shipped_refused(&full, STATUS, "does not hold the attempt of a call");
                 }
@@ -13582,6 +13618,79 @@ mod gws_recovery {
             assert_eq!(attempt.exists(), !end.is_empty(), "{end:?}: {report}");
             let receipt = &get(root, RECEIPTS)["receipts"][&id];
             assert_eq!(receipt.is_object(), end.is_empty(), "{end:?}: {report}");
+        }
+    }
+
+    // No view shows a record whose file is gone, so the drain has to say it all.
+    #[test]
+    fn a_record_that_cannot_be_written_back_is_named_with_its_file() {
+        const REFUSED: &str = "; echo '{\"error\":{\"code\":400}}' >&2; exit 1";
+        for (op, end) in [
+            ("task complete", ""),
+            ("task complete", REFUSED),
+            ("calendar insert", ""),
+        ] {
+            let at = format!("{op}, {end:?}");
+            let stub = Stub::new();
+            let (tmp, id) = callable(op, &stub);
+            let root = tmp.path();
+            if op == "calendar insert" {
+                put_plan_approval(root, &id);
+            } else {
+                approved(root, &id, &[]);
+            }
+            let name = name_of(root, &id);
+            let file = root.join(record_path(&id));
+            let folder = file.parent().unwrap();
+            let before = get(root, &record_path(&id));
+            let mode = |mode| {
+                let mode = std::os::unix::fs::PermissionsExt::from_mode(mode);
+                fs::set_permissions(folder, mode).unwrap();
+            };
+            let say = if end.is_empty() {
+                json!({"id": SENT}).to_string()
+            } else {
+                String::new()
+            };
+            for (name, text) in [
+                ("say", say),
+                ("note", String::new()),
+                ("path", file.to_str().unwrap().to_owned()),
+                ("during", format!("rm \"$1\"; chmod 500 \"${{1%/*}}\"{end}")),
+            ] {
+                fs::write(stub.dir.path().join(name), text).unwrap();
+            }
+            stub.mode("during");
+            let calls = call_count(root);
+            let report = run(root, &[DRAIN, &["--", &name]].concat());
+            let writable = fs::write(folder.join("probe"), "").is_ok();
+            mode(0o700);
+            if writable {
+                return; // root writes into every folder
+            }
+            assert!(!file.exists(), "{at}: {report}");
+            let why = report["held"][&id].as_str().unwrap();
+            for part in [
+                "could not be written back",
+                file.to_str().unwrap(),
+                "A record file that is gone after its call",
+            ] {
+                assert!(why.contains(part), "{at}: {why}");
+            }
+            assert!(!why.contains("google drain"), "{at}: {why}");
+            assert_eq!(why.contains("rejected"), !end.is_empty(), "{at}: {why}");
+
+            // The guide: the copy from before the drain is put back.
+            save(root, &record_path(&id), &before);
+            stub.mode("ok");
+            if end.is_empty() {
+                let settle = [DRAIN, &["--settle-only", "--", &name]].concat();
+                let report = shipped(root, &settle);
+                assert_eq!(report["synced"], json!([id]), "{at}: {report}");
+            } else {
+                stays(root, &id, "may or may not have been applied");
+            }
+            assert_eq!(call_count(root), calls + 1, "{at}");
         }
     }
 

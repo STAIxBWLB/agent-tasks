@@ -58,6 +58,9 @@ const OUTBOX: &str = ".maru/today/outbox";
 /// Neither atask nor the desktop app reads it.
 const ENDED: &str = ".maru/today/outbox-ended";
 pub(crate) const FAILED: &str = "simulated failure. Run google retry with this id";
+/// The same failure of a record that `google retry` refuses as it is now.
+const NO_RETRY: &str =
+    "simulated failure. Run google drain --dry-run, which shows the next step of this record";
 const RELEASED_DELETE: &str = "previous outcome not recorded. Check the fixture before replay";
 
 /// That a person approved sending this record as it is: its intent, the time and
@@ -177,6 +180,8 @@ enum Left {
     Other(Value),
     /// It does not show whose record it is.
     Unclear,
+    /// Nothing, and the record could not be written back, for this cause.
+    Lost(String),
 }
 
 fn web_action(data: &Value) -> bool {
@@ -315,6 +320,7 @@ impl Record {
     fn saved_attempt(&self) -> bool {
         self.effect_unrecorded()
             && self.data["status"] == "authBlocked"
+            && !self.web_action()
             && self.data[SEND_APPROVAL].is_null()
     }
 
@@ -403,7 +409,13 @@ impl Record {
             Left::Gone => self.restore(),
             left => return left,
         };
-        written.map_or(Left::Unclear, |()| Left::Ours)
+        match written {
+            Ok(()) => Left::Ours,
+            Err(error) if matches!(read_regular(&self.path), Ok(None)) => {
+                Left::Lost(error.root_cause().to_string())
+            }
+            Err(_) => Left::Unclear,
+        }
     }
 
     /// The call used the approval up, also if this newer file still has it. No
@@ -2241,8 +2253,19 @@ impl Workspace {
 
     pub fn status(&self) -> Result<Vec<Value>> {
         let sim = Simulation::open(self, false)?;
-        Ok(self
-            .records()?
+        let records = self.records()?;
+        // The fixture's own failure names a retry, which not every record takes.
+        let failed = |r: &&Record| !sim.live() && r.data["lastError"] == FAILED;
+        let mut retried = BTreeSet::new();
+        if records.iter().any(|r| failed(&r))
+            && let Ok(ledger) = Ledger::load(self)
+        {
+            let holds = Holds::inspect(self, &sim, &ledger, &records, &BTreeMap::new());
+            let taken = (records.iter().filter(failed))
+                .filter(|r| self.check_release(&sim, &ledger, &holds, r).is_ok());
+            retried.extend(taken.map(|r| r.id().to_owned()));
+        }
+        Ok(records
             .into_iter()
             .map(|r| {
                 let file = r.path.display().to_string();
@@ -2254,12 +2277,14 @@ impl Workspace {
                         r.sends_when(&sim)
                     }
                 });
+                let retry = retried.contains(r.id());
                 let v = r.data;
                 // The present wording, so that no live record tells its reader
                 // to retry. The two texts of a fixture run keep their cause.
                 let saved = &v["lastError"];
                 let error = saved.as_str().map(|e| match e {
                     FAILED | RELEASED_DELETE if sim.live() => e.split_once(". ").unwrap().0,
+                    FAILED if !retry => NO_RETRY,
                     _ => crate::provider::present_wording(e),
                 });
                 // A cause that names a retry gives no way on for a calendar change.
@@ -3048,12 +3073,13 @@ impl Workspace {
             })
     }
 
-    fn release(
+    /// Every check of `google retry`, which also decides whether it is offered.
+    fn check_release(
         &self,
         sim: &Simulation,
         ledger: &Ledger,
         holds: &Holds,
-        record: &mut Record,
+        record: &Record,
     ) -> Result<()> {
         record.check_replay(self, sim, ledger, true)?;
         // An explicit retry can release an empty-ID interruption, but
@@ -3077,6 +3103,17 @@ impl Workspace {
         if record.calendar() {
             ledger.authorize(self, sim, &record.data, None)?;
         }
+        Ok(())
+    }
+
+    fn release(
+        &self,
+        sim: &Simulation,
+        ledger: &Ledger,
+        holds: &Holds,
+        record: &mut Record,
+    ) -> Result<()> {
+        self.check_release(sim, ledger, holds, record)?;
         let r = &mut record.data;
         // An imported interruption may have zero attempts. An explicit retry
         // must not turn it into a delete eligible for automatic removal.
@@ -3507,6 +3544,8 @@ impl Workspace {
         };
         let mut report = DrainReport::default();
         let mut not_started = Vec::new();
+        // Records whose file is gone, so that no view shows them.
+        let mut lost = BTreeSet::new();
         // The first record whose file another program changed during its call.
         let mut overtaken: Option<String> = None;
         let mut holds = Holds::default();
@@ -3710,19 +3749,32 @@ impl Workspace {
                     if replaced {
                         overtaken = Some(id.clone());
                     }
-                    let known = match &called {
-                        Ok(Called::Failed { error, .. }) => crate::provider::outcome(error),
+                    let (known, refused) = match &called {
+                        Ok(Called::Failed { error, .. }) => (
+                            crate::provider::outcome(error),
+                            crate::provider::refused(error),
+                        ),
                         // Only a failed settlement holds the record now.
-                        _ => Some(SETTLEMENT_FAILED),
+                        _ => (Some(SETTLEMENT_FAILED), false),
                     };
+                    // What became of the file, for the report.
+                    let file = match &left {
+                        Left::Ours => String::new(),
+                        Left::Lost(error) => format!(
+                            ". The file of the record was removed while the call ran and could not be written back to {}: {error}. No view shows this record now. Follow \"A record file that is gone after its call\" in docs/live-run.md before any other call",
+                            record.path.display()
+                        ),
+                        Left::Other(_) if !made && !refused => {
+                            ". The file of the record changed while the call ran, and the failure was written into its new state".into()
+                        }
+                        _ => ". The file of the record changed while the call ran, so its new state was kept".into(),
+                    };
+                    if matches!(left, Left::Lost(_)) {
+                        lost.insert(id.clone());
+                    }
                     match known {
                         Some(known) => {
-                            let also = if replaced {
-                                ". The file of the record changed while the call ran"
-                            } else {
-                                ""
-                            };
-                            report.called.insert(id.clone(), format!("{known}{also}"));
+                            report.called.insert(id.clone(), format!("{known}{file}"));
                         }
                         None => not_started.push(id.clone()),
                     }
@@ -3781,14 +3833,11 @@ impl Workspace {
                         // one, the change could be sent twice. atask never sends
                         // or writes a record of the desktop.
                         let error = record.data["lastError"].as_str().unwrap_or_default();
-                        let refused = crate::provider::refused(error);
                         match left {
                             // The file was written back, or never changed.
                             Left::Ours => record.save_result(self)?,
                             left if refused || left == Left::Web => {
-                                let reason = format!(
-                                    "{error}. The file of record {id} changed while the call ran, so its new state was kept"
-                                );
+                                let reason = format!("{error}{file}");
                                 if let Left::Other(data) = left {
                                     let path = record.path.clone();
                                     Record { path, data }.use_up(self)?;
@@ -3800,9 +3849,11 @@ impl Workspace {
                             _ => {
                                 // It may be one of the desktop.
                                 record.save_apart()?;
-                                if let Some(known) = report.called.get_mut(&id) {
-                                    known.push_str(", and it could not be read or written back. What is there was left as it is, and the attempt was saved beside it, so the next command is refused and names the section of docs/live-run.md to follow");
-                                }
+                                lost.remove(&id);
+                                let known = crate::provider::outcome(error).unwrap_or(error);
+                                report.called.insert(id.clone(), format!(
+                                    "{known}. The file of the record changed while the call ran, and it could not be read or written back. What is there was left as it is, and the attempt was saved beside it, so the next command is refused and names the section of docs/live-run.md to follow"
+                                ));
                             }
                         }
                         continue;
@@ -3946,7 +3997,13 @@ impl Workspace {
             .collect();
         let outdated = sim.live() && !self.preview && !report.called.is_empty();
         for (id, reason) in &mut report.held {
-            if let Some(claim) = claimed.remove(id) {
+            let claim = claimed.remove(id);
+            if lost.contains(id) {
+                // No view shows it, so this stays also beside a claim.
+                let told = report.called.get(id).map_or(reason.as_str(), |known| known);
+                let claim = claim.map_or(String::new(), |claim| format!(". {claim}"));
+                *reason = Reason::plain(format!("{told}{claim}"));
+            } else if let Some(claim) = claim {
                 *reason = claim;
             } else if outdated {
                 let after = after_a_call(id);
@@ -4067,7 +4124,7 @@ fn one_reading_says_what_a_call_left() {
         assert_eq!(fs::read_to_string(&path).ok().as_deref(), text);
     }
     fs::remove_dir_all(dir.path()).unwrap();
-    assert_eq!(record.write_back(&ws, Left::Gone), Left::Unclear);
+    assert!(matches!(record.write_back(&ws, Left::Gone), Left::Lost(_)));
     assert!(!dir.path().exists());
 }
 

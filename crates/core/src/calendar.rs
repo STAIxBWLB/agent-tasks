@@ -1148,15 +1148,24 @@ fn check_calendars(
     id: &str,
     dest: &str,
 ) -> Result<()> {
-    for (path, doc) in linked {
-        if let Some(named) = calendar(doc).filter(|c| !sim.matches_calendar(c, dest)) {
-            bail!(naming!(
-                [path],
-                "event {id} at {path:?} targets another calendar: the note names {named:?}, and the change is for {dest:?}. Check the destination before replay"
-            ));
-        }
+    // Each of them has to be put right, so none is left out.
+    let others: Vec<_> = (linked.iter())
+        .filter_map(|(path, doc)| Some((path, calendar(doc)?)))
+        .filter(|(_, named)| !sim.matches_calendar(named, dest))
+        .collect();
+    if others.is_empty() {
+        return Ok(());
     }
-    Ok(())
+    let named: Vec<_> = (others.iter())
+        .map(|(path, named)| {
+            format!("event {id} at {path:?} targets another calendar: the note names {named:?}")
+        })
+        .collect();
+    bail!(naming!(
+        others.iter().map(|(path, _)| path.as_str()),
+        "{}, and the change is for {dest:?}. Check the destination before replay",
+        named.join("; ")
+    ))
 }
 
 // Both a linked retry and a moved receipt need a unique, live backref.
