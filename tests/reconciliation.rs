@@ -13360,7 +13360,7 @@ mod gws_recovery {
     #[test]
     #[cfg_attr(not(debug_assertions), ignore = "needs the test switch")]
     fn an_unreadable_record_file_is_kept_after_an_unknown_outcome() {
-        const KEPT: &str = "its file could not be read after the call";
+        const KEPT: &str = "its file could not be read or written back after the call";
         const UNKNOWN: &str = "; echo '{\"error\":{\"code\":500}}' >&2; exit 1";
         for op in [
             "task insert",
@@ -13583,6 +13583,10 @@ mod gws_recovery {
                         let pipe = fs::File::options()
                             .write(true)
                             .open(dir.join(format!("pipe{n}")));
+                        // If atask wrote the file in the meantime, that stays.
+                        if fs::symlink_metadata(&file).unwrap().is_file() {
+                            break;
+                        }
                         let next = dir.join("next");
                         fs::hard_link(dir.join(format!("pipe{}", n + 1)), &next).unwrap();
                         fs::rename(next, &file).unwrap();
@@ -13844,7 +13848,11 @@ mod gws_recovery {
                     let receipt = &get(root, RECEIPTS)["receipts"][task]["result"];
                     if end == BROKEN {
                         assert!(receipt.is_null(), "{receipt}");
-                        shipped_refused(root, VIEW, "could not be read after the call");
+                        shipped_refused(
+                            root,
+                            VIEW,
+                            "could not be read or written back after the call",
+                        );
                     } else {
                         assert_eq!(receipt, "task-new");
                     }
