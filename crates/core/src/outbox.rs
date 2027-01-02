@@ -126,6 +126,9 @@ pub(crate) enum Replay {
 /// nothing was applied, but a live call may have been.
 const OLD_FAILURE: &str = "previous attempt failed";
 
+/// The extension of a saved attempt whose record file could not be read.
+const ATTEMPT: &str = "attempt";
+
 /// After `google confirm`, with the ID of the record.
 const SETTLE_AFTER: &str = "then google drain --dry-run --settle-only and google drain --settle-only with the name it shows for";
 
@@ -228,6 +231,20 @@ impl Record {
         }
         atomic(&self.path, &serde_json::to_vec_pretty(&self.data)?, true)
             .context("the file of this record was removed while its call ran and cannot be written back. Check permissions and inspect google status before retrying")
+    }
+
+    /// Save beside the file of this record, which another program left so that
+    /// it does not show whose record it is. `Workspace::records` refuses the
+    /// outbox until a person has settled that.
+    fn save_apart(&self) -> Result<()> {
+        let path = self.path.with_extension(ATTEMPT);
+        atomic(&path, &serde_json::to_vec_pretty(&self.data)?, true).with_context(|| {
+            format!(
+                "the call of record {} may have been applied, but its file cannot be read after the call, and the attempt cannot be saved in {}. Check permissions, leave the file as it is and make no other call until you know what this one did",
+                self.id(),
+                path.display()
+            )
+        })
     }
 
     /// Whether the file still holds this record after its call. One that is gone,
@@ -622,7 +639,9 @@ impl Record {
     }
 
     fn on_disk(&self) -> Option<Value> {
-        (fs::read(&self.path).ok()).and_then(|text| serde_json::from_slice(&text).ok())
+        (fs::read(&self.path).ok())
+            .and_then(|text| serde_json::from_slice(&text).ok())
+            .filter(Value::is_object)
     }
 
     /// Whether the file still holds this record. Two values are equal in any key
@@ -2037,11 +2056,20 @@ impl Workspace {
         if !dir.try_exists()? {
             return Ok(records);
         }
-        for item in
-            fs::read_dir(dir).context("cannot list outbox. Check .maru/today/outbox permissions")?
-        {
-            let entry =
-                item.context("cannot read outbox directory entry. Check fixture permissions")?;
+        let entries = fs::read_dir(dir)
+            .context("cannot list outbox. Check .maru/today/outbox permissions")?
+            .collect::<std::io::Result<Vec<_>>>()
+            .context("cannot read outbox directory entry. Check fixture permissions")?;
+        // Before any record is read: its own may still be unreadable.
+        for path in entries.iter().map(|entry| entry.path()) {
+            ensure!(
+                path.extension().is_none_or(|e| e != ATTEMPT),
+                "the call of record {} may have been applied, but its file could not be read after the call. atask left that file as it was and saved the attempt in {}. Every google command and calendar sync are refused until you have followed \"A record file that could not be read after its call\" in docs/live-run.md",
+                path.file_stem().unwrap_or_default().display(),
+                path.display()
+            );
+        }
+        for entry in entries {
             let path = entry.path();
             if path.extension().is_none_or(|e| e != "json") {
                 continue;
@@ -3649,6 +3677,15 @@ impl Workspace {
                             record.use_up(self)?;
                             report.failed.retain(|failed| *failed != id);
                             report.held.insert(id, Reason::plain(reason));
+                        } else if replaced
+                            && record.on_disk().is_none()
+                            && record.path.try_exists()?
+                        {
+                            // It may be one of the desktop.
+                            record.save_apart()?;
+                            if let Some(known) = report.called.get_mut(&id) {
+                                known.push_str(", and it cannot be read now. It was left as it is, and the attempt was saved beside it, so the next command is refused and names the section of docs/live-run.md to follow");
+                            }
                         } else {
                             record.save_result(self)?;
                         }
