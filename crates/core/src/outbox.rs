@@ -5,7 +5,7 @@ use crate::{
     provider::{Called, names_a_key_twice},
     reason::{Reason, naming},
     simulation::Simulation,
-    storage::{NoteFile, atomic, atomic_within, folded},
+    storage::{NoteFile, atomic, atomic_within},
     text,
 };
 use anyhow::{Context, Result, bail, ensure};
@@ -1867,14 +1867,19 @@ impl Claims {
         reason: &Reason,
         concerns: impl Fn(&Claim) -> bool,
     ) -> Option<String> {
-        let named = |c: &Claim| {
-            reason.notes().iter().any(|path| {
-                *path == c.path
-                    || sim.live()
-                        && folded(path) == c.note.folded
-                        && ws.note_file(path).same(&c.note)
-            })
-        };
+        if self.0.is_empty() {
+            return None;
+        }
+        let notes = reason.notes();
+        // The text of two paths does not show that they are one file: Windows
+        // also has a short name for it. A path that atask refuses, such as a
+        // symbolic link, is not followed.
+        let files: Vec<_> = (notes.iter())
+            .filter(|path| sim.live() && ws.checked(path).is_ok())
+            .map(|path| ws.note_file(path))
+            .collect();
+        let named =
+            |c: &Claim| notes.contains(&c.path) || files.iter().any(|file| file.same(&c.note));
         let mut claims = self.0.iter();
         claims
             .find(|c| concerns(c) || named(c))
