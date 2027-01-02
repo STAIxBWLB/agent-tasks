@@ -238,7 +238,7 @@ pub(crate) struct Unsynced;
 
 impl std::fmt::Display for Unsynced {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("the file was written, but its folder could not be synced")
+        f.write_str("cannot sync the folder of the file after writing it")
     }
 }
 

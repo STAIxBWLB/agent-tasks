@@ -1236,6 +1236,19 @@ impl Record {
 
     // Clearing the ID leaves an ordinary retryNeeded insert, so name the
     // retry step when drain alone would hold it again.
+    /// The steps end in a retry, which needs the note at its path.
+    fn link_retry_reason(&self, ws: &Workspace, sim: &Simulation) -> Reason {
+        self.missing_calendar_note(ws, sim).unwrap_or_else(|| {
+            let note = self.data["taskPath"].as_str().unwrap();
+            naming!(
+                [note],
+                "saved event ID on {} at {note:?} has no ledger entry or verified receipt. {}",
+                self.id(),
+                self.link_retry_guidance()
+            )
+        })
+    }
+
     fn link_retry_guidance(&self) -> String {
         let next = if self.due() {
             "google drain again".to_owned()
@@ -1338,10 +1351,7 @@ impl Record {
         }
         if self.link_retry(sim, ledger) {
             Ledger::called(sim, r)?;
-            bail!(
-                "saved event ID on {id} has no ledger entry or verified receipt. {}",
-                self.link_retry_guidance()
-            );
+            bail!(self.link_retry_reason(ws, sim));
         }
         // A calendar approval follows a comparison with the event as it is now,
         // which holds whether or not an earlier call was applied. The one of a
@@ -3333,17 +3343,9 @@ impl Workspace {
             self.fixture_note(note)?;
             // The guidance below ends in a retry, which refuses another calendar.
             Ledger::called(sim, data)?;
-            let reason = || {
-                naming!(
-                    [note],
-                    "saved event ID on {} at {note:?} has no ledger entry or verified receipt. {}",
-                    record.id(),
-                    record.link_retry_guidance()
-                )
-            };
             let owner = ledger
                 .confirmed_owner(self, sim, data)
-                .map_err(|error| reason().around(error))?;
+                .map_err(|error| record.link_retry_reason(self, sim).around(error))?;
             ensure!(
                 data["nextRetryAt"].is_null()
                     || data["nextRetryAt"]

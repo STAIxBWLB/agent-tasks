@@ -113,15 +113,18 @@ impl Workspace {
             );
         }
         if let Err(e) = self.snapshot(&before.task_id, status, clock) {
-            let what = if e.is::<Unsynced>() {
-                "Today snapshot saved, but it can be lost if the computer stops now"
+            let (what, next) = if e.is::<Unsynced>() {
+                let what = format!(
+                    "Today snapshot saved, but it can be lost if the computer stops now: {e:#}"
+                );
+                (what, "Check the permissions of .maru/today.")
             } else {
-                "Today snapshot unchanged"
+                let what = format!("Today snapshot unchanged: {e}");
+                (what, "Verify the logical day and refresh Today.")
             };
             eprintln!(
-                "warning: task saved, {what}: {e}. \
-                 Run atask show with the returned path in the same workspace. \
-                 Verify the logical day and refresh Today."
+                "warning: task saved, {what}. \
+                 Run atask show with the returned path in the same workspace. {next}"
             );
         }
     }

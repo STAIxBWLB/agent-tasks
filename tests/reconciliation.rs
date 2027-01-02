@@ -2825,7 +2825,11 @@ fn moved_persisted_insert_prevents_publication_and_drain_until_restored() {
             assert!(plan["held"][id].as_str().unwrap().contains(ONE));
             assert_eq!(plan["superseded"], json!([]));
         }
-        let report = held(root, id, "google drain");
+        // A retry needs the note at its path, whatever becomes of the saved ID.
+        let report = held(root, id, "google drain --dry-run, which shows what a drain");
+        let reason = report["held"][id].as_str().unwrap();
+        assert!(!reason.contains("google retry"), "{reason}");
+        refused(root, &["google", "retry", id], "");
         assert_eq!(report["held"].as_object().unwrap().len(), 2);
         assert_eq!(snapshot(root), before);
         fs::rename(root.join(MOVED), root.join(ONE)).unwrap();

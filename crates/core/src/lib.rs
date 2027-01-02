@@ -725,8 +725,17 @@ impl Workspace {
             None
         };
         if row.revision != before.revision {
-            atomic(&source, doc.raw().as_bytes(), false)
-                .with_context(|| failure("write task note"))?;
+            atomic(&source, doc.raw().as_bytes(), false).map_err(|error| {
+                let said = if error.is::<storage::Unsynced>() {
+                    format!(
+                        "{}. {path:?} already has the change, so look at it with atask show first",
+                        failure("sync the folder of the task note")
+                    )
+                } else {
+                    failure("write task note")
+                };
+                error.context(said)
+            })?;
         }
         if let Some(record) = pending {
             record
