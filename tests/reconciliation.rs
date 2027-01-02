@@ -13501,6 +13501,8 @@ mod gws_recovery {
                     assert!(!out.status.success(), "{at}: {error}");
                     assert!(error.contains("may have been applied"), "{at}: {error}");
                     assert!(error.contains(&id), "{at}: {error}");
+                    let section = "A record file that is gone after its call";
+                    assert!(error.contains(section), "{at}: {error}");
                     // An outbox with this one record would hide the others.
                     assert!(!other.parent().unwrap().is_dir(), "{at}");
                 }
@@ -13646,6 +13648,7 @@ mod gws_recovery {
             ("task complete", "", true, false),
             ("task complete", "", false, true),
             ("task complete", REFUSED, false, false),
+            ("task patch", "", false, false),
             ("calendar insert", "", false, false),
         ] {
             let at = format!("{op}, {end:?}, {prepared}, {unsaved}");
@@ -13728,6 +13731,20 @@ mod gws_recovery {
             // The guide: the copy from before the drain is put back.
             save(root, &record_path(&id), &before);
             stub.mode("ok");
+            // It does not say that the note had its link, so a link that someone
+            // took out comes back. The guide has the person look at that first.
+            let link = |root: &Path| {
+                let note = fs::read_to_string(root.join(ONE)).unwrap();
+                note.lines().any(|line| line.starts_with("googleTaskId:"))
+            };
+            if op == "task patch" {
+                assert!(link(root), "{at}");
+                let note = fs::read_to_string(root.join(ONE)).unwrap();
+                let lines = note.lines().filter(|l| !l.starts_with("googleTaskId:"));
+                let note: String = lines.map(|line| format!("{line}\n")).collect();
+                put(root, ONE, &note);
+                assert!(!link(root), "{at}");
+            }
             if end.is_empty() && !unsaved {
                 let view = shipped(root, &[VIEW, &["--", &name]].concat());
                 let row = &view["records"][0];
@@ -13738,6 +13755,7 @@ mod gws_recovery {
                 let report = shipped(root, &settle);
                 let synced = if prepared { json!([]) } else { json!([id]) };
                 assert_eq!(report["synced"], synced, "{at}: {report}");
+                assert!(op != "task patch" || link(root), "{at}");
             } else {
                 stays(root, &id, "may or may not have been applied");
             }

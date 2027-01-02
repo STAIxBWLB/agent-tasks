@@ -186,6 +186,9 @@ fn web_action(data: &Value) -> bool {
     !action.is_null() && action != ""
 }
 
+/// What a person does about a record whose file is gone, which no view shows.
+const GONE: &str = "Follow \"A record file that is gone after its call\" in docs/live-run.md before any other call";
+
 /// After `google confirm`, with the ID of the record.
 const SETTLE_AFTER: &str = "then google drain --dry-run --settle-only and google drain --settle-only with the name it shows for";
 
@@ -344,7 +347,7 @@ impl Record {
     fn restore(&self) -> Result<()> {
         atomic_within(&self.path, &serde_json::to_vec_pretty(&self.data)?, true).with_context(|| {
             format!(
-                "the call of record {} may have been applied, but its file was removed while the call ran and cannot be written back to {}. Check that the outbox is there and its permissions, and make no other call until you know what this one did",
+                "the call of record {} may have been applied, but its file was removed while the call ran and cannot be written back to {}. Check that the outbox is there and its permissions. {GONE}",
                 self.id(),
                 self.path.display()
             )
@@ -366,8 +369,16 @@ impl Record {
                     path.display()
                 );
             }
+            // The whole outbox can be gone, or be no folder any more.
+            let gone = matches!(read_regular(&self.path), Ok(None))
+                || !self.path.parent().is_some_and(Path::is_dir);
+            let next = if gone {
+                GONE
+            } else {
+                "Leave the file as it is and make no other call until you know what this one did"
+            };
             format!(
-                "the call of record {} may have been applied, but its file could not be read or written back after the call, and the attempt cannot be saved in {}. Check permissions, leave the file as it is and make no other call until you know what this one did",
+                "the call of record {} may have been applied, but its file could not be read or written back after the call, and the attempt cannot be saved in {}. Check permissions. {next}",
                 self.id(),
                 path.display()
             )
@@ -3768,7 +3779,7 @@ impl Workspace {
                     let file = match &left {
                         Left::Ours => String::new(),
                         Left::Lost(error) => format!(
-                            ". The file of the record was removed while the call ran and could not be written back to {}: {error}. No view shows this record now. Follow \"A record file that is gone after its call\" in docs/live-run.md before any other call",
+                            ". The file of the record was removed while the call ran and could not be written back to {}: {error}. No view shows this record now. {GONE}",
                             record.path.display()
                         ),
                         // Written over below, see there.
@@ -4160,10 +4171,15 @@ fn an_attempt_that_is_there_is_not_called_unsaved() {
     // Now there is a file in the place, with other content.
     fs::write(folder.join("a.attempt"), "{}").unwrap();
     let taken = record.save_apart().unwrap_err().to_string();
+    fs::write(&record.path, "{").unwrap();
+    let there = record.save_apart().unwrap_err().to_string();
     mode(0o700);
     assert!(synced.contains("could not be synced"), "{synced}");
-    assert!(taken.contains("cannot be saved"), "{taken}");
-    for error in [synced, taken] {
+    for (error, gone) in [(&taken, true), (&there, false)] {
+        assert!(error.contains("cannot be saved"), "{error}");
+        assert_eq!(error.contains(GONE), gone, "{error}");
+    }
+    for error in [synced, taken, there] {
         assert!(error.contains("record a may have been applied"), "{error}");
     }
 }
