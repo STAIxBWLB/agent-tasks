@@ -235,8 +235,8 @@ fn no_live_sends(root: &Path, report: &Value) {
         no_live_send(root, text);
     }
 }
-#[cfg(unix)]
 const NEXT: &str = "run google drain --dry-run, which shows the next step";
+#[cfg(unix)]
 const NO_RETRY: &str = "google retry releases no record with provider: gws";
 // The end of every text for a live record whose way out would send it.
 #[cfg(unix)]
