@@ -1399,7 +1399,9 @@ impl Record {
                 "record {id} cannot be retried in state {status}. Check google status and reconcile its last error"
             );
         } else if status != "ready" && !self.due() {
-            self.check_offer(ws, sim, ledger)?;
+            if self.calendar() {
+                ledger.authorize(ws, sim, r, None)?;
+            }
             // With its note put back or linked again, the outbox is another one.
             let in_place = match r["op"].as_str() {
                 Some("upsert" | "calendarUpsert") => {
@@ -1407,11 +1409,12 @@ impl Record {
                     ws.fixture_note(path).is_ok_and(|p| p.is_file())
                         && (self.calendar()
                             || self.new_insert()
-                            || ws.task_note(path).is_ok_and(|doc| links_task(&doc, r)))
+                            || links_task(&ws.task_note(path)?, r))
                 }
                 _ => true,
             };
             let next = if in_place {
+                self.check_offer(ws, sim)?;
                 format!("run {} and google drain", self.retry_command())
             } else {
                 VIEW_NEXT.to_owned()
@@ -1424,27 +1427,23 @@ impl Record {
         Ok(None)
     }
 
-    /// What `google retry` refuses for the calendar or the ledger, so that no
-    /// retry is offered for it. Only for the fixture.
-    ///
-    /// A preview has settled the waiting receipts on its copies, while the
-    /// retry reads what is on disk. So it also asks the retry itself.
-    fn check_offer(&self, ws: &Workspace, sim: &Simulation, ledger: &Ledger) -> Result<()> {
-        if self.calendar() {
-            ledger.authorize(ws, sim, &self.data, None)?;
+    /// A preview has settled the waiting receipts on its copies, while
+    /// `google retry` reads what is on disk. So no retry is offered that the
+    /// command would refuse until a drain has run. Only for the fixture.
+    fn check_offer(&self, ws: &Workspace, sim: &Simulation) -> Result<()> {
+        if !ws.preview {
+            return Ok(());
         }
-        if ws.preview {
-            // ponytail: reads the outbox again for each failed record. Keep the
-            // holds of the disk in the preview if a fixture has many of them.
-            let disk = ws.replay(false);
-            let (now, records) = (Ledger::load(&disk)?, disk.records()?);
-            let holds = Holds::inspect(&disk, sim, &now, &records, &BTreeMap::new());
-            ensure!(
-                disk.check_release(sim, &now, &holds, self).is_ok(),
-                "record {} needs what a drain has yet to write for another record, so google retry would refuse it now. Run google drain first, then google drain --dry-run, which shows the next step",
-                self.id()
-            );
-        }
+        // ponytail: reads the outbox again for each failed record. Keep the
+        // holds of the disk in the preview if a fixture has many of them.
+        let disk = ws.replay(false);
+        let (ledger, records) = (Ledger::load(&disk)?, disk.records()?);
+        let holds = Holds::inspect(&disk, sim, &ledger, &records, &BTreeMap::new());
+        ensure!(
+            disk.check_release(sim, &ledger, &holds, self).is_ok(),
+            "record {} needs what a drain has yet to write for another record, so google retry would refuse it now. Run google drain first, then google drain --dry-run, which shows the next step",
+            self.id()
+        );
         Ok(())
     }
 }

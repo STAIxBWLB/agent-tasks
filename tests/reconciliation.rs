@@ -3821,6 +3821,10 @@ fn a_failed_record_without_its_note_or_link_leads_to_the_view() {
             assert!(why().contains(NEXT), "{}", why());
             assert!(!why().contains("google retry"), "{}", why());
             fs::remove_file(root.join(MOVED)).unwrap();
+            // The link is right, but the note cannot be read.
+            let merged = whole.replacen("---\n", "---\n<<: {tags: [x]}\n", 1);
+            put(root, ONE, &merged);
+            assert!(why().contains("Expand the YAML merge"), "{}", why());
         }
         put(root, ONE, whole);
         save(root, &record_path("b"), &insert_record(false, "b", TWO));
@@ -15096,7 +15100,15 @@ fn a_synced_event_is_held_while_its_note_is_all_day() {
             ONE,
             &all_day.replacen("---\n", "---\nstatus: cancelled\n", 1),
         );
-        assert_eq!(ok(root, DRAIN)["synced"], json!([queued]));
+        // The delete that waits is in the view of the drain, not in this one.
+        let plan = ok(root, PREVIEW);
+        let reason = plan["held"][&event].as_str().unwrap_or_default();
+        assert!(
+            reason.is_empty() || reason.contains("If that shows no delete of a cancelled event"),
+            "{plan}"
+        );
+        assert_eq!(plan["counts"]["deletes"], 0, "{plan}");
+        assert_eq!(viewed_drain(root, &[])["synced"], json!([queued]));
         assert_eq!(get(root, LEDGER)["events"], json!({}));
     }
 }

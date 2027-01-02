@@ -769,7 +769,7 @@ fn all_day_hold(id: &str, path: &str, live: bool, delete: Option<&str>) -> Reaso
         true => delete.unwrap_or(LINKS_STAY).to_owned(),
         false if id.is_empty() => format!("Restore a time in calendarStart, then {VIEW_NEXT}"),
         false => format!(
-            "Restore a time in calendarStart. To delete the event instead, set status: cancelled and keep the note at this path. After either change {VIEW_NEXT}. Once no update of the event waits, calendar sync --dry-run shows the deletion of a cancelled one"
+            "Restore a time in calendarStart. To delete the event instead, set status: cancelled and keep the note at this path. After either change {VIEW_NEXT}. If that shows no delete of a cancelled event, calendar sync --dry-run shows one once no update of the event waits"
         ),
     };
     naming!(
