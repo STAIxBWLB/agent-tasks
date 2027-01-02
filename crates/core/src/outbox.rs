@@ -5,7 +5,7 @@ use crate::{
     provider::{Called, names_a_key_twice},
     reason::{Reason, naming},
     simulation::Simulation,
-    storage::{NoteFile, Unsynced, atomic, atomic_within, folded},
+    storage::{NoteFile, Unsynced, atomic, atomic_within},
     text,
 };
 use anyhow::{Context, Result, bail, ensure};
@@ -195,6 +195,9 @@ const GONE: &str = "Follow \"A record file that is gone after its call\" in docs
 
 /// After `google confirm`, with the ID of the record.
 const SETTLE_AFTER: &str = "then google drain --dry-run --settle-only and google drain --settle-only with the name it shows for";
+
+/// After a person edited a record or its note, only the view knows what comes next.
+const VIEW_NEXT: &str = "run google drain --dry-run, which shows the next step";
 
 /// After a repair that the text before it names, with the real client. Until
 /// that is done, `google approve` would refuse the record.
@@ -1234,45 +1237,19 @@ impl Record {
         Ok(())
     }
 
-    // Clearing the ID leaves an ordinary retryNeeded insert, so name the
-    // retry step when drain alone would hold it again.
-    /// The steps end in a retry of the record without its saved ID, so what
-    /// refuses that one comes first.
-    fn link_retry_reason(&self, ws: &Workspace, sim: &Simulation, ledger: &Ledger) -> Reason {
-        if let Some(reason) = self.missing_calendar_note(ws, sim) {
-            return reason;
-        }
-        let mut insert = self.data.clone();
-        insert["googleTaskId"] = json!("");
-        if let Err(error) = ledger.authorize(ws, sim, &insert, None) {
-            return Reason::of(&error);
-        }
+    /// What the next command is depends on the record as the person leaves it,
+    /// so the steps end in the view and name neither a retry nor a drain.
+    fn link_retry_reason(&self) -> Reason {
         let note = self.data["taskPath"].as_str().unwrap();
+        let unowned = if self.data["lastError"].is_null() {
+            "Only clear the record's ID if the event does not belong to that note, because replay then creates a new event"
+        } else {
+            "If the event does not belong to that note, verify the provider has no event created for this note. Then clear both the record's ID and the write_back_failed: marker (empty googleTaskId and remove lastError). Replay then creates a new event"
+        };
         naming!(
             [note],
-            "saved event ID on {} at {note:?} has no ledger entry or verified receipt. {}",
-            self.id(),
-            self.link_retry_guidance()
-        )
-    }
-
-    fn link_retry_guidance(&self) -> String {
-        let next = if self.due() {
-            "google drain again".to_owned()
-        } else {
-            format!("{}, then google drain", self.retry_command())
-        };
-        let unowned = if self.data["lastError"].is_null() {
-            format!(
-                "Only clear the record's ID if the event does not belong to that note, because replay then creates a new event. After clearing it, run {next}"
-            )
-        } else {
-            format!(
-                "If the event does not belong to that note, verify the provider has no event created for this note. Then clear both the record's ID and the write_back_failed: marker (empty googleTaskId and remove lastError) and run {next}. Replay creates a new event"
-            )
-        };
-        format!(
-            "If the note already carries another calendarEventId, stop: keep the record held and reconcile both events by hand, never replacing that link. Otherwise compare the queued calendar fields with the event and the note as they are now, because the drain sends them. If the note no longer asks for them or a difference is unexplained, keep the hold and leave the note unlinked. If they still apply, confirm the event belongs to the note, then link it on exactly one live note with calendarEventId and run google drain again. {unowned}"
+            "saved event ID on {} at {note:?} has no ledger entry or verified receipt. If the note already carries another calendarEventId, stop: keep the record held and reconcile both events by hand, never replacing that link. Otherwise compare the queued calendar fields with the event and the note as they are now, because the drain sends them. If the note no longer asks for them or a difference is unexplained, keep the hold and leave the note unlinked. If they still apply, confirm the event belongs to the note, then link it on exactly one live note with calendarEventId. {unowned}. After either change {VIEW_NEXT}",
+            self.id()
         )
     }
 
@@ -1361,7 +1338,7 @@ impl Record {
                 ledger.confirmed_owner(ws, sim, r).is_err(),
                 "a note links the saved event of record {id}, so a drain can update that event and google retry does not apply. Run google drain --dry-run, which shows what a drain does with the record"
             );
-            bail!(self.link_retry_reason(ws, sim, ledger));
+            bail!(self.link_retry_reason());
         }
         // A calendar approval follows a comparison with the event as it is now,
         // which holds whether or not an earlier call was applied. The one of a
@@ -1393,20 +1370,14 @@ impl Record {
             }
             // Provider output can contain private details. Point to the field
             // on the record instead of copying it into other inserts' holds.
-            let next = if status == "ready" {
-                "google drain".to_owned()
-            } else {
-                format!("{}, then google drain", self.retry_command())
-            };
             if !self.new_insert() && ledger.unbound(r) {
                 bail!(
                     "record {id} has an unrecognized lastError and an uncertain outcome. Inspect it with google status. Its saved ID has no ledger binding, so retry cannot release it. Keep lastError in {} and reconcile ownership as docs/outbox-recovery.md Q1 describes before any replay",
                     self.path.display()
                 );
             }
-            self.check_offer(ws, sim, ledger)?;
             bail!(
-                "record {id} has an unrecognized lastError and an uncertain outcome. Inspect it with google status. Verify nothing was applied for this record, then {}clear lastError and run {next}. If you cannot verify that, keep the record held",
+                "record {id} has an unrecognized lastError and an uncertain outcome. Inspect it with google status. Verify nothing was applied for this record, then {}clear lastError and {VIEW_NEXT}. If you cannot verify that, keep the record held",
                 self.note_check()
             );
         }
@@ -1895,14 +1866,19 @@ impl Claims {
         reason: &Reason,
         concerns: impl Fn(&Claim) -> bool,
     ) -> Option<String> {
-        let named = |c: &Claim| {
-            reason.notes().iter().any(|path| {
-                *path == c.path
-                    || sim.live()
-                        && folded(path) == c.note.folded
-                        && ws.note_file(path).same(&c.note)
-            })
-        };
+        if self.0.is_empty() {
+            return None;
+        }
+        let notes = reason.notes();
+        // The text of two paths does not show that they are one file: Windows
+        // also has a short name for it. A path that atask refuses, such as a
+        // symbolic link, is not followed.
+        let files: Vec<_> = (notes.iter())
+            .filter(|path| sim.live() && ws.checked(path).is_ok())
+            .map(|path| ws.note_file(path))
+            .collect();
+        let named =
+            |c: &Claim| notes.contains(&c.path) || files.iter().any(|file| file.same(&c.note));
         let mut claims = self.0.iter();
         claims
             .find(|c| concerns(c) || named(c))
@@ -2147,9 +2123,8 @@ impl Holds {
                 {
                     naming!(
                         [path],
-                        "saved task ID {} has no live link or receipt. Restore the matching receipt and run google drain. Without one, find the original note and put it back at {path:?} if it moved. If it has no googleTaskId, names no list or the record's (@default when that has none) and no other note carries this ID, put the ID back on it, with the record's googleTaskListId if it has one, and run {}. If it has a different ID or list, or another note carries this one or is at that path, stop: keep the record held and reconcile both",
-                        r["googleTaskId"],
-                        record.retry_command()
+                        "saved task ID {} has no live link or receipt. Restore the matching receipt and run google drain. Without one, find the original note and put it back at {path:?} if it moved. If it has no googleTaskId, names no list or the record's (@default when that has none) and no other note carries this ID, put the ID back on it, with the record's googleTaskListId if it has one, and {VIEW_NEXT}. If it has a different ID or list, or another note carries this one or is at that path, stop: keep the record held and reconcile both",
+                        r["googleTaskId"]
                     )
                 } else {
                     match record.check_replay(ws, sim, ledger, false) {
@@ -3351,11 +3326,9 @@ impl Workspace {
         }
         if record.link_retry(sim, ledger) {
             self.fixture_note(note)?;
-            // The guidance below ends in a retry, which refuses another calendar.
-            Ledger::called(sim, data)?;
             let owner = ledger
                 .confirmed_owner(self, sim, data)
-                .map_err(|error| record.link_retry_reason(self, sim, ledger).around(error))?;
+                .map_err(|error| record.link_retry_reason().around(error))?;
             ensure!(
                 data["nextRetryAt"].is_null()
                     || data["nextRetryAt"]

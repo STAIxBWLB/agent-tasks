@@ -236,6 +236,7 @@ fn no_live_sends(root: &Path, report: &Value) {
     }
 }
 #[cfg(unix)]
+const NEXT: &str = "run google drain --dry-run, which shows the next step";
 const NO_RETRY: &str = "google retry releases no record with provider: gws";
 // The end of every text for a live record whose way out would send it.
 #[cfg(unix)]
@@ -1644,7 +1645,10 @@ fn no_retry_is_offered_for_an_insert_that_names_its_calendar_by_a_key() {
         let retry = &["google", "retry", "a"];
         let view = ok(root, VIEW);
         let why = view["records"][0]["reason"].as_str().unwrap();
-        assert!(why.contains("google retry"), "{why}");
+        // An unrecognized error is checked and cleared before any retry.
+        let known = error.starts_with("simulated failure");
+        let next = if known { "google retry a" } else { NEXT };
+        assert!(why.contains(next), "{why}");
         let shown = || {
             ok(root, STATUS)[0]["lastError"]
                 .as_str()
@@ -1703,6 +1707,14 @@ fn no_retry_is_offered_for_an_update_on_another_calendar_than_the_default() {
             let view = ok(root, VIEW);
             view["records"][0]["reason"].as_str().unwrap().to_owned()
         };
+        if error == "an unrecognized value" {
+            // Its step is to check that nothing was applied and to clear it.
+            held(root, "a", NEXT);
+            assert!(!reason().contains("google retry"), "{}", reason());
+            refused(root, &["google", "retry", "a"], "lastError");
+            record["lastError"] = json!(null);
+            save(root, &record_path("a"), &record);
+        }
         assert!(reason().contains("google retry a"), "{}", reason());
         let other = CONFIG.replace("default_calendar: team", "default_calendar: other");
         assert_ne!(other, CONFIG);
@@ -1715,12 +1727,6 @@ fn no_retry_is_offered_for_an_update_on_another_calendar_than_the_default() {
         refused(root, retry, why);
         config(root, CONFIG);
         assert!(reason().contains("google retry a"), "{}", reason());
-        if error == "an unrecognized value" {
-            // The step that the view gives, once nothing was found applied.
-            refused(root, retry, "lastError");
-            record["lastError"] = json!(null);
-            save(root, &record_path("a"), &record);
-        }
         assert_eq!(get(root, &record_path("a")), record);
         assert_eq!(call_count(root), 0);
         ok(root, retry);
@@ -1738,12 +1744,7 @@ fn a_moved_note_leads_to_the_view_of_its_record() {
     for (status, error, saved, next) in [
         ("ready", None, "", None),
         ("retryNeeded", Some(FAILED), "", Some("google retry a")),
-        (
-            "retryNeeded",
-            Some("an unrecognized value"),
-            "",
-            Some("google retry a"),
-        ),
+        ("retryNeeded", Some("an unrecognized value"), "", Some(NEXT)),
         // Nothing shows whether the event of this one is that of the note.
         ("ready", None, "evt-a", Some("receipt")),
     ] {
@@ -1776,6 +1777,7 @@ fn a_moved_note_leads_to_the_view_of_its_record() {
         if error.is_some() {
             record["lastError"] = json!(null);
             save(root, &record_path("a"), &record);
+            held(root, "a", "google retry a");
             ok(root, &["google", "retry", "a"]);
         }
         assert_eq!(viewed_drain(root, &[])["synced"], json!(["a"]));
@@ -2690,18 +2692,8 @@ fn following_q1_guidance_sends_a_not_due_insert_once() {
                 record["nextRetryAt"] = json!(at);
             }
             save(root, &file, &record);
-            held(
-                root,
-                &id,
-                &format!("run google retry {id}, then google drain"),
-            );
-
-            // On another calendar the retry after the repair is refused, so the
-            // calendar comes first and no retry is named.
-            let other = CONFIG.replace("default_calendar: team", "default_calendar: other");
-            config(root, &other);
-            let why = "calendar_destination_not_default";
-            let report = held(root, &id, why);
+            // What comes after the repair depends on the repaired record.
+            let report = held(root, &id, &format!("After either change {NEXT}"));
             let said = report["held"][&id].as_str().unwrap();
             assert!(!said.contains("google retry"), "{said}");
 
@@ -2710,8 +2702,20 @@ fn following_q1_guidance_sends_a_not_due_insert_once() {
             record["googleTaskId"] = json!("");
             record.as_object_mut().unwrap().remove("lastError");
             save(root, &file, &record);
+            // On another calendar that view names the calendar and no retry.
+            let other = CONFIG.replace("default_calendar: team", "default_calendar: other");
+            config(root, &other);
+            let why = "calendar_destination_not_default";
+            let report = held(root, &id, why);
+            let said = report["held"][&id].as_str().unwrap();
+            assert!(!said.contains("google retry"), "{said}");
             refused(root, &["google", "retry", &id], why);
             config(root, CONFIG);
+            held(
+                root,
+                &id,
+                &format!("run google retry {id} and google drain"),
+            );
             ok(root, &["google", "retry", &id]);
             let report = ok(root, DRAIN);
             assert_eq!(report["synced"], json!([id]), "{error:?} {retry_at:?}");
@@ -2825,11 +2829,9 @@ fn moved_persisted_insert_prevents_publication_and_drain_until_restored() {
             assert!(plan["held"][id].as_str().unwrap().contains(ONE));
             assert_eq!(plan["superseded"], json!([]));
         }
-        // A retry needs the note at its path, whatever becomes of the saved ID.
-        let report = held(root, id, "google drain --dry-run, which shows what a drain");
+        let report = held(root, id, "google drain --dry-run, which shows");
         let reason = report["held"][id].as_str().unwrap();
         assert!(!reason.contains("google retry"), "{reason}");
-        refused(root, &["google", "retry", id], "");
         assert_eq!(report["held"].as_object().unwrap().len(), 2);
         assert_eq!(snapshot(root), before);
         fs::rename(root.join(MOVED), root.join(ONE)).unwrap();
@@ -2861,10 +2863,10 @@ fn a_retry_leaves_the_update_of_a_linked_event_to_the_drain() {
     );
 }
 
-// Issue #94: without its saved ID the record is an insert, and the ledger has
-// another event for its note.
+// Issue #94: without its saved ID the record is an insert. Only the view of that
+// record can tell what refuses it.
 #[test]
-fn no_repair_of_a_saved_event_is_offered_for_a_note_with_another_one() {
+fn after_the_repair_of_a_saved_event_the_view_names_what_refuses_the_insert() {
     let tmp = fixture(&json!({"notes":{(ONE):TIMED}}));
     let root = tmp.path();
     let mut record = insert_record(true, "a", ONE);
@@ -2875,13 +2877,27 @@ fn no_repair_of_a_saved_event_is_offered_for_a_note_with_another_one() {
     let entry = json!({"calendarId":DEFAULT,"relPath":ONE,"payload":{},
         "syncedAt":"2026-07-20T00:00:00Z"});
     save(root, LEDGER, &json!({"schema":1,"events":{"other":entry}}));
-    let why = "already has event \"other\"";
-    let report = held(root, "a", why);
-    let reason = report["held"]["a"].as_str().unwrap();
-    assert!(!reason.contains("google retry"), "{reason}");
+    let without_retry = |why: &str| {
+        let report = held(root, "a", why);
+        let reason = report["held"]["a"].as_str().unwrap();
+        assert!(!reason.contains("google retry"), "{reason}");
+    };
+    without_retry(NEXT);
     record["googleTaskId"] = json!("");
     save(root, &record_path("a"), &record);
+    let why = "already has event \"other\"";
+    without_retry(why);
     refused(root, &["google", "retry", "a"], why);
+
+    save(root, LEDGER, &json!({"schema":1,"events":{}}));
+    save(root, &record_path("b"), &insert_record(true, "b", ONE));
+    without_retry("duplicate");
+    refused(root, &["google", "retry", "a"], "duplicate");
+    fs::remove_file(root.join(record_path("b"))).unwrap();
+
+    move_one(root);
+    without_retry("has no accessible note");
+    refused(root, &["google", "retry", "a"], "has no accessible note");
 }
 
 #[test]
@@ -3222,13 +3238,11 @@ fn unrecognized_errors_require_verification_before_manual_retry() {
             reason.contains("google status") && !reason.contains("fixture detail"),
             "{reason}"
         );
-        let next = if status == "ready" {
-            "Verify nothing was applied for this record, then check that its original note is at the record's taskPath (put it back if it moved; if another note is there, keep the record held), clear lastError and run google drain"
-        } else {
-            "Verify nothing was applied for this record, then check that its original note is at the record's taskPath (put it back if it moved; if another note is there, keep the record held), clear lastError and run google retry pending"
-        };
-        assert!(reason.contains(next), "{reason}");
-        refused(root, &["google", "retry", "pending"], next);
+        let next = format!(
+            "Verify nothing was applied for this record, then check that its original note is at the record's taskPath (put it back if it moved; if another note is there, keep the record held), clear lastError and {NEXT}"
+        );
+        assert!(reason.contains(&next), "{reason}");
+        refused(root, &["google", "retry", "pending"], &next);
         assert_eq!(snapshot(root), before);
         assert_eq!(get(root, STATE)["calls"], json!([]));
 
@@ -3739,7 +3753,7 @@ fn task_retry_requires_a_link_for_an_interrupted_saved_id() {
     save(root, &record_path("a"), &a);
     save(root, &record_path("b"), &insert_record(false, "b", TWO));
     refused(root, &["google", "retry", "a"], "no live link");
-    held(root, "b", "google retry a");
+    held(root, "b", NEXT);
     // The advice never replaces a newer link.
     put(root, ONE, "---\ngoogleTaskId: newer\n---\n");
     held(root, "a", "If it has a different ID");
@@ -3748,6 +3762,12 @@ fn task_retry_requires_a_link_for_an_interrupted_saved_id() {
     refused(root, &["google", "retry", "a"], "no live link");
     let linked = "---\ngoogleTaskId: saved\ngoogleTaskListId: resolved\n---\n";
     put(root, ONE, linked);
+    // The view names the retry now. A drain would send the other insert.
+    let view = ok(root, VIEW)["records"].to_string();
+    assert!(
+        view.contains("run google retry a and google drain"),
+        "{view}"
+    );
     ok(root, &["google", "retry", "a"]);
     save(
         root,
@@ -4490,7 +4510,7 @@ fn recovery_case(row: [&str; 11]) {
                             "clear both the record's ID and the write_back_failed: marker"
                         )
                         && reason.contains("remove lastError")
-                        && reason.contains("run google drain again")
+                        && reason.contains(NEXT)
                         && reason.contains("creates a new event"),
                     "{reason}"
                 );
