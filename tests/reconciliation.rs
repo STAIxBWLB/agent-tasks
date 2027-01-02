@@ -12273,6 +12273,36 @@ mod gws_recovery {
         ends(root, &id, true);
     }
 
+    // No plan queues such an update, but the file can be from an older version or
+    // can have changed since. Its receipt says what the call did.
+    #[test]
+    fn a_planned_update_goes_only_to_an_id_that_google_can_have() {
+        const SPACED: &str = "evt with a space";
+        let stub = Stub::new();
+        let (tmp, id) = callable("calendar patch", &stub);
+        let root = tmp.path();
+        for file in [ONE, LEDGER, RECEIPTS, &record_path(&id)] {
+            let text = fs::read_to_string(root.join(file)).unwrap();
+            put(root, file, &text.replace(SENT, SPACED));
+        }
+        assert_eq!(get(root, LEDGER)["events"][SPACED]["relPath"], ONE);
+        put_plan_approval(root, &id);
+        let (_outer, settled) = copy(root);
+        stays(root, &id, "cannot be a Google ID");
+        ends(root, &id, true);
+
+        let mut record = get(&settled, &record_path(&id));
+        record["status"] = json!("syncing");
+        record["attempts"] = json!(1);
+        save(&settled, &record_path(&id), &record);
+        leave_receipt(&settled, &id, SPACED);
+        let calls = call_count(&settled);
+        let named = name_of(&settled, &id);
+        let settle = [SETTLE_ONLY, &["--", &named]].concat();
+        assert_eq!(shipped(&settled, &settle)["synced"], json!([id]));
+        assert_eq!(call_count(&settled), calls);
+    }
+
     // Issue #59: the one calendar change that `google approve` takes. The ledger
     // has its event only from the receipt of the call.
     #[test]
