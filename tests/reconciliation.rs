@@ -13368,7 +13368,13 @@ mod gws_recovery {
             "calendar insert",
             "calendar unbound",
         ] {
-            for broken in ["", "{", "[]", r#"{"webActionId":"a-web-action","#] {
+            for broken in [
+                "",
+                "{",
+                "[]",
+                r#"{"webActionId":"a-web-action","#,
+                r#"{"webActionId":"a-web-action","webActionId":null}"#,
+            ] {
                 let at = format!("{op}, {broken:?}");
                 let stub = Stub::new();
                 let (tmp, id) = callable(op, &stub);
@@ -13414,12 +13420,15 @@ mod gws_recovery {
                 );
 
                 // Nor is one that is no record of an unknown outcome.
-                let mut odd = json!({"id": id, "lastError": "provider_outcome_unknown: x"});
+                let marker = "provider_outcome_unknown: x";
+                let mut synced = old.clone();
+                synced.as_object_mut().unwrap().remove("sendApproval");
+                synced["status"] = json!("synced");
+                synced["lastError"] = json!(marker);
                 let place = other.with_extension("attempt");
-                for _ in 0..2 {
+                for odd in [&json!({"id": id, "lastError": marker}), &old, &synced] {
                     fs::write(&place, odd.to_string()).unwrap();
                     shipped_refused(&full, STATUS, "does not hold the attempt of a call");
-                    odd = old.clone();
                 }
                 // One that nothing writes to is not waited for.
                 fs::remove_file(&place).unwrap();
@@ -13531,84 +13540,71 @@ mod gws_recovery {
         }
     }
 
-    // Another program can write the file between two readings of it. Each text
-    // here is what one reading finds, and the record of the desktop is there
-    // after the last of them.
+    // Nothing writes to the pipe, so a drain that opened it would never end.
     #[test]
-    fn a_record_of_the_desktop_that_appears_between_two_readings_is_kept() {
-        const UNKNOWN: &str = "; echo '{\"error\":{\"code\":500}}' >&2; exit 1";
-        for (end, readings) in [
-            (UNKNOWN, &["{"][..]),
-            (UNKNOWN, &["{", "{"]),
-            (UNKNOWN, &["{", "{", "{"]),
-            ("", &["{", "web", "{"]),
-        ] {
-            let at = format!("{end:?}, {readings:?}");
+    fn a_pipe_in_the_place_of_a_record_is_not_opened() {
+        for end in ["; echo '{\"error\":{\"code\":500}}' >&2; exit 1", ""] {
             let stub = Stub::new();
             let (tmp, id) = callable("task complete", &stub);
             let root = tmp.path();
             let name = approved(root, &id, &[]);
             let file = root.join(record_path(&id));
-            let mut web = get(root, &record_path(&id));
-            web["webActionId"] = json!("a-web-action");
-            let web = web.to_string();
-            let dir = stub.dir.path();
+            let said = json!({"id": get(root, &record_path(&id))["googleTaskId"]}).to_string();
             for (name, text) in [
-                (
-                    "say",
-                    if end.is_empty() {
-                        json!({"id": parse(&web)["googleTaskId"]}).to_string()
-                    } else {
-                        String::new()
-                    },
-                ),
+                ("say", if end.is_empty() { said } else { String::new() }),
+                ("note", String::new()),
                 ("path", file.to_str().unwrap().to_owned()),
-                ("during", format!("ln -f \"${{2%/*}}/pipe0\" \"$1\"{end}")),
-                (&format!("pipe{}", readings.len()), web.clone()),
+                ("during", format!("rm \"$1\"; mkfifo \"$1\"{end}")),
             ] {
-                fs::write(dir.join(name), text).unwrap();
-            }
-            for n in 0..readings.len() {
-                let made = Command::new("mkfifo")
-                    .arg(dir.join(format!("pipe{n}")))
-                    .status();
-                assert!(made.unwrap().success());
+                fs::write(stub.dir.path().join(name), text).unwrap();
             }
             stub.mode("during");
-            let report = std::thread::scope(|scope| {
-                let writer = scope.spawn(|| {
-                    for (n, text) in readings.iter().enumerate() {
-                        // Opens once the pipe is read, which ends after the next
-                        // file is in its place.
-                        let pipe = fs::File::options()
-                            .write(true)
-                            .open(dir.join(format!("pipe{n}")));
-                        // If atask wrote the file in the meantime, that stays.
-                        if fs::symlink_metadata(&file).unwrap().is_file() {
-                            break;
-                        }
-                        let next = dir.join("next");
-                        fs::hard_link(dir.join(format!("pipe{}", n + 1)), &next).unwrap();
-                        fs::rename(next, &file).unwrap();
-                        let text = if *text == "web" { &web } else { *text };
-                        std::io::Write::write_all(&mut pipe.unwrap(), text.as_bytes()).unwrap();
-                    }
-                });
-                let out = cli(root, &[DRAIN, &["--", &name]].concat()).output();
-                // The writer does not wait for a reading that never came.
-                let _open: Vec<_> = (0..readings.len())
-                    .map(|n| dir.join(format!("pipe{n}")))
-                    .map(|pipe| fs::File::options().read(true).write(true).open(pipe))
-                    .collect();
-                writer.join().unwrap();
-                out.unwrap()
-            });
-            let error = String::from_utf8_lossy(&report.stderr);
-            assert!(report.status.success(), "{at}: {error}");
-            let report = parse(&String::from_utf8_lossy(&report.stdout));
-            assert!(report["held"][&id].is_string(), "{at}: {report}");
-            assert_eq!(fs::read_to_string(&file).unwrap(), web, "{at}: {report}");
+            let mut drain = cli(root, &[DRAIN, &["--", &name]].concat())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .spawn()
+                .unwrap();
+            let start = std::time::Instant::now();
+            while drain.try_wait().unwrap().is_none() {
+                if start.elapsed().as_secs() > 30 {
+                    drain.kill().unwrap();
+                }
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            }
+            let out = drain.wait_with_output().unwrap();
+            let error = String::from_utf8_lossy(&out.stderr);
+            assert!(out.status.success(), "{end:?}: {error}");
+            let report = parse(&String::from_utf8_lossy(&out.stdout));
+            assert!(report["held"][&id].is_string(), "{end:?}: {report}");
+            let kind = fs::symlink_metadata(&file).unwrap().file_type();
+            assert!(!kind.is_file(), "{end:?}: {report}");
+            let attempt = file.with_extension("attempt");
+            assert_eq!(attempt.exists(), !end.is_empty(), "{end:?}: {report}");
+            let receipt = &get(root, RECEIPTS)["receipts"][&id];
+            assert_eq!(receipt.is_object(), end.is_empty(), "{end:?}: {report}");
         }
+    }
+
+    // `Value` keeps only the last value of a key, here the one that hides whose
+    // record it is.
+    #[test]
+    fn a_record_that_names_a_key_twice_is_not_sent() {
+        let stub = Stub::new();
+        let (tmp, id) = callable("task complete", &stub);
+        let root = tmp.path();
+        let name = approved(root, &id, &[]);
+        let text = get(root, &record_path(&id)).to_string();
+        let twice = text.replacen(
+            '{',
+            r#"{"webActionId":"a-web-action","webActionId":null,"#,
+            1,
+        );
+        fs::write(root.join(record_path(&id)), twice).unwrap();
+        let calls = call_count(root);
+        for args in [STATUS, VIEW, PREVIEW, &[DRAIN, &["--", &name]].concat()] {
+            shipped_refused(root, args, "names a key twice");
+        }
+        assert_eq!(call_count(root), calls);
     }
 
     // No drain settles the receipt of a prepared record, so it is never confirmed.

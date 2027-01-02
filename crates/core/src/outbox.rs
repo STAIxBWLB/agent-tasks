@@ -2,7 +2,7 @@
 use crate::{
     Status, Workspace,
     calendar::{Ledger, NoteEdit, all_note_paths},
-    provider::Called,
+    provider::{Called, names_a_key_twice},
     reason::{Reason, naming},
     simulation::Simulation,
     storage::{NoteFile, atomic, atomic_within, folded},
@@ -132,14 +132,31 @@ const ATTEMPT: &str = "attempt";
 /// The file of a record is there, but does not show whose record it is.
 struct Unreadable;
 
-/// The JSON object in a file, `None` if the file is gone.
+/// The text of a file, `None` if the file is gone. Nothing but a regular file is
+/// opened: a pipe that nobody writes to would hold the drain and its lock.
+fn read_regular(path: &Path) -> Result<Option<Vec<u8>>, Unreadable> {
+    let gone = |error: &std::io::Error| error.kind() == std::io::ErrorKind::NotFound;
+    match fs::symlink_metadata(path) {
+        Err(error) if gone(&error) => return Ok(None),
+        Ok(file) if file.is_file() => {}
+        _ => return Err(Unreadable),
+    }
+    match fs::read(path) {
+        Err(error) if gone(&error) => Ok(None),
+        text => text.map(Some).map_err(|_| Unreadable),
+    }
+}
+
+/// The JSON object in a file, `None` if the file is gone. One that names a key
+/// twice does not show what it was: `Value` keeps only the last, which could
+/// hide a `webActionId`.
 fn read_object(path: &Path) -> Result<Option<Value>, Unreadable> {
-    let text = match fs::read(path) {
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-        text => text.map_err(|_| Unreadable)?,
+    let Some(text) = read_regular(path)? else {
+        return Ok(None);
     };
     (serde_json::from_slice(&text).ok())
         .filter(Value::is_object)
+        .filter(|_| names_a_key_twice(&text).is_ok_and(|twice| !twice))
         .map(Some)
         .ok_or(Unreadable)
 }
@@ -256,6 +273,11 @@ impl Record {
     fn parse(path: PathBuf, text: &[u8]) -> Result<Record> {
         let data: Value = serde_json::from_slice(text)
             .with_context(|| format!("repair malformed outbox record {}", path.display()))?;
+        ensure!(
+            !names_a_key_twice(text)?,
+            "{} names a key twice, and only the last one would count. \"Rules for every live drain\" in docs/live-run.md says what can be done. Every google command and calendar sync are refused until then",
+            path.display()
+        );
         let id = data["id"]
             .as_str()
             .context("missing outbox id. Restore the record")?;
@@ -292,7 +314,7 @@ impl Record {
     /// Whether this is what `save_apart` leaves, going by its content.
     fn saved_attempt(&self) -> bool {
         self.effect_unrecorded()
-            && self.data["status"] != "prepared"
+            && self.data["status"] == "authBlocked"
             && self.data[SEND_APPROVAL].is_null()
     }
 
@@ -331,7 +353,16 @@ impl Record {
     /// outbox until a person has settled that.
     fn save_apart(&self) -> Result<()> {
         let path = self.path.with_extension(ATTEMPT);
-        atomic_within(&path, &serde_json::to_vec_pretty(&self.data)?, true).with_context(|| {
+        let text = serde_json::to_vec_pretty(&self.data)?;
+        atomic_within(&path, &text, true).with_context(|| {
+            // Only the sync of the folder can fail after the file is there.
+            if read_regular(&path).is_ok_and(|now| now.as_ref() == Some(&text)) {
+                return format!(
+                    "the call of record {} may have been applied, but its file could not be read or written back after the call. The attempt is in {}, but the outbox folder could not be synced, so that file can be lost if the computer stops now. Check permissions, leave both files as they are and make no other call until you have followed \"A record file that could not be read after its call\" in docs/live-run.md",
+                    self.id(),
+                    path.display()
+                );
+            }
             format!(
                 "the call of record {} may have been applied, but its file could not be read or written back after the call, and the attempt cannot be saved in {}. Check permissions, leave the file as it is and make no other call until you know what this one did",
                 self.id(),
@@ -4038,6 +4069,35 @@ fn one_reading_says_what_a_call_left() {
     fs::remove_dir_all(dir.path()).unwrap();
     assert_eq!(record.write_back(&ws, Left::Gone), Left::Unclear);
     assert!(!dir.path().exists());
+}
+
+// The folder can be written but not opened, so only its sync fails.
+#[cfg(unix)]
+#[test]
+fn an_attempt_that_is_there_is_not_called_unsaved() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempfile::tempdir().unwrap();
+    let folder = dir.path().join("outbox");
+    fs::create_dir(&folder).unwrap();
+    let record = Record {
+        path: folder.join("a.json"),
+        data: json!({"id":"a"}),
+    };
+    let mode = |mode| fs::set_permissions(&folder, fs::Permissions::from_mode(mode)).unwrap();
+    mode(0o300);
+    if fs::read_dir(&folder).is_ok() {
+        return; // root opens every folder
+    }
+    let synced = record.save_apart().unwrap_err().to_string();
+    // Now there is a file in the place, with other content.
+    fs::write(folder.join("a.attempt"), "{}").unwrap();
+    let taken = record.save_apart().unwrap_err().to_string();
+    mode(0o700);
+    assert!(synced.contains("could not be synced"), "{synced}");
+    assert!(taken.contains("cannot be saved"), "{taken}");
+    for error in [synced, taken] {
+        assert!(error.contains("record a may have been applied"), "{error}");
+    }
 }
 
 #[cfg(unix)]
