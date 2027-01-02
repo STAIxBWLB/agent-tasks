@@ -5,7 +5,7 @@ use crate::{
     provider::{Called, names_a_key_twice},
     reason::{Reason, naming},
     simulation::Simulation,
-    storage::{NoteFile, atomic, atomic_within, folded},
+    storage::{NoteFile, Unsynced, atomic, atomic_within, folded},
     text,
 };
 use anyhow::{Context, Result, bail, ensure};
@@ -364,14 +364,14 @@ impl Record {
     fn save_apart(&self) -> Result<()> {
         let path = self.path.with_extension(ATTEMPT);
         let text = serde_json::to_vec_pretty(&self.data)?;
-        atomic_within(&path, &text, true).with_context(|| {
-            // Only the sync of the folder can fail after the file is there.
-            if read_regular(&path).is_ok_and(|now| now.as_ref() == Some(&text)) {
-                return format!(
+        atomic_within(&path, &text, true).map_err(|error| {
+            if error.is::<Unsynced>() {
+                let said = format!(
                     "the call of record {} may have been applied, but its file could not be read or written back after the call. The attempt is in {}, but the outbox folder could not be synced, so that file can be lost if the computer stops now. Check permissions, leave both files as they are and make no other call until you have followed \"A record file that could not be read after its call\" in docs/live-run.md",
                     self.id(),
                     path.display()
                 );
+                return error.context(said);
             }
             // A copy goes to the place of the record, never to the one above.
             let next = if matches!(read_regular(&self.path), Ok(None)) {
@@ -380,11 +380,11 @@ impl Record {
                 "Leave the file as it is and make no other call until you know what this one did"
                     .into()
             };
-            format!(
+            error.context(format!(
                 "the call of record {} may have been applied, but its file could not be read or written back after the call, and the attempt cannot be saved in {}. Check permissions. {next}",
                 self.id(),
                 path.display()
-            )
+            ))
         })
     }
 
@@ -672,10 +672,17 @@ impl Record {
         {
             return None;
         }
+        let status = self.data["status"].as_str().unwrap();
+        let goes = (status == "ready" || self.due()) && !self.uncertain(sim);
+        // A drain holds any other record until it is released.
+        let next = if status == "prepared" || goes {
+            "Put the note back at that path, run google drain, then move it again"
+        } else {
+            "Put the note back at that path and run google drain --dry-run, which shows how to release the record before a drain. Move the note again only when the record is synced"
+        };
         Some(naming!(
             [path],
-            "{} calendar upsert {} has no accessible note at {path:?}. Put the note back at that path, run google drain, then move it again",
-            self.data["status"].as_str().unwrap(),
+            "{status} calendar upsert {} has no accessible note at {path:?}. {next}",
             self.id()
         ))
     }
@@ -1383,6 +1390,7 @@ impl Record {
                     self.path.display()
                 );
             }
+            self.check_offer(ws, sim, ledger)?;
             bail!(
                 "record {id} has an unrecognized lastError and an uncertain outcome. Inspect it with google status. Verify nothing was applied for this record, then {}clear lastError and run {next}. If you cannot verify that, keep the record held",
                 self.note_check()
@@ -1404,18 +1412,24 @@ impl Record {
                 matches!(status, "retryNeeded" | "authBlocked" | "syncing"),
                 "record {id} cannot be retried in state {status}. Check google status and reconcile its last error"
             );
-        } else {
-            ensure!(
-                status == "ready" || self.due(),
-                "record {id} is {status} and has no receipt. Inspect it with google status. {}",
-                format_args!(
-                    "Verify no effect was committed, then {}run {} and google drain",
-                    self.note_check(),
-                    self.retry_command()
-                )
+        } else if status != "ready" && !self.due() {
+            self.check_offer(ws, sim, ledger)?;
+            bail!(
+                "record {id} is {status} and has no receipt. Inspect it with google status. Verify no effect was committed, then {}run {} and google drain",
+                self.note_check(),
+                self.retry_command()
             );
         }
         Ok(None)
+    }
+
+    /// What `google retry` refuses for the calendar or the ledger, so that no
+    /// retry is offered for it. Only for the fixture.
+    fn check_offer(&self, ws: &Workspace, sim: &Simulation, ledger: &Ledger) -> Result<()> {
+        if self.calendar() {
+            ledger.authorize(ws, sim, &self.data, None)?;
+        }
+        Ok(())
     }
 }
 
@@ -2273,12 +2287,13 @@ impl Workspace {
             let holds = (ledger.as_ref().ok())
                 .map(|ledger| Holds::inspect(self, &sim, ledger, &records, &BTreeMap::new()));
             for r in records.iter().filter(|r| r.data["lastError"] == FAILED) {
-                let why = match (&ledger, &holds) {
-                    (Ok(ledger), Some(holds)) => (sim.check_adapter())
-                        .and_then(|()| self.check_release(&sim, ledger, holds, r))
+                // In the order of `google retry`, which needs the setting first.
+                let why = match (sim.check_adapter(), &ledger, &holds) {
+                    (Err(error), ..) => Some(Reason::of(&error)),
+                    (_, Ok(ledger), Some(holds)) => (self.check_release(&sim, ledger, holds, r))
                         .err()
                         .map(|e| (holds.claims).reason(self, &sim, r, Reason::of(&e))),
-                    (Err(error), _) => Some(Reason::of(error)),
+                    (_, Err(error), _) => Some(Reason::of(error)),
                     _ => None,
                 };
                 if let Some(why) = why {
@@ -4204,6 +4219,8 @@ fn an_attempt_that_is_there_is_not_called_unsaved() {
     ] {
         assert!(error.contains("cannot be saved"), "{error}");
         assert_eq!(error.contains(GONE), gone, "{error}");
+        let stays = "Leave the file as it is and make no other call";
+        assert_eq!(error.contains(stays), !gone, "{error}");
     }
     for error in [synced, taken, there, hidden, closed] {
         assert!(error.contains("record a may have been applied"), "{error}");

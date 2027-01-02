@@ -1663,6 +1663,11 @@ fn no_retry_is_offered_for_an_insert_that_names_its_calendar_by_a_key() {
             let why = "offline writes require task_management.gws_binary: fake-gws";
             assert!(shown().contains(why), "{}", shown());
             refused(root, retry, why);
+            // Both name the setting first, also if the ledger cannot be read.
+            put(root, LEDGER, "{");
+            assert!(shown().contains(why), "{}", shown());
+            refused(root, retry, why);
+            fs::remove_file(root.join(LEDGER)).unwrap();
             config(root, &renamed(CONFIG));
         }
         let report = held(root, "a", "names its calendar by the key");
@@ -1671,6 +1676,84 @@ fn no_retry_is_offered_for_an_insert_that_names_its_calendar_by_a_key() {
         refused(root, retry, "names its calendar by the key");
         assert_eq!(get(root, &record_path("a")), record);
         assert_eq!(call_count(root), 0);
+    }
+}
+
+// Issue #94: the retry of an update is refused as long as its calendar is not the
+// default one, so the view names that first.
+#[test]
+fn no_retry_is_offered_for_an_update_on_another_calendar_than_the_default() {
+    for error in [
+        "simulated failure. Run google retry with this id",
+        "an unrecognized value",
+    ] {
+        let tmp = fixture(&json!({"notes":{(ONE):linked(TIMED, "evt-a")}}));
+        let root = tmp.path();
+        let mut record = insert_record(true, "a", ONE);
+        record["googleTaskId"] = json!("evt-a");
+        record["status"] = json!("retryNeeded");
+        record["attempts"] = json!(1);
+        record["lastError"] = json!(error);
+        save(root, &record_path("a"), &record);
+        let entry = json!({"calendarId":DEFAULT,"relPath":ONE,"payload":{},
+            "syncedAt":"2026-07-20T00:00:00Z"});
+        save(root, LEDGER, &json!({"schema":1,"events":{"evt-a":entry}}));
+        let reason = || {
+            let view = ok(root, VIEW);
+            view["records"][0]["reason"].as_str().unwrap().to_owned()
+        };
+        assert!(reason().contains("google retry a"), "{}", reason());
+        let other = CONFIG.replace("default_calendar: team", "default_calendar: other");
+        assert_ne!(other, CONFIG);
+        config(root, &other);
+        let why = "calendar_destination_";
+        assert!(reason().contains(why), "{}", reason());
+        assert!(!reason().contains("google retry"), "{}", reason());
+        held(root, "a", why);
+        config(root, CONFIG);
+        assert!(reason().contains("google retry a"), "{}", reason());
+        assert_eq!(get(root, &record_path("a")), record);
+        assert_eq!(call_count(root), 0);
+    }
+}
+
+// Issue #94: a drain holds a failed record also once its note is back, so the
+// record is released first.
+#[test]
+fn a_failed_record_of_a_moved_note_is_released_before_the_drain() {
+    for (status, released) in [("ready", true), ("retryNeeded", false)] {
+        let tmp = fixture(&json!({"notes":{(MOVED):TIMED}}));
+        let root = tmp.path();
+        let mut record = insert_record(true, "a", ONE);
+        record["status"] = json!(status);
+        if !released {
+            record["attempts"] = json!(1);
+            record["lastError"] = json!("simulated failure. Run google retry with this id");
+        }
+        save(root, &record_path("a"), &record);
+        let why = |root: &Path| {
+            let view = ok(root, VIEW);
+            view["records"][0]["reason"].as_str().unwrap().to_owned()
+        };
+        let first = "run google drain --dry-run, which shows how to release the record";
+        assert_eq!(!why(root).contains(first), released, "{}", why(root));
+        assert_eq!(
+            why(root).contains("run google drain, then move it again"),
+            released
+        );
+        if !released {
+            let shown = ok(root, STATUS)[0]["lastError"].to_string();
+            assert!(shown.contains(first), "{shown}");
+        }
+        fs::create_dir_all(root.join(ONE).parent().unwrap()).unwrap();
+        fs::rename(root.join(MOVED), root.join(ONE)).unwrap();
+        if !released {
+            assert!(why(root).contains("google retry a"), "{}", why(root));
+            ok(root, &["google", "retry", "a"]);
+        }
+        assert_eq!(viewed_drain(root, &[])["synced"], json!(["a"]));
+        fs::rename(root.join(ONE), root.join(MOVED)).unwrap();
+        assert_eq!(get(root, &record_path("a"))["status"], "synced");
     }
 }
 

@@ -231,6 +231,17 @@ fn parent(path: &Path) -> Result<&Path> {
         .context("invalid file path. Choose a file inside a workspace directory")
 }
 
+/// The cause of a failed write whose file is in place all the same.
+#[derive(Debug)]
+#[cfg_attr(not(unix), allow(dead_code))]
+pub(crate) struct Unsynced;
+
+impl std::fmt::Display for Unsynced {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("the file was written, but its folder could not be synced")
+    }
+}
+
 /// As `atomic`, but only in a directory that is there.
 pub(crate) fn atomic_within(path: &Path, bytes: &[u8], new: bool) -> Result<()> {
     let parent = parent(path)?;
@@ -252,13 +263,37 @@ pub(crate) fn atomic_within(path: &Path, bytes: &[u8], new: bool) -> Result<()> 
         temp.persist(path)?;
     }
     #[cfg(unix)]
-    File::open(parent)?.sync_all()?;
+    File::open(parent)
+        .and_then(|folder| folder.sync_all())
+        .context(Unsynced)?;
     Ok(())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // The folder can be written but not opened, so only its sync fails.
+    #[cfg(unix)]
+    #[test]
+    fn a_write_says_whether_only_the_sync_of_its_folder_failed() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let mode = |m| fs::set_permissions(dir.path(), fs::Permissions::from_mode(m)).unwrap();
+        mode(0o300);
+        if fs::read_dir(dir.path()).is_ok() {
+            return; // root opens every folder
+        }
+        let path = dir.path().join("a");
+        let (first, second) = (
+            atomic_within(&path, b"1", true).unwrap_err(),
+            atomic_within(&path, b"2", true).unwrap_err(),
+        );
+        mode(0o700);
+        assert!(first.is::<Unsynced>(), "{first:#}");
+        assert!(!second.is::<Unsynced>(), "{second:#}");
+        assert_eq!(fs::read(&path).unwrap(), b"1");
+    }
 
     // Every pair is one file on some volume that is in use.
     #[test]
