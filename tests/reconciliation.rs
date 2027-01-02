@@ -12288,7 +12288,16 @@ mod gws_recovery {
         assert_eq!(get(root, LEDGER)["events"][SPACED]["relPath"], ONE);
         put_plan_approval(root, &id);
         let (_outer, settled) = copy(root);
-        stays(root, &id, "cannot be a Google ID");
+        const WHY: &str = "cannot be a Google ID";
+        stays(root, &id, WHY);
+        let calls = call_count(root);
+        let report = viewed_drain(root, &[&name_of(root, &id)]);
+        let why = report["held"][&id].as_str().unwrap();
+        assert!(why.contains(WHY), "{report}");
+        for done in ["synced", "failed"] {
+            assert!(!report[done].to_string().contains(&id), "{report}");
+        }
+        assert_eq!(call_count(root), calls);
         ends(root, &id, true);
 
         let mut record = get(&settled, &record_path(&id));
