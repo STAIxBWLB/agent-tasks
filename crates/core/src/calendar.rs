@@ -2209,6 +2209,46 @@ fn a_publication_keeps_what_another_program_writes_to_the_ledger() {
     }
 }
 
+// Issue #94: a path in the ledger can be the short 8.3 name of the file that the
+// scan finds under its long one. The volume makes that name.
+#[cfg(windows)]
+#[test]
+fn a_claim_is_found_under_the_short_name_of_its_note() {
+    const DEST: &str = "team@example.com";
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let notes = root.join("tasks/active");
+    for name in [".maru/today", ".maru/task-execution", "tasks/active"] {
+        fs::create_dir_all(root.join(name)).unwrap();
+    }
+    fs::write(root.join(".maru/atask.lock"), "").unwrap();
+    fs::write(root.join(".maru/task-execution/t1.json"), "{}").unwrap();
+    let config = json!({"task_management":{"provider":"gws",
+        "gws_binary":std::env::current_exe().unwrap(),"timezone":"Asia/Seoul",
+        "google":{"calendar":{"default_calendar":"team","calendars":{"team":{"id":DEST}}}}}});
+    fs::write(root.join("workspace.config.yaml"), config.to_string()).unwrap();
+    let note = "---\ntaskId: t1\ntitle: T\ncalendarStart: '2026-07-21T10:00:00Z'\ncalendarEventId: kept\n---\n";
+    fs::write(notes.join("a-rather-long-name.md"), note).unwrap();
+    let out = std::process::Command::new("cmd")
+        .args(["/C", "for", "%I", "in", "(*.md)", "do", "@echo", "%~snxI"])
+        .current_dir(&notes)
+        .output()
+        .unwrap();
+    let short = String::from_utf8(out.stdout).unwrap().trim().to_lowercase();
+    if !short.contains('~') {
+        eprintln!("this volume makes no short names, got {short:?}");
+        return;
+    }
+    let entry = json!({"calendarId":DEST,"relPath":format!("tasks/active/{short}"),
+        "payload":{},"syncedAt":"2026-07-20T00:00:00Z"});
+    let ledger = json!({"schema":1,"events":{"kept":entry,"other":entry}});
+    fs::write(root.join(LEDGER), ledger.to_string()).unwrap();
+    let ws = Workspace::open_fixture(root).unwrap();
+    let plan = ws.calendar_sync(None, false, None).unwrap();
+    let why = &plan.held["calendarDelete:other"];
+    assert!(why.contains("desktop execution claim"), "{why}");
+}
+
 #[cfg(unix)]
 #[test]
 fn a_ledger_that_cannot_be_read_says_what_to_check() {
