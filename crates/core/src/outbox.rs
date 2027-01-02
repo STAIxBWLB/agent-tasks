@@ -1455,7 +1455,7 @@ impl Record {
         let holds = Holds::inspect(&disk, sim, &ledger, &records, &BTreeMap::new());
         ensure!(
             disk.check_release(sim, &ledger, &holds, self).is_ok(),
-            "record {} waits for what a drain writes for another record, so google retry would refuse it now. Look at google drain --dry-run, run the same google drain without --dry-run, then look at it again, which shows the next step",
+            "record {} waits for what a drain writes for another record, so google retry would refuse it now. If what google drain --dry-run shows for the other records is what you want, a delete of an event included, run the same google drain without --dry-run. Then run google drain --dry-run without names, which shows the next step",
             self.id()
         );
         Ok(())

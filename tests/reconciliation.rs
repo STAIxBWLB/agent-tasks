@@ -235,7 +235,8 @@ fn no_live_sends(root: &Path, report: &Value) {
         no_live_send(root, text);
     }
 }
-const DRAIN_FIRST: &str = "run the same google drain without --dry-run, then look at it again";
+const DRAIN_FIRST: &str =
+    "run the same google drain without --dry-run. Then run google drain --dry-run without names";
 const NEXT: &str = "run google drain --dry-run, which shows the next step";
 #[cfg(unix)]
 const NO_RETRY: &str = "google retry releases no record with provider: gws";
@@ -15583,8 +15584,10 @@ fn a_retry_that_needs_a_waiting_receipt_is_offered_after_the_drain() {
             assert!(!reason.contains("run google retry"), "{plan}");
         }
         // The drain settles the receipt, and then the retry is what is left.
+        let calls = call_count(root);
         let report = run(root, DRAIN);
         assert_eq!(report["synced"], json!(["aa"]), "{report}");
+        assert_eq!(call_count(root), calls);
         let reason = report["held"]["bb"].as_str().unwrap();
         assert!(reason.contains("run google retry bb"), "{report}");
         let view = ok(root, VIEW)["records"].to_string();
@@ -15618,8 +15621,10 @@ fn a_retry_that_needs_a_waiting_delete_is_offered_after_the_drain() {
     let view = ok(root, VIEW);
     let reason = view["records"][1]["reason"].as_str().unwrap();
     assert!(reason.contains(DRAIN_FIRST), "{view}");
+    let calls = call_count(root);
     let report = run(root, DRAIN);
     assert_eq!(report["synced"], json!(["aa"]), "{report}");
+    assert_eq!(call_count(root), calls + 1);
     let reason = report["held"]["bb"].as_str().unwrap();
     assert!(reason.contains("run google retry bb"), "{report}");
     ok(root, retry);
