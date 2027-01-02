@@ -1404,13 +1404,7 @@ impl Record {
             }
             // With its note put back or linked again, the outbox is another one.
             let in_place = match r["op"].as_str() {
-                Some("upsert" | "calendarUpsert") => {
-                    let path = r["taskPath"].as_str().unwrap();
-                    ws.fixture_note(path).is_ok_and(|p| p.is_file())
-                        && (self.calendar()
-                            || self.new_insert()
-                            || links_task(&ws.task_note(path)?, r))
-                }
+                Some("upsert" | "calendarUpsert") => self.note_in_place(ws)?,
                 _ => true,
             };
             let next = if in_place {
@@ -1427,6 +1421,25 @@ impl Record {
         Ok(None)
     }
 
+    /// Whether the note of an upsert is at its path, with the task if the record
+    /// has one. A note that cannot be read is an error, not a missing one.
+    fn note_in_place(&self, ws: &Workspace) -> Result<bool> {
+        let path = self.data["taskPath"].as_str().unwrap();
+        let found = || {
+            Ok(ws.fixture_note(path)?.is_file()
+                && (self.calendar()
+                    || self.new_insert()
+                    || links_task(&ws.task_note(path)?, &self.data)))
+        };
+        found().map_err(|error: anyhow::Error| {
+            anyhow::Error::new(naming!(
+                [path],
+                "the note of record {} at {path:?} cannot be checked. Repair the cause and {VIEW_NEXT}. Cause: {error:#}",
+                self.id()
+            ))
+        })
+    }
+
     /// A preview has settled the waiting receipts on its copies, while
     /// `google retry` reads what is on disk. So no retry is offered that the
     /// command would refuse until a drain has run. Only for the fixture.
@@ -1441,7 +1454,7 @@ impl Record {
         let holds = Holds::inspect(&disk, sim, &ledger, &records, &BTreeMap::new());
         ensure!(
             disk.check_release(sim, &ledger, &holds, self).is_ok(),
-            "record {} needs what a drain has yet to write for another record, so google retry would refuse it now. Run google drain first, then google drain --dry-run, which shows the next step",
+            "record {} needs what a drain has yet to write for another record, so google retry would refuse it now. Run google drain --settle-only, which makes no call, then google drain --dry-run, which shows the next step",
             self.id()
         );
         Ok(())
@@ -2158,11 +2171,12 @@ impl Holds {
                     && !record.awaits_confirmation(sim)
                     && !sim.has_receipt(id)
                 {
-                    naming!(
+                    let unread = record.note_in_place(ws).err();
+                    unread.map(|error| Reason::of(&error)).unwrap_or_else(|| naming!(
                         [path],
                         "saved task ID {} has no live link or receipt. Restore the matching receipt and {VIEW_NEXT}. Without one, find the original note and put it back at {path:?} if it moved. If it has no googleTaskId, names no list or the record's (@default when that has none) and no other note carries this ID, put the ID back on it, with the record's googleTaskListId if it has one, and {VIEW_NEXT}. If it has a different ID or list, or another note carries this one or is at that path, stop: keep the record held and reconcile both",
                         r["googleTaskId"]
-                    )
+                    ))
                 } else {
                     match record.check_replay(ws, sim, ledger, false) {
                         Err(error) => Reason::of(&error).map(|_| error.to_string()),

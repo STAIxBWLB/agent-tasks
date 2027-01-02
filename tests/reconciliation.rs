@@ -235,7 +235,8 @@ fn no_live_sends(root: &Path, report: &Value) {
         no_live_send(root, text);
     }
 }
-const DRAIN_FIRST: &str = "Run google drain first, then google drain --dry-run";
+const SETTLE_FIRST: &str =
+    "Run google drain --settle-only, which makes no call, then google drain --dry-run";
 const NEXT: &str = "run google drain --dry-run, which shows the next step";
 #[cfg(unix)]
 const NO_RETRY: &str = "google retry releases no record with provider: gws";
@@ -569,7 +570,6 @@ fn viewed(root: &Path, drain: &[&str], named: &[&str]) -> Value {
         });
         assert!(
             row["reason"].as_str() == foreseen.as_deref()
-                || waits_for_drain(&row["reason"], held, id)
                 || row["outcome"] == "hold" && row["reason"] == *held,
             "{row} {report}"
         );
@@ -581,13 +581,6 @@ fn viewed(root: &Path, drain: &[&str], named: &[&str]) -> Value {
     }
     assert_eq!(listed, expected);
     report
-}
-// Issue #99: the drain has written what the retry needs, so only the view before
-// it says to drain first.
-fn waits_for_drain(view: &Value, held: &Value, id: &Value) -> bool {
-    let has = |text: &Value, part: &str| text.as_str().is_some_and(|t| t.contains(part));
-    let retry = format!("run google retry {} and google drain", id.as_str().unwrap());
-    has(view, DRAIN_FIRST) && !has(view, &retry) && has(held, &retry)
 }
 // What the calendar preview says with gws for a calendar record without a
 // receipt that a drain would hold (issue #52, decision 17).
@@ -645,10 +638,10 @@ fn ok(root: &Path, args: &[&str]) -> Value {
             && !plan["superseded"].as_array().unwrap().contains(&r["id"])
         {
             let id = r["id"].as_str().unwrap();
-            let (shown, held) = (&plan["held"][id], &report["held"][id]);
-            assert!(
-                *shown == planned(root, id, held) || waits_for_drain(shown, held, &r["id"]),
-                "{r} {shown} {held}"
+            assert_eq!(
+                plan["held"][id],
+                planned(root, id, &report["held"][id]),
+                "{r}"
             );
         }
     }
@@ -3824,7 +3817,20 @@ fn a_failed_record_without_its_note_or_link_leads_to_the_view() {
             // The link is right, but the note cannot be read.
             let merged = whole.replacen("---\n", "---\n<<: {tags: [x]}\n", 1);
             put(root, ONE, &merged);
-            assert!(why().contains("Expand the YAML merge"), "{}", why());
+            // The same for an interrupted one.
+            for status in ["syncing", "retryNeeded"] {
+                a["status"] = json!(status);
+                save(root, &record_path("a"), &a);
+                assert!(why().contains("Expand the YAML merge"), "{}", why());
+                assert!(why().contains(NEXT), "{}", why());
+            }
+            #[cfg(unix)]
+            {
+                fs::remove_file(root.join(ONE)).unwrap();
+                std::os::unix::fs::symlink(root.join(TWO), root.join(ONE)).unwrap();
+                assert!(why().contains("unsafe workspace path"), "{}", why());
+                fs::remove_file(root.join(ONE)).unwrap();
+            }
         }
         put(root, ONE, whole);
         save(root, &record_path("b"), &insert_record(false, "b", TWO));
@@ -4119,7 +4125,11 @@ fn malformed_links_cannot_release_an_interrupted_task_insert() {
     );
     let before = snapshot(root);
     held(root, "new", "pending");
-    refused(root, &["google", "retry", "pending"], "no live link");
+    refused(
+        root,
+        &["google", "retry", "pending"],
+        "invalid googleTaskListId",
+    );
     assert_eq!(snapshot(root), before);
 }
 
@@ -15091,7 +15101,10 @@ fn a_synced_event_is_held_while_its_note_is_all_day() {
         if ignored {
             put(root, ".maruignore", ONE);
         }
-        assert!(ok(root, PREVIEW)["held"][&event].is_string());
+        let plan = ok(root, PREVIEW);
+        let reason = plan["held"][&event].as_str().unwrap();
+        let delete = "If that shows no delete of a cancelled event";
+        assert!(reason.contains(delete), "{plan}");
         held(root, &queued, ONE);
         assert_eq!(get(root, STATE), state);
         // The printed way to delete the event works.
@@ -15101,13 +15114,7 @@ fn a_synced_event_is_held_while_its_note_is_all_day() {
             &all_day.replacen("---\n", "---\nstatus: cancelled\n", 1),
         );
         // The delete that waits is in the view of the drain, not in this one.
-        let plan = ok(root, PREVIEW);
-        let reason = plan["held"][&event].as_str().unwrap_or_default();
-        assert!(
-            reason.is_empty() || reason.contains("If that shows no delete of a cancelled event"),
-            "{plan}"
-        );
-        assert_eq!(plan["counts"]["deletes"], 0, "{plan}");
+        assert_eq!(ok(root, PREVIEW)["counts"]["deletes"], 0);
         assert_eq!(viewed_drain(root, &[])["synced"], json!([queued]));
         assert_eq!(get(root, LEDGER)["events"], json!({}));
     }
@@ -15529,7 +15536,7 @@ fn preview_reads_the_links_a_receipt_will_write() {
 // Issue #99: the view settles the receipt of "aa" on copies, and the retry of "bb"
 // reads the disk.
 #[test]
-fn a_retry_that_needs_a_waiting_receipt_is_offered_after_the_drain() {
+fn a_retry_that_needs_a_waiting_receipt_is_offered_after_its_settlement() {
     for calendar in [true, false] {
         let note = if calendar {
             TIMED
@@ -15566,14 +15573,22 @@ fn a_retry_that_needs_a_waiting_receipt_is_offered_after_the_drain() {
         refused(root, retry, why);
         let view = ok(root, VIEW);
         let reason = view["records"][1]["reason"].as_str().unwrap();
-        assert!(reason.contains(DRAIN_FIRST), "{reason}");
+        assert!(reason.contains(SETTLE_FIRST), "{reason}");
         assert!(!reason.contains("run google retry"), "{reason}");
-        // The drain settles the receipt, and then the retry is what is left.
-        let report = held(root, "bb", "run google retry bb and google drain");
+        if calendar {
+            let plan = ok(root, PREVIEW);
+            let reason = plan["held"]["bb"].as_str().unwrap();
+            assert!(reason.contains(SETTLE_FIRST), "{plan}");
+            assert!(!reason.contains("run google retry"), "{plan}");
+        }
+        // It settles the receipt and sends nothing, and then the retry is left.
+        let calls = get(root, STATE)["calls"].clone();
+        let report = ok(root, &["google", "drain", "--settle-only"]);
         assert_eq!(report["synced"], json!(["aa"]), "{report}");
+        assert_eq!(get(root, STATE)["calls"], calls);
         let view = ok(root, VIEW)["records"].to_string();
         assert!(view.contains("run google retry bb"), "{view}");
-        assert!(!view.contains(DRAIN_FIRST), "{view}");
+        assert!(!view.contains(SETTLE_FIRST), "{view}");
         ok(root, retry);
         assert_eq!(ok(root, DRAIN)["synced"], json!(["bb"]));
     }
