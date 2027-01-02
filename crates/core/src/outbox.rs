@@ -5,7 +5,7 @@ use crate::{
     provider::Called,
     reason::{Reason, naming},
     simulation::Simulation,
-    storage::{NoteFile, atomic, folded},
+    storage::{NoteFile, atomic, atomic_within, folded},
     text,
 };
 use anyhow::{Context, Result, bail, ensure};
@@ -126,6 +126,47 @@ pub(crate) enum Replay {
 /// nothing was applied, but a live call may have been.
 const OLD_FAILURE: &str = "previous attempt failed";
 
+/// The extension of a saved attempt whose record file could not be read.
+const ATTEMPT: &str = "attempt";
+
+/// The file of a record is there, but does not show whose record it is.
+struct Unreadable;
+
+/// The JSON object in a file, `None` if the file is gone.
+fn read_object(path: &Path) -> Result<Option<Value>, Unreadable> {
+    let text = match fs::read(path) {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        text => text.map_err(|_| Unreadable)?,
+    };
+    (serde_json::from_slice(&text).ok())
+        .filter(Value::is_object)
+        .map(Some)
+        .ok_or(Unreadable)
+}
+
+/// What is in the file of a record after its call. Another program can write it
+/// at any time, so it is read once, and all that follows goes by that reading.
+#[derive(Debug, PartialEq)]
+enum Left {
+    /// The record as it was saved before the call.
+    Ours,
+    /// The state before that, or after a call that was made another state of the
+    /// same change. It is no newer change.
+    Stale,
+    Gone,
+    /// The record of a desktop web action, which atask never writes.
+    Web,
+    /// Another change.
+    Other(Value),
+    /// It does not show whose record it is.
+    Unclear,
+}
+
+fn web_action(data: &Value) -> bool {
+    let action = &data["webActionId"];
+    !action.is_null() && action != ""
+}
+
 /// After `google confirm`, with the ID of the record.
 const SETTLE_AFTER: &str = "then google drain --dry-run --settle-only and google drain --settle-only with the name it shows for";
 
@@ -168,8 +209,7 @@ impl Record {
     /// acknowledged that action. Any value counts, also an ID that Maru itself
     /// would not hold, because atask cannot tell what it means.
     pub fn web_action(&self) -> bool {
-        let action = &self.data["webActionId"];
-        !action.is_null() && action != ""
+        web_action(&self.data)
     }
 
     fn check_writable(&self) -> Result<()> {
@@ -212,67 +252,138 @@ impl Record {
         })
     }
 
+    /// The record that the text of the file at `path` holds.
+    fn parse(path: PathBuf, text: &[u8]) -> Result<Record> {
+        let data: Value = serde_json::from_slice(text)
+            .with_context(|| format!("repair malformed outbox record {}", path.display()))?;
+        let id = data["id"]
+            .as_str()
+            .context("missing outbox id. Restore the record")?;
+        ensure!(
+            !id.is_empty()
+                && id
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b"-_".contains(&b))
+                && path.file_stem().unwrap() == id,
+            "outbox id mismatch. Restore matching record and filename"
+        );
+        ensure!(
+            matches!(
+                data["op"].as_str(),
+                Some(
+                    "complete"
+                        | "reopen"
+                        | "upsert"
+                        | "delete"
+                        | "calendarUpsert"
+                        | "calendarDelete"
+                )
+            ) && matches!(
+                data["status"].as_str(),
+                Some("prepared" | "ready" | "syncing" | "synced" | "authBlocked" | "retryNeeded")
+            ) && data["taskPath"].is_string()
+                && data["googleTaskId"].is_string(),
+            "unsupported outbox record {id}. Check its operation, status, taskPath and googleTaskId"
+        );
+        check_destination(&data, &path)?;
+        Ok(Record { path, data })
+    }
+
+    /// Whether this is what `save_apart` leaves, going by its content.
+    fn saved_attempt(&self) -> bool {
+        self.effect_unrecorded()
+            && self.data["status"] != "prepared"
+            && self.data[SEND_APPROVAL].is_null()
+    }
+
     fn save(&self, ws: &Workspace) -> Result<()> {
         self.check_writable()?;
         if ws.preview {
             return Ok(());
         }
-        atomic(&self.path, &serde_json::to_vec_pretty(&self.data)?, false)
+        atomic_within(&self.path, &serde_json::to_vec_pretty(&self.data)?, false)
             .context("cannot save outbox status. Check permissions and inspect google status before retrying")
     }
 
     /// Save after a call, which is evidence also if the file is gone by then.
     fn save_result(&self, ws: &Workspace) -> Result<()> {
-        if ws.preview || self.path.try_exists()? {
-            return self.save(ws);
+        if !ws.preview && !self.path.try_exists().unwrap_or(true) {
+            return self.restore();
         }
-        atomic(&self.path, &serde_json::to_vec_pretty(&self.data)?, true)
-            .context("the file of this record was removed while its call ran and cannot be written back. Check permissions and inspect google status before retrying")
+        self.save(ws)
     }
 
-    /// Whether the file still holds this record after its call. One that is gone,
-    /// or is as it was `before` the attempt was recorded, is no newer change. After
-    /// a call that was made, neither is another state of the same change. It is
-    /// written back at once, before anything else can fail.
-    fn keep_attempt(&self, ws: &Workspace, before: &str, made: bool) -> bool {
-        if self.unchanged() {
-            return true;
-        }
-        let ours = match self.on_disk() {
-            Some(data) => {
-                let same =
-                    || crate::simulation::intent(&data) == crate::simulation::intent(&self.data);
-                let text = data.to_string();
-                text == before || made && same() && !self.taken_over()
-            }
-            None => self.path.try_exists().is_ok_and(|exists| !exists),
+    /// Write back the file of this record, which was gone after its call. One
+    /// that another program put there since then is not written over, and an
+    /// outbox that is gone itself is not made again for this one record.
+    fn restore(&self) -> Result<()> {
+        atomic_within(&self.path, &serde_json::to_vec_pretty(&self.data)?, true).with_context(|| {
+            format!(
+                "the call of record {} may have been applied, but its file was removed while the call ran and cannot be written back to {}. Check that the outbox is there and its permissions, and make no other call until you know what this one did",
+                self.id(),
+                self.path.display()
+            )
+        })
+    }
+
+    /// Save beside the file of this record, which another program left so that
+    /// it does not show whose record it is. `Workspace::records` refuses the
+    /// outbox until a person has settled that.
+    fn save_apart(&self) -> Result<()> {
+        let path = self.path.with_extension(ATTEMPT);
+        atomic_within(&path, &serde_json::to_vec_pretty(&self.data)?, true).with_context(|| {
+            format!(
+                "the call of record {} may have been applied, but its file could not be read or written back after the call, and the attempt cannot be saved in {}. Check permissions, leave the file as it is and make no other call until you know what this one did",
+                self.id(),
+                path.display()
+            )
+        })
+    }
+
+    /// What the call left, going by one reading of the file. `before` is the
+    /// record before the attempt was saved.
+    fn left(&self, now: Result<Option<Value>, Unreadable>, before: &str, made: bool) -> Left {
+        let data = match now {
+            Ok(Some(data)) => data,
+            Ok(None) => return Left::Gone,
+            Err(Unreadable) => return Left::Unclear,
         };
-        ours && self.save_result(ws).is_ok()
+        let (text, ours) = (data.to_string(), self.data.to_string());
+        if text == ours {
+            Left::Ours
+        } else if text == before {
+            Left::Stale
+        } else if web_action(&data) {
+            Left::Web
+        } else if made && crate::simulation::intent(&data) == crate::simulation::intent(&self.data)
+        {
+            Left::Stale
+        } else {
+            Left::Other(data)
+        }
     }
 
-    /// The call used the approval up, also if the newer file still has it. No
+    /// Writes this record back where the call left no newer change, at once,
+    /// before anything else can fail. If that fails, another program can have put
+    /// a file there, and nothing says whose it is.
+    fn write_back(&self, ws: &Workspace, left: Left) -> Left {
+        let written = match left {
+            Left::Stale => self.save(ws),
+            Left::Gone => self.restore(),
+            left => return left,
+        };
+        written.map_or(Left::Unclear, |()| Left::Ours)
+    }
+
+    /// The call used the approval up, also if this newer file still has it. No
     /// other can have been given: the drain holds the lock that `google approve`
     /// needs.
-    fn use_up(&self, ws: &Workspace) -> Result<()> {
-        let Some(mut data) = self.on_disk().filter(|_| !self.taken_over()) else {
-            return Ok(());
-        };
-        if (data.as_object_mut())
-            .and_then(|r| r.remove(SEND_APPROVAL))
-            .is_none()
-        {
+    fn use_up(mut self, ws: &Workspace) -> Result<()> {
+        let fields = self.data.as_object_mut().unwrap();
+        if fields.remove(SEND_APPROVAL).is_none() {
             return Ok(());
         }
-        let path = self.path.clone();
-        Record { path, data }.save(ws)
-    }
-
-    /// Whether the file has become the record of a desktop web action.
-    fn taken_over(&self) -> bool {
-        self.on_disk().is_some_and(|data| {
-            let path = self.path.clone();
-            Record { path, data }.web_action()
-        })
+        self.save(ws)
     }
 
     /// Refuses a record whose change is recorded as applied, also one that no
@@ -621,14 +732,11 @@ impl Record {
         }
     }
 
-    fn on_disk(&self) -> Option<Value> {
-        (fs::read(&self.path).ok()).and_then(|text| serde_json::from_slice(&text).ok())
-    }
-
     /// Whether the file still holds this record. Two values are equal in any key
     /// order, and the intent is not, so this compares their text.
     fn unchanged(&self) -> bool {
-        self.on_disk().map(|now| now.to_string()) == Some(self.data.to_string())
+        let now = read_object(&self.path).ok().flatten();
+        now.map(|now| now.to_string()) == Some(self.data.to_string())
     }
 
     /// Why no confirmation is offered. The refusal can be one that a person can
@@ -2037,11 +2145,39 @@ impl Workspace {
         if !dir.try_exists()? {
             return Ok(records);
         }
-        for item in
-            fs::read_dir(dir).context("cannot list outbox. Check .maru/today/outbox permissions")?
-        {
-            let entry =
-                item.context("cannot read outbox directory entry. Check fixture permissions")?;
+        let entries = fs::read_dir(dir)
+            .context("cannot list outbox. Check .maru/today/outbox permissions")?
+            .collect::<std::io::Result<Vec<_>>>()
+            .context("cannot read outbox directory entry. Check fixture permissions")?;
+        // Before any record is read: its own may still be unreadable.
+        for entry in &entries {
+            let path = entry.path();
+            if path.extension().is_none_or(|e| e != ATTEMPT) {
+                continue;
+            }
+            let id = path.file_stem().unwrap_or_default().to_string_lossy();
+            // Another program can have put a file there, and then none was saved.
+            let saved = entry.file_type()?.is_file()
+                && fs::read(&path).is_ok_and(|text| {
+                    Record::parse(path.with_extension("json"), &text)
+                        .is_ok_and(|saved| saved.saved_attempt())
+                });
+            let found = if saved {
+                format!(
+                    "the call of record {id} may have been applied, but its file could not be read or written back after the call. atask left what was there as it was and saved the attempt in {}",
+                    path.display()
+                )
+            } else {
+                format!(
+                    "{} does not hold the attempt of a call, so atask cannot tell whether a call of record {id} may have been applied. Leave that file and the one of the record as they are",
+                    path.display()
+                )
+            };
+            bail!(
+                "{found}. Every google command and calendar sync are refused until you have followed \"A record file that could not be read after its call\" in docs/live-run.md"
+            );
+        }
+        for entry in entries {
             let path = entry.path();
             if path.extension().is_none_or(|e| e != "json") {
                 continue;
@@ -2050,46 +2186,13 @@ impl Workspace {
                 entry.file_type()?.is_file(),
                 "invalid outbox entry. Use only regular JSON files"
             );
-            let data: Value = serde_json::from_slice(&fs::read(&path).with_context(|| {
+            let text = fs::read(&path).with_context(|| {
                 format!(
                     "cannot read outbox entry. Check permissions on {}",
                     path.display()
                 )
-            })?)
-            .with_context(|| format!("repair malformed outbox record {}", path.display()))?;
-            let id = data["id"]
-                .as_str()
-                .context("missing outbox id. Restore the record")?;
-            ensure!(
-                !id.is_empty()
-                    && id
-                        .bytes()
-                        .all(|b| b.is_ascii_alphanumeric() || b"-_".contains(&b))
-                    && path.file_stem().unwrap() == id,
-                "outbox id mismatch. Restore matching record and filename"
-            );
-            ensure!(
-                matches!(
-                    data["op"].as_str(),
-                    Some(
-                        "complete"
-                            | "reopen"
-                            | "upsert"
-                            | "delete"
-                            | "calendarUpsert"
-                            | "calendarDelete"
-                    )
-                ) && matches!(
-                    data["status"].as_str(),
-                    Some(
-                        "prepared" | "ready" | "syncing" | "synced" | "authBlocked" | "retryNeeded"
-                    )
-                ) && data["taskPath"].is_string()
-                    && data["googleTaskId"].is_string(),
-                "unsupported outbox record {id}. Check its operation, status, taskPath and googleTaskId"
-            );
-            check_destination(&data, &path)?;
-            records.push(Record { path, data });
+            })?;
+            records.push(Record::parse(path, &text)?);
         }
         records.sort_by(|a, b| a.id().cmp(b.id()));
         Ok(records)
@@ -3566,8 +3669,13 @@ impl Workspace {
                     // Another program can have written the file while the call
                     // ran. Nothing here has changed the record since its save.
                     let made = matches!(called, Ok(Called::Done(_)));
-                    replaced =
-                        sim.live() && !self.preview && !record.keep_attempt(self, &before, made);
+                    let left = if sim.live() && !self.preview {
+                        let left = record.left(read_object(&record.path), &before, made);
+                        record.write_back(self, left)
+                    } else {
+                        Left::Ours
+                    };
+                    replaced = left != Left::Ours;
                     if replaced {
                         overtaken = Some(id.clone());
                     }
@@ -3642,15 +3750,29 @@ impl Workspace {
                         // one, the change could be sent twice. atask never sends
                         // or writes a record of the desktop.
                         let error = record.data["lastError"].as_str().unwrap_or_default();
-                        if replaced && (crate::provider::refused(error) || record.taken_over()) {
-                            let reason = format!(
-                                "{error}. The file of record {id} changed while the call ran, so its new state was kept"
-                            );
-                            record.use_up(self)?;
-                            report.failed.retain(|failed| *failed != id);
-                            report.held.insert(id, Reason::plain(reason));
-                        } else {
-                            record.save_result(self)?;
+                        let refused = crate::provider::refused(error);
+                        match left {
+                            // The file was written back, or never changed.
+                            Left::Ours => record.save_result(self)?,
+                            left if refused || left == Left::Web => {
+                                let reason = format!(
+                                    "{error}. The file of record {id} changed while the call ran, so its new state was kept"
+                                );
+                                if let Left::Other(data) = left {
+                                    let path = record.path.clone();
+                                    Record { path, data }.use_up(self)?;
+                                }
+                                report.failed.retain(|failed| *failed != id);
+                                report.held.insert(id, Reason::plain(reason));
+                            }
+                            Left::Other(_) => record.save_result(self)?,
+                            _ => {
+                                // It may be one of the desktop.
+                                record.save_apart()?;
+                                if let Some(known) = report.called.get_mut(&id) {
+                                    known.push_str(", and it could not be read or written back. What is there was left as it is, and the attempt was saved beside it, so the next command is refused and names the section of docs/live-run.md to follow");
+                                }
+                            }
                         }
                         continue;
                     };
@@ -3850,6 +3972,72 @@ fn another_key_order_is_another_record() {
     assert_eq!(value, record.data);
     fs::write(&record.path, swapped).unwrap();
     assert!(!record.unchanged());
+}
+
+// One reading decides it all. Nothing here can show the time between that
+// reading and the write, in which another program can still change the file.
+#[test]
+fn one_reading_says_what_a_call_left() {
+    let dir = tempfile::tempdir().unwrap();
+    fs::create_dir(dir.path().join(".maru")).unwrap();
+    fs::write(dir.path().join("atask-fixture.json"), "{}").unwrap();
+    let ws = Workspace::open_fixture(dir.path()).unwrap();
+    let path = dir.path().join("a.json");
+    let old = json!({"id":"a","op":"complete","status":"ready","payload":{"title":"T"}});
+    let with = |key: &str, value: Value| {
+        let mut data = old.clone();
+        data[key] = value;
+        data
+    };
+    let record = Record {
+        path: path.clone(),
+        data: with("status", json!("syncing")),
+    };
+    let before = old.to_string();
+    let (state, other) = (
+        with("status", json!("retryNeeded")),
+        with("payload", json!({"title":"Another"})),
+    );
+    let web = with("webActionId", json!("w"));
+    let read = |data: &Value| Ok(Some(data.clone()));
+    for made in [false, true] {
+        let same = if made {
+            Left::Stale
+        } else {
+            Left::Other(state.clone())
+        };
+        for (now, left) in [
+            (read(&record.data), Left::Ours),
+            (read(&old), Left::Stale),
+            (read(&state), same),
+            (read(&other), Left::Other(other.clone())),
+            (read(&web), Left::Web),
+            (Ok(None), Left::Gone),
+            (Err(Unreadable), Left::Unclear),
+        ] {
+            assert_eq!(record.left(now, &before, made), left, "{made}");
+        }
+    }
+
+    // Only a stale file is replaced, and one that is gone only if none is there.
+    let ours = serde_json::to_string_pretty(&record.data).unwrap();
+    for (left, there, after, text) in [
+        (Left::Stale, Some("{}"), Left::Ours, Some(ours.as_str())),
+        (Left::Gone, None, Left::Ours, Some(&ours)),
+        (Left::Gone, Some("new"), Left::Unclear, Some("new")),
+        (Left::Web, Some("new"), Left::Web, Some("new")),
+        (Left::Unclear, Some("new"), Left::Unclear, Some("new")),
+    ] {
+        let _ = fs::remove_file(&path);
+        if let Some(there) = there {
+            fs::write(&path, there).unwrap();
+        }
+        assert_eq!(record.write_back(&ws, left), after);
+        assert_eq!(fs::read_to_string(&path).ok().as_deref(), text);
+    }
+    fs::remove_dir_all(dir.path()).unwrap();
+    assert_eq!(record.write_back(&ws, Left::Gone), Left::Unclear);
+    assert!(!dir.path().exists());
 }
 
 #[cfg(unix)]

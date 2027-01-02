@@ -13314,11 +13314,15 @@ mod gws_recovery {
             }
             let file = root.join(record_path(&id));
             let old = fs::read(&file).unwrap();
-            let refused = "printf '{' > \"$1\"; echo '{\"error\":{\"code\":400}}' >&2; exit 1";
+            // JSON that is no record counts as unreadable too.
+            let broken = if planned { "[]" } else { "{" };
+            let refused = format!(
+                "printf '{broken}' > \"$1\"; echo '{{\"error\":{{\"code\":400}}}}' >&2; exit 1"
+            );
             for (name, text) in [
                 ("say", ""),
                 ("path", file.to_str().unwrap()),
-                ("during", refused),
+                ("during", &refused),
             ] {
                 fs::write(stub.dir.path().join(name), text).unwrap();
             }
@@ -13327,7 +13331,7 @@ mod gws_recovery {
             let name = name_of(root, &id);
             run(root, &[DRAIN, &["--", &name]].concat());
             assert_eq!(call_count(root), calls + 1, "{op}");
-            assert_eq!(fs::read(&file).unwrap(), b"{", "{op}");
+            assert_eq!(fs::read_to_string(&file).unwrap(), broken, "{op}");
 
             fs::write(&file, old).unwrap();
             stub.mode("ok");
@@ -13347,6 +13351,263 @@ mod gws_recovery {
             };
             let name = approved(root, &id, stated);
             sends_once(root, &id, &name);
+        }
+    }
+
+    // After a call with an unknown outcome, a file that cannot be read may be a
+    // record of the desktop app. It stays, and the attempt is saved beside it,
+    // where it stops every command until a person has settled it.
+    #[test]
+    #[cfg_attr(not(debug_assertions), ignore = "needs the test switch")]
+    fn an_unreadable_record_file_is_kept_after_an_unknown_outcome() {
+        const KEPT: &str = "its file could not be read or written back after the call";
+        const UNKNOWN: &str = "; echo '{\"error\":{\"code\":500}}' >&2; exit 1";
+        for op in [
+            "task insert",
+            "task complete",
+            "calendar insert",
+            "calendar unbound",
+        ] {
+            for broken in ["", "{", "[]", r#"{"webActionId":"a-web-action","#] {
+                let at = format!("{op}, {broken:?}");
+                let stub = Stub::new();
+                let (tmp, id) = callable(op, &stub);
+                let root = tmp.path();
+                if op == "calendar insert" {
+                    put_plan_approval(root, &id);
+                } else {
+                    approved(root, &id, &[]);
+                }
+                let file = root.join(record_path(&id));
+                let attempt = file.with_extension("attempt");
+                let old = get(root, &record_path(&id));
+                let write = |name: &str, text: &str| {
+                    fs::write(stub.dir.path().join(name), text).unwrap();
+                };
+                write("say", "");
+                write("note", broken);
+                write("path", file.to_str().unwrap());
+                write("during", &format!("cp \"$2\" \"$1\"{UNKNOWN}"));
+                stub.mode("during");
+                let name = name_of(root, &id);
+                let drain = [DRAIN, &["--", &name]].concat();
+
+                // Without a place for the attempt the drain stops, and the file
+                // stays all the same.
+                let (_outer, full) = copy(root);
+                let other = full.join(record_path(&id));
+                write("path", other.to_str().unwrap());
+                let taken = format!("cp \"$2\" \"$1\"; : > \"${{1%.json}}.attempt\"{UNKNOWN}");
+                write("during", &taken);
+                let out = cli(&full, &drain).output().unwrap();
+                let error = String::from_utf8_lossy(&out.stderr);
+                assert!(!out.status.success(), "{at}: {error}");
+                assert!(error.contains("may have been applied"), "{at}: {error}");
+                assert!(error.contains(&id), "{at}: {error}");
+                assert_eq!(fs::read_to_string(&other).unwrap(), broken, "{at}");
+                // The file in that place is not taken for the attempt.
+                shipped_refused(&full, STATUS, "does not hold the attempt of a call");
+                shipped_refused(
+                    &full,
+                    STATUS,
+                    other.with_extension("attempt").to_str().unwrap(),
+                );
+
+                // Nor is one that is no record of an unknown outcome.
+                let mut odd = json!({"id": id, "lastError": "provider_outcome_unknown: x"});
+                let place = other.with_extension("attempt");
+                for _ in 0..2 {
+                    fs::write(&place, odd.to_string()).unwrap();
+                    shipped_refused(&full, STATUS, "does not hold the attempt of a call");
+                    odd = old.clone();
+                }
+                // One that nothing writes to is not waited for.
+                fs::remove_file(&place).unwrap();
+                let pipe = Command::new("mkfifo").arg(&place).status();
+                assert!(pipe.unwrap().success());
+                let out = shipped_cli(&full, STATUS).output().unwrap();
+                let error = String::from_utf8_lossy(&out.stderr);
+                assert!(error.contains("does not hold the attempt"), "{at}: {error}");
+
+                // Nor can it be saved if the whole outbox cannot be reached.
+                for instead in ["; : > \"$d\"", ""] {
+                    let (_outer, lost) = copy(root);
+                    let other = lost.join(record_path(&id));
+                    write("path", other.to_str().unwrap());
+                    let taken = format!("d=${{1%/*}}; mv \"$d\" \"$d.away\"{instead}{UNKNOWN}");
+                    write("during", &taken);
+                    let out = cli(&lost, &drain).output().unwrap();
+                    let error = String::from_utf8_lossy(&out.stderr);
+                    assert!(!out.status.success(), "{at}: {error}");
+                    assert!(error.contains("may have been applied"), "{at}: {error}");
+                    assert!(error.contains(&id), "{at}: {error}");
+                    // An outbox with this one record would hide the others.
+                    assert!(!other.parent().unwrap().is_dir(), "{at}");
+                }
+                write("path", file.to_str().unwrap());
+                write("during", &format!("cp \"$2\" \"$1\"{UNKNOWN}"));
+
+                let calls = call_count(root);
+                let report = run(root, &drain);
+                assert_eq!(call_count(root), calls + 1, "{at}: {report}");
+                let why = report["held"][&id].as_str().unwrap();
+                assert!(why.contains("changed while the call ran"), "{at}: {why}");
+                assert!(
+                    why.contains("the attempt was saved beside it"),
+                    "{at}: {why}"
+                );
+                assert_eq!(fs::read_to_string(&file).unwrap(), broken, "{at}");
+                let saved = parse(&fs::read_to_string(&attempt).unwrap());
+                assert!(saved["sendApproval"].is_null(), "{at}: {saved}");
+                assert!(!saved["lastError"].is_null(), "{at}: {saved}");
+                for field in ["id", "op", "taskPath", "payload", "calendar"] {
+                    assert_eq!(saved[field], old[field], "{at}: {field}");
+                }
+
+                // Also once the file can be read, and is approved, again.
+                let mut fresh = old.clone();
+                fresh["sendApproval"]["approvedAt"] = json!(chrono::Utc::now().to_rfc3339());
+                let mut web = old.clone();
+                web["webActionId"] = json!("a-web-action");
+                let intent = name.split_once('=').unwrap().1;
+                for text in [None, Some(&fresh), Some(&web)] {
+                    if let Some(text) = text {
+                        save(root, &record_path(&id), text);
+                    }
+                    for args in [
+                        STATUS,
+                        VIEW,
+                        PREVIEW,
+                        &drain,
+                        &["google", "retry", "--", &id],
+                        &["google", "approve", "--intent", intent, "--", &id],
+                        &end_args(&id, intent, true),
+                        &[
+                            "google",
+                            "confirm",
+                            "--intent",
+                            intent,
+                            &format!("--remote-id={SENT}"),
+                            "--",
+                            &id,
+                        ],
+                        &[PUBLISH, &["--plan", &"f".repeat(64)]].concat(),
+                    ] {
+                        shipped_refused(root, args, KEPT);
+                        shipped_refused(root, args, attempt.to_str().unwrap());
+                    }
+                }
+                stub.mode("ok");
+
+                // Only the attempt keeps the approved one from being sent.
+                let (_outer, control) = copy(root);
+                save(&control, &record_path(&id), &fresh);
+                fs::remove_file(control.join(record_path(&id)).with_extension("attempt")).unwrap();
+                let sent = call_count(&control);
+                let report = shipped(&control, &drain);
+                assert_eq!(report["synced"], json!([id]), "{at}: {report}");
+                assert_eq!(call_count(&control), sent + 1, "{at}");
+                let calls = call_count(root);
+
+                // The file proved to be one of the desktop app.
+                let (_outer, app) = copy(root);
+                let ended = app.join(".maru/today/outbox-ended");
+                fs::create_dir_all(&ended).unwrap();
+                let apart = app.join(record_path(&id)).with_extension("attempt");
+                fs::rename(apart, ended.join(format!("{id}.attempt"))).unwrap();
+                stays(&app, &id, "web action");
+                assert_eq!(get(&app, &record_path(&id)), web, "{at}");
+                // It was the record of this call, which can still be ended.
+                save(root, &record_path(&id), &fresh);
+                let ended = root.join(".maru/today/outbox-ended");
+                fs::create_dir_all(&ended).unwrap();
+                fs::rename(&file, ended.join(format!("{id}.unread"))).unwrap();
+                fs::rename(&attempt, &file).unwrap();
+                stays(root, &id, "may or may not have been applied");
+                end_refused(root, &id, false, "");
+                ends(root, &id, true);
+                assert_eq!(call_count(root), calls, "{at}");
+            }
+        }
+    }
+
+    // Another program can write the file between two readings of it. Each text
+    // here is what one reading finds, and the record of the desktop is there
+    // after the last of them.
+    #[test]
+    fn a_record_of_the_desktop_that_appears_between_two_readings_is_kept() {
+        const UNKNOWN: &str = "; echo '{\"error\":{\"code\":500}}' >&2; exit 1";
+        for (end, readings) in [
+            (UNKNOWN, &["{"][..]),
+            (UNKNOWN, &["{", "{"]),
+            (UNKNOWN, &["{", "{", "{"]),
+            ("", &["{", "web", "{"]),
+        ] {
+            let at = format!("{end:?}, {readings:?}");
+            let stub = Stub::new();
+            let (tmp, id) = callable("task complete", &stub);
+            let root = tmp.path();
+            let name = approved(root, &id, &[]);
+            let file = root.join(record_path(&id));
+            let mut web = get(root, &record_path(&id));
+            web["webActionId"] = json!("a-web-action");
+            let web = web.to_string();
+            let dir = stub.dir.path();
+            for (name, text) in [
+                (
+                    "say",
+                    if end.is_empty() {
+                        json!({"id": parse(&web)["googleTaskId"]}).to_string()
+                    } else {
+                        String::new()
+                    },
+                ),
+                ("path", file.to_str().unwrap().to_owned()),
+                ("during", format!("ln -f \"${{2%/*}}/pipe0\" \"$1\"{end}")),
+                (&format!("pipe{}", readings.len()), web.clone()),
+            ] {
+                fs::write(dir.join(name), text).unwrap();
+            }
+            for n in 0..readings.len() {
+                let made = Command::new("mkfifo")
+                    .arg(dir.join(format!("pipe{n}")))
+                    .status();
+                assert!(made.unwrap().success());
+            }
+            stub.mode("during");
+            let report = std::thread::scope(|scope| {
+                let writer = scope.spawn(|| {
+                    for (n, text) in readings.iter().enumerate() {
+                        // Opens once the pipe is read, which ends after the next
+                        // file is in its place.
+                        let pipe = fs::File::options()
+                            .write(true)
+                            .open(dir.join(format!("pipe{n}")));
+                        // If atask wrote the file in the meantime, that stays.
+                        if fs::symlink_metadata(&file).unwrap().is_file() {
+                            break;
+                        }
+                        let next = dir.join("next");
+                        fs::hard_link(dir.join(format!("pipe{}", n + 1)), &next).unwrap();
+                        fs::rename(next, &file).unwrap();
+                        let text = if *text == "web" { &web } else { *text };
+                        std::io::Write::write_all(&mut pipe.unwrap(), text.as_bytes()).unwrap();
+                    }
+                });
+                let out = cli(root, &[DRAIN, &["--", &name]].concat()).output();
+                // The writer does not wait for a reading that never came.
+                let _open: Vec<_> = (0..readings.len())
+                    .map(|n| dir.join(format!("pipe{n}")))
+                    .map(|pipe| fs::File::options().read(true).write(true).open(pipe))
+                    .collect();
+                writer.join().unwrap();
+                out.unwrap()
+            });
+            let error = String::from_utf8_lossy(&report.stderr);
+            assert!(report.status.success(), "{at}: {error}");
+            let report = parse(&String::from_utf8_lossy(&report.stdout));
+            assert!(report["held"][&id].is_string(), "{at}: {report}");
+            assert_eq!(fs::read_to_string(&file).unwrap(), web, "{at}: {report}");
         }
     }
 
@@ -13513,13 +13774,15 @@ mod gws_recovery {
     fn no_call_follows_one_whose_record_file_changed() {
         const REFUSED: &str = "echo '{\"error\":{\"code\":400}}' >&2; exit 1";
         const UNKNOWN: &str = "echo '{\"error\":{\"code\":503}}' >&2; exit 1";
-        // The last file is one that another program is still writing.
+        const BROKEN: &str = "printf '{' > \"$1\"; echo '{\"error\":{\"code\":503}}' >&2; exit 1";
+        // The last two files are ones that another program is still writing.
         let rows = [
             (true, ""),
             (true, REFUSED),
             (true, UNKNOWN),
             (false, ""),
             (true, "printf '{' > \"$1\""),
+            (true, BROKEN),
         ];
         for (changed, end) in rows {
             let stub = Stub::new();
@@ -13582,7 +13845,17 @@ mod gws_recovery {
                 }
                 if end.starts_with("printf") {
                     assert_eq!(fs::read_to_string(root.join(&file)).unwrap(), "{");
-                    assert_eq!(get(root, RECEIPTS)["receipts"][task]["result"], "task-new");
+                    let receipt = &get(root, RECEIPTS)["receipts"][task]["result"];
+                    if end == BROKEN {
+                        assert!(receipt.is_null(), "{receipt}");
+                        shipped_refused(
+                            root,
+                            VIEW,
+                            "could not be read or written back after the call",
+                        );
+                    } else {
+                        assert_eq!(receipt, "task-new");
+                    }
                 }
             } else {
                 assert_eq!(call_count(root), calls + 2, "{report}");
