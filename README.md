@@ -16,7 +16,7 @@ atask --help
 
 ### Suite availability
 
-The [Agent Suite catalog](https://github.com/STAIxBWLB/agent-suite/blob/main/catalog/v1.toml) offers `atask` as an opt-in tool, installed with `asuite install atask`. Compare `atask --version` with the version a guide asks for: `docs/live-run.md` needs 0.3.0 or later.
+The [Agent Suite catalog](https://github.com/STAIxBWLB/agent-suite/blob/main/catalog/v1.toml) offers `atask` as an opt-in tool, installed with `asuite install atask`. Compare `atask --version` with the version a guide asks for: `docs/live-run.md` needs 0.4.0 or later.
 
 ## Try it on synthetic data
 
