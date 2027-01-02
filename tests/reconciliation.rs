@@ -235,6 +235,7 @@ fn no_live_sends(root: &Path, report: &Value) {
         no_live_send(root, text);
     }
 }
+const DRAIN_FIRST: &str = "Run google drain first, then google drain --dry-run";
 const NEXT: &str = "run google drain --dry-run, which shows the next step";
 #[cfg(unix)]
 const NO_RETRY: &str = "google retry releases no record with provider: gws";
@@ -568,6 +569,7 @@ fn viewed(root: &Path, drain: &[&str], named: &[&str]) -> Value {
         });
         assert!(
             row["reason"].as_str() == foreseen.as_deref()
+                || waits_for_drain(&row["reason"], held, id)
                 || row["outcome"] == "hold" && row["reason"] == *held,
             "{row} {report}"
         );
@@ -579,6 +581,13 @@ fn viewed(root: &Path, drain: &[&str], named: &[&str]) -> Value {
     }
     assert_eq!(listed, expected);
     report
+}
+// Issue #99: the drain has written what the retry needs, so only the view before
+// it says to drain first.
+fn waits_for_drain(view: &Value, held: &Value, id: &Value) -> bool {
+    let has = |text: &Value, part: &str| text.as_str().is_some_and(|t| t.contains(part));
+    let retry = format!("run google retry {} and google drain", id.as_str().unwrap());
+    has(view, DRAIN_FIRST) && !has(view, &retry) && has(held, &retry)
 }
 // What the calendar preview says with gws for a calendar record without a
 // receipt that a drain would hold (issue #52, decision 17).
@@ -636,10 +645,10 @@ fn ok(root: &Path, args: &[&str]) -> Value {
             && !plan["superseded"].as_array().unwrap().contains(&r["id"])
         {
             let id = r["id"].as_str().unwrap();
-            assert_eq!(
-                plan["held"][id],
-                planned(root, id, &report["held"][id]),
-                "{r}"
+            let (shown, held) = (&plan["held"][id], &report["held"][id]);
+            assert!(
+                *shown == planned(root, id, held) || waits_for_drain(shown, held, &r["id"]),
+                "{r} {shown} {held}"
             );
         }
     }
@@ -15503,6 +15512,59 @@ fn preview_reads_the_links_a_receipt_will_write() {
     assert_eq!(report["synced"], json!(["aa"]), "{report}");
     assert_eq!(report["held"]["cc"], why);
     assert_eq!(call_count(root), calls);
+}
+
+// Issue #99: the view settles the receipt of "aa" on copies, and the retry of "bb"
+// reads the disk.
+#[test]
+fn a_retry_that_needs_a_waiting_receipt_is_offered_after_the_drain() {
+    for calendar in [true, false] {
+        let note = if calendar {
+            TIMED
+        } else {
+            "---\ntitle: T\n---\n"
+        };
+        let tmp = fixture(&json!({"notes":{(ONE):note}}));
+        let root = tmp.path();
+        let insert = insert_record(calendar, "aa", ONE);
+        save(root, &record_path("aa"), &insert);
+        ok(root, DRAIN);
+        let item = get(root, STATE)["receipts"]["aa"]["result"].clone();
+        // Lose what the receipt wrote. An update of the item has failed.
+        put(root, ONE, note);
+        if calendar {
+            fs::remove_file(root.join(LEDGER)).unwrap();
+        }
+        save(root, &record_path("aa"), &insert);
+        let mut update = insert_record(calendar, "bb", ONE);
+        update["googleTaskId"] = item;
+        update["attempts"] = json!(1);
+        update["status"] = json!(if calendar { "retryNeeded" } else { "syncing" });
+        if calendar {
+            update["lastError"] = json!("simulated failure. Run google retry with this id");
+        }
+        save(root, &record_path("bb"), &update);
+
+        let retry = &["google", "retry", "bb"];
+        let why = if calendar {
+            "no matching receipt"
+        } else {
+            "no live link"
+        };
+        refused(root, retry, why);
+        let view = ok(root, VIEW);
+        let reason = view["records"][1]["reason"].as_str().unwrap();
+        assert!(reason.contains(DRAIN_FIRST), "{reason}");
+        assert!(!reason.contains("run google retry"), "{reason}");
+        // The drain settles the receipt, and then the retry is what is left.
+        let report = held(root, "bb", "run google retry bb and google drain");
+        assert_eq!(report["synced"], json!(["aa"]), "{report}");
+        let view = ok(root, VIEW)["records"].to_string();
+        assert!(view.contains("run google retry bb"), "{view}");
+        assert!(!view.contains(DRAIN_FIRST), "{view}");
+        ok(root, retry);
+        assert_eq!(ok(root, DRAIN)["synced"], json!(["bb"]));
+    }
 }
 
 const WEB: &str = "8a3c5f0e-7a51-4c0b-9b1e-2f6d0c4b9a17";

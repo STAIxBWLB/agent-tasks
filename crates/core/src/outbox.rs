@@ -1426,9 +1426,24 @@ impl Record {
 
     /// What `google retry` refuses for the calendar or the ledger, so that no
     /// retry is offered for it. Only for the fixture.
+    ///
+    /// A preview has settled the waiting receipts on its copies, while the
+    /// retry reads what is on disk. So it also asks the retry itself.
     fn check_offer(&self, ws: &Workspace, sim: &Simulation, ledger: &Ledger) -> Result<()> {
         if self.calendar() {
             ledger.authorize(ws, sim, &self.data, None)?;
+        }
+        if ws.preview {
+            // ponytail: reads the outbox again for each failed record. Keep the
+            // holds of the disk in the preview if a fixture has many of them.
+            let disk = ws.replay(false);
+            let (now, records) = (Ledger::load(&disk)?, disk.records()?);
+            let holds = Holds::inspect(&disk, sim, &now, &records, &BTreeMap::new());
+            ensure!(
+                disk.check_release(sim, &now, &holds, self).is_ok(),
+                "record {} needs what a drain has yet to write for another record, so google retry would refuse it now. Run google drain first, then google drain --dry-run, which shows the next step",
+                self.id()
+            );
         }
         Ok(())
     }
