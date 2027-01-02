@@ -1867,10 +1867,15 @@ impl Claims {
         reason: &Reason,
         concerns: impl Fn(&Claim) -> bool,
     ) -> Option<String> {
+        if self.0.is_empty() {
+            return None;
+        }
         let notes = reason.notes();
         // The text of two paths does not show that they are one file: Windows
-        // also has a short name for it.
-        let files: Vec<_> = (notes.iter().filter(|_| sim.live()))
+        // also has a short name for it. A path that atask refuses, such as a
+        // symbolic link, is not followed.
+        let files: Vec<_> = (notes.iter())
+            .filter(|path| sim.live() && ws.checked(path).is_ok())
             .map(|path| ws.note_file(path))
             .collect();
         let named =

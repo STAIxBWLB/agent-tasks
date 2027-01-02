@@ -2234,11 +2234,17 @@ fn a_claim_is_found_under_the_short_name_of_its_note() {
         .current_dir(&notes)
         .output()
         .unwrap();
+    assert!(out.status.success(), "{out:?}");
     let short = String::from_utf8(out.stdout).unwrap().trim().to_lowercase();
-    if !short.contains('~') {
-        eprintln!("this volume makes no short names, got {short:?}");
+    if short == "a-rather-long-name.md" {
+        eprintln!("this volume makes no short names");
         return;
     }
+    let same = |name: &str| fs::canonicalize(notes.join(name)).unwrap();
+    assert!(
+        !short.is_empty() && same(&short) == same("a-rather-long-name.md"),
+        "{short:?}"
+    );
     let entry = json!({"calendarId":DEST,"relPath":format!("tasks/active/{short}"),
         "payload":{},"syncedAt":"2026-07-20T00:00:00Z"});
     let ledger = json!({"schema":1,"events":{"kept":entry,"other":entry}});
